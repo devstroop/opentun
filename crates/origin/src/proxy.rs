@@ -416,8 +416,20 @@ pub async fn handle_data_stream_inner(
                     .trim()
                     .to_string();
                 let mut ok = false;
-                if !secret.is_empty() && !token.is_empty() {
-                    ok = verify_jwt(cfg, &secret, &token);
+                // Require a token and at least one usable credential source:
+                // a configured secret (HMAC path) or a JWKS URL. This keeps the
+                // empty-secret guard explicit at the call site.
+                if !token.is_empty() && (cfg.jwks_url.is_some() || !secret.is_empty()) {
+                    // Offload (possibly blocking) JWT/JWKS verification to the
+                    // blocking thread pool so the Tokio runtime is not stalled.
+                    let cfg = cfg.clone();
+                    let secret = secret.clone();
+                    let token = token.clone();
+                    ok = tokio::task::spawn_blocking(move || {
+                        verify_jwt(&cfg, &secret, &token)
+                    })
+                    .await
+                    .unwrap_or(false);
                 }
                 if !ok {
                     let resp_head = HttpResponseHead {
@@ -1308,13 +1320,64 @@ async fn get_rate_limiter(
     limiter
 }
 
-fn verify_jwt(cfg: &opentun_core::config::OriginJwtConfig, secret: &str, token: &str) -> bool {
+pub fn verify_jwt(cfg: &opentun_core::config::OriginJwtConfig, secret: &str, token: &str) -> bool {
     use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-    // JWKS-based verification is not implemented; reject explicitly rather
-    // than silently ignoring a configured jwks_url.
-    if cfg.jwks_url.is_some() {
-        return false;
+
+    // JWKS-based verification.
+    if let Some(jwks_url) = &cfg.jwks_url {
+        let jwks_text = match fetch_jwks_text(jwks_url) {
+            Some(t) => t,
+            None => return false,
+        };
+        // Algorithm enforcement: when configured, require an exact match. When
+        // not configured, still decode the header and restrict to a safe
+        // asymmetric algorithm set so weak/none algorithms cannot slip through.
+        let header = match jsonwebtoken::decode_header(token) {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        if let Some(alg_str) = &cfg.algorithm {
+            let expected = match alg_str.to_uppercase().as_str() {
+                "RS256" => Algorithm::RS256,
+                "RS384" => Algorithm::RS384,
+                "RS512" => Algorithm::RS512,
+                "PS256" => Algorithm::PS256,
+                "PS384" => Algorithm::PS384,
+                "PS512" => Algorithm::PS512,
+                "ES256" => Algorithm::ES256,
+                "ES384" => Algorithm::ES384,
+                "EDDSA" => Algorithm::EdDSA,
+                _ => return false,
+            };
+            if header.alg != expected {
+                return false;
+            }
+        } else {
+            // Default safe set for JWKS/OIDC verification (asymmetric only).
+            match header.alg {
+                Algorithm::RS256
+                | Algorithm::RS384
+                | Algorithm::RS512
+                | Algorithm::PS256
+                | Algorithm::PS384
+                | Algorithm::PS512
+                | Algorithm::ES256
+                | Algorithm::ES384
+                | Algorithm::EdDSA => {}
+                _ => return false,
+            }
+        }
+        return opentun_core::jwt::verify_oidc_id_token(
+            token,
+            &jwks_text,
+            cfg.issuer.as_deref(),
+            cfg.audience.as_deref(),
+            None,
+        )
+        .is_ok();
     }
+
+    // HS (HMAC) algorithms.
     let alg_str = cfg.algorithm.clone().unwrap_or_else(|| "HS256".to_string());
     let alg = match alg_str.to_uppercase().as_str() {
         "HS256" => Algorithm::HS256,
@@ -1329,11 +1392,128 @@ fn verify_jwt(cfg: &opentun_core::config::OriginJwtConfig, secret: &str, token: 
     if let Some(aud) = &cfg.audience {
         validation.set_audience(&[aud.as_str()]);
     }
+    if secret.is_empty() {
+        return false;
+    }
     let key = match DecodingKey::from_secret(secret.as_bytes()) {
         Ok(k) => k,
         Err(_) => return false,
     };
     decode::<serde_json::Value>(token, &key, &validation).is_ok()
+}
+
+fn jwks_http_client() -> reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(%e, "failed to build jwks http client; using default");
+                    reqwest::blocking::Client::default()
+                }
+            }
+        })
+        .clone()
+}
+
+fn jwks_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, (String, std::time::Instant)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const JWKS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn jwks_cache_get(key: &str) -> Option<String> {
+    let mut guard = jwks_cache().lock().ok()?;
+    let expired = guard
+        .get(key)
+        .map(|(_, when)| when.elapsed() >= JWKS_CACHE_TTL)
+        .unwrap_or(true);
+    if expired {
+        guard.remove(key);
+        return None;
+    }
+    let entry = guard.get_mut(key)?;
+    entry.1 = std::time::Instant::now();
+    Some(entry.0.clone())
+}
+
+fn jwks_cache_insert(key: &str, text: String) {
+    if let Ok(mut guard) = jwks_cache().lock() {
+        guard.retain(|_, (_, when)| when.elapsed() < JWKS_CACHE_TTL);
+        if guard.len() >= 256 {
+            if let Some(evict) = guard
+                .iter()
+                .min_by_key(|(_, (_, when))| *when)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict);
+            }
+        }
+        guard.insert(key.to_string(), (text, std::time::Instant::now()));
+    }
+}
+
+fn fetch_jwks_text(input: &str) -> Option<String> {
+    // Support inline JWKS JSON, http(s) URLs via a shared timeout-configured
+    // client, and local file paths (including file://) for tests/offline use.
+    let trimmed = input.trim();
+    if trimmed.starts_with('{') {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("https://") {
+        if let Some(text) = jwks_cache_get(trimmed) {
+            return Some(text);
+        }
+        let client = jwks_http_client();
+        let resp = client.get(trimmed).send().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().ok()?;
+        jwks_cache_insert(trimmed, text.clone());
+        Some(text)
+    } else if trimmed.starts_with("http://") {
+        // Allow plaintext HTTP only for loopback endpoints; reject remote http.
+        // Parse the URL and compare the host component exactly to avoid
+        // prefix-based bypasses such as http://localhost.evil.com.
+        let loopback = url::Url::parse(trimmed)
+            .ok()
+            .filter(|u| u.scheme() == "http")
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .map(|host| {
+                host == "localhost" || host == "127.0.0.1" || host == "::1"
+            })
+            .unwrap_or(false);
+        if !loopback {
+            tracing::warn!(url = %trimmed, "rejecting non-https (remote) JWKS endpoint");
+            return None;
+        }
+        if let Some(text) = jwks_cache_get(trimmed) {
+            return Some(text);
+        }
+        tracing::warn!(url = %trimmed, "using insecure http:// JWKS endpoint");
+        let client = jwks_http_client();
+        let resp = client.get(trimmed).send().ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().ok()?;
+        jwks_cache_insert(trimmed, text.clone());
+        Some(text)
+    } else {
+        let path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+        std::fs::read_to_string(path).ok()
+    }
 }
 
 fn cors_headers_for(

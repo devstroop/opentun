@@ -164,6 +164,7 @@ async fn https_upstream_custom_ca_e2e() {
             origin_server_name: Some("localhost".into()),
             no_tls_verify: false,
         }],
+        allowed_targets: vec!["*".to_string()],
         ..Default::default()
     };
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));

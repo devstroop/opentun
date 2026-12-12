@@ -420,7 +420,13 @@ async fn control_loop(
                                         let mut recv = recv;
                                         let ip = open.target_host.clone();
                                         let target = format!("{}:{}", ip, open.target_port);
-                                        if !config.load().target_allowed(&target) {
+                                        let mut allowed = config.load().effective_allowed_targets();
+                                        for t in opentun_core::allowed_targets_from_env() {
+                                            if !allowed.contains(&t) {
+                                                allowed.push(t);
+                                            }
+                                        }
+                                        if !opentun_core::target_allowed(&target, &allowed) {
                                             let ack = TcpAck {
                                                 ok: false,
                                                 error: Some("target denied by ACL".into()),
@@ -521,7 +527,13 @@ async fn control_loop(
                                     );
                                     String::new()
                                 };
-                                if target.is_empty() || !config.load().target_allowed(&target) {
+                                let mut allowed = config.load().effective_allowed_targets();
+                                for t in opentun_core::allowed_targets_from_env() {
+                                    if !allowed.contains(&t) {
+                                        allowed.push(t);
+                                    }
+                                }
+                                if target.is_empty() || !opentun_core::target_allowed(&target, &allowed) {
                                     let resp = RegisterDatagramSessionResponse {
                                         ok: false,
                                         error: Some("target denied by ACL".into()),
@@ -782,6 +794,43 @@ async fn handle_http_proxy(
         return;
     }
     let upstream = upstream.unwrap();
+    // Enforce target ACLs on this origin proxy path (fail-closed).
+    let target = if upstream.is_ipv6() {
+        format!("[{}]:{}", upstream.ip(), upstream.port())
+    } else {
+        format!("{}:{}", upstream.ip(), upstream.port())
+    };
+    let mut allowed = config.load().effective_allowed_targets();
+    for t in opentun_core::allowed_targets_from_env() {
+        if !allowed.contains(&t) {
+            allowed.push(t);
+        }
+    }
+    if !opentun_core::target_allowed(&target, &allowed) {
+        let resp = HttpResponseHead {
+            status: 403,
+            headers: vec![],
+            has_body: false,
+        };
+        let _ = write_frame(
+            &mut send,
+            &Envelope::new(
+                MessageKind::HttpResponseHead,
+                opentun_proto::encode(&resp).unwrap(),
+            ),
+        )
+        .await;
+        if !zero_copy {
+            let end = BodyEnd { trailers: vec![] };
+            let _ = write_frame(
+                &mut send,
+                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+            )
+            .await;
+        }
+        let _ = send.finish();
+        return;
+    }
     let mut tcp = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
         tokio::net::TcpStream::connect(upstream),

@@ -18,6 +18,20 @@ tokio::task_local! {
     static ZERO_COPY: bool;
 }
 
+/// Extract a `host:port` target string from an origin service URL, if it
+/// refers to a network endpoint. Returns `None` for built-in/unix targets.
+fn service_url_target(service_url: &str) -> Option<String> {
+    let url = url::Url::parse(service_url).ok()?;
+    let host = url.host_str()?;
+    let host = if matches!(url.host(), Some(url::Host::Ipv6(_))) {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+    let port = url.port_or_known_default()?;
+    Some(format!("{}:{}", host, port))
+}
+
 pub async fn handle_data_stream(
     stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
     ingress: SharedIngress,
@@ -313,6 +327,13 @@ pub async fn handle_data_stream_inner(
             };
 
             let table = ingress.load();
+            // Collect effective target ACLs (config-derived table ACLs plus env overrides).
+            let mut allowed_targets = table.allowed_targets.clone();
+            for t in opentun_core::allowed_targets_from_env() {
+                if !allowed_targets.contains(&t) {
+                    allowed_targets.push(t);
+                }
+            }
             let rule =
                 match table.match_rule_with_method(&host, &full_path, Some(head.method.as_str())) {
                     Some(r) => r,
@@ -572,6 +593,21 @@ pub async fn handle_data_stream_inner(
 
             // Built-in / synthetic origin targets.
             let service_url = rule.service_url.clone();
+            // Enforce target ACLs on this origin proxy path (fail-closed).
+            if let Some(target) = service_url_target(&service_url) {
+                if !opentun_core::target_allowed(&target, &allowed_targets) {
+                    let resp_head = HttpResponseHead {
+                        status: 403,
+                        headers: vec![],
+                        has_body: false,
+                    };
+                    if send_head(&mut framed, resp_head).await.is_err() {
+                        return;
+                    }
+                    let _ = send_end(&mut framed).await;
+                    return;
+                }
+            }
             if service_url == "hello_world" {
                 let mut resp_headers = Vec::new();
                 for cfg in &headers_cfgs {

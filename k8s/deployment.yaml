@@ -13,7 +13,6 @@ spec:
       labels:
         app: opentun-edge
     spec:
-      serviceAccountName: opentun-k8s-controller
       containers:
         - name: edge
           image: opentun-edge:latest
@@ -42,11 +41,6 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/opentun
-        - name: k8s-controller
-          image: opentun-k8s:latest
-          args:
-            - "--poll-seconds"
-            - "30"
       volumes:
         - name: config
           configMap:
@@ -67,6 +61,7 @@ spec:
       labels:
         app: opentun-control
     spec:
+      serviceAccountName: opentun-k8s-controller
       containers:
         - name: control
           image: opentun-control:latest
@@ -80,6 +75,13 @@ spec:
               protocol: TCP
             - containerPort: 20243
               protocol: TCP
+        - name: k8s-controller
+          image: opentun-k8s:latest
+          args:
+            - "--poll-seconds"
+            - "30"
+            - "--edge-admin-url"
+            - "http://127.0.0.1:20242"
 ---
 apiVersion: v1
 kind: Service

@@ -98,6 +98,7 @@ async fn https_upstream_end_to_end() {
             origin_server_name: None,
             no_tls_verify: true,
         }],
+        allowed_targets: vec!["*".to_string()],
         ..Default::default()
     };
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));

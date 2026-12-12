@@ -550,7 +550,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                                             match Http2Transport::server_handshake(tls).await {
                                                 Ok(t) => {
                                                     handle_transport(
-                                                        Box::new(t),
+                                                        Arc::new(t),
                                                         admin_registry,
                                                         state,
                                                         expected,
@@ -567,7 +567,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                                             let state = tcp_state.clone();
                                             let transport = YamuxTransport::new_server_io(tls);
                                             handle_transport(
-                                                Box::new(transport),
+                                                Arc::new(transport),
                                                 admin_registry,
                                                 state,
                                                 expected,
@@ -904,8 +904,52 @@ async fn handle_stream(
 
             tracing::info!(target=%co.target, "resolving origin");
             let candidates = registry.resolve_candidates(&co.target);
-            if candidates.is_empty() {
+            let fallback_transports: Vec<Arc<dyn TunnelTransport + Send + Sync>> =
+                state.fallback_connections.get(&co.target).map(|v| v.clone()).unwrap_or_default();
+            if candidates.is_empty() && fallback_transports.is_empty() {
                 send_ack(&mut send, false, Some("no origin tunnel")).await?;
+                return Ok(());
+            }
+
+            // Fallback (non-QUIC) origin path: proxy over the stored transport.
+            if candidates.is_empty() {
+                let mut last_err: Option<String> = Some("no healthy origin".to_string());
+                let mut selected_stream: Option<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>> = None;
+                for t in fallback_transports {
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), t.open_bi()).await {
+                        Ok(Ok((s, _))) => {
+                            selected_stream = Some(s);
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            last_err = Some(e.to_string());
+                        }
+                        Err(_) => {
+                            last_err = Some("open_bi timed out".to_string());
+                        }
+                    }
+                }
+                let mut origin_stream = match selected_stream {
+                    Some(s) => s,
+                    None => {
+                        send_ack(&mut send, false, Some(last_err.as_deref().unwrap_or("no origin tunnel"))).await?;
+                        return Ok(());
+                    }
+                };
+                tracing::info!("sending ack");
+                send_ack(&mut send, true, None).await?;
+
+                let mut client_qs = QuinnBiStream { send, recv };
+                let _stream_guard = opentun_core::metrics::streams_active_guard();
+                let r = tokio::io::copy_bidirectional(&mut client_qs, &mut origin_stream).await;
+                opentun_core::metrics::stream_duration_seconds(_stream_start.elapsed().as_secs_f64());
+                if r.is_err() {
+                    opentun_core::metrics::errors_inc("proxy");
+                }
+                match &r {
+                    Ok(_) => tracing::info!(?r, "edge proxy ended"),
+                    Err(e) => tracing::warn!(%e, "edge proxy failed"),
+                }
                 return Ok(());
             }
 
@@ -1000,6 +1044,8 @@ type FallbackEntries = std::sync::Arc<std::sync::Mutex<Vec<([u8; 16], String)>>>
 struct FallbackRegGuard {
     admin_registry: AdminRegistry,
     entries: FallbackEntries,
+    fallback_connections: Arc<dashmap::DashMap<String, Vec<Arc<dyn TunnelTransport + Send + Sync>>>>,
+    transport: Arc<dyn TunnelTransport + Send + Sync>,
 }
 
 impl Drop for FallbackRegGuard {
@@ -1009,11 +1055,19 @@ impl Drop for FallbackRegGuard {
         for (tid, cuuid) in entries {
             self.admin_registry.unregister_connection(tid, &cuuid);
         }
+        // Remove this transport from every routing key it may have been
+        // registered under (including any re-registration path), so no stale
+        // transports remain routable after the connection ends.
+        let transport = self.transport.clone();
+        self.fallback_connections.retain(|_k, v| {
+            v.retain(|t| !Arc::ptr_eq(t, &transport));
+            !v.is_empty()
+        });
     }
 }
 
 async fn handle_transport(
-    transport: Box<dyn TunnelTransport>,
+    transport: Arc<dyn TunnelTransport + Send + Sync>,
     admin_registry: AdminRegistry,
     state: Arc<EdgeState>,
     expected: Option<String>,
@@ -1024,6 +1078,8 @@ async fn handle_transport(
     let _guard = FallbackRegGuard {
         admin_registry: admin_registry.clone(),
         entries: entries.clone(),
+        fallback_connections: state.fallback_connections.clone(),
+        transport: transport.clone(),
     };
     loop {
         match transport.accept_bi().await {
@@ -1036,6 +1092,11 @@ async fn handle_transport(
                     continue;
                 }
                 let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if len > opentun_proto::MAX_FRAME_SIZE {
+                    tracing::warn!(len, "frame too large");
+                    let _ = send.shutdown().await;
+                    continue;
+                }
                 let mut payload = vec![0u8; len];
                 if recv.read_exact(&mut payload).await.is_err() {
                     tracing::debug!("stream closed before full payload");
@@ -1145,6 +1206,20 @@ async fn handle_transport(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push((reg.tunnel_id, conn_uuid_str.clone()));
+
+                // Make fallback origins routable: register the transport under the
+                // same keys the QUIC `Registry` uses, so eyeball ClientOpen
+                // traffic can be forwarded over this transport.
+                let mut fb_keys = vec![reg.auth.account_tag.clone()];
+                if reg.tunnel_id != [0u8; 16] {
+                    fb_keys.push(opentun_core::auth::hex_encode(&reg.tunnel_id));
+                }
+                for k in &fb_keys {
+                    let mut v = state.fallback_connections.entry(k.clone()).or_default();
+                    if !v.iter().any(|t| Arc::ptr_eq(t, &transport)) {
+                        v.push(transport.clone());
+                    }
+                }
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
                     location: "local".into(),

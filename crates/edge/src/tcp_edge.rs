@@ -508,6 +508,20 @@ async fn handle_socks_proxy(
     }
     let port = u16::from_be_bytes(portbuf);
 
+    // Enforce target ACL (fail-closed).
+    let acl_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]", host)
+    } else {
+        host.clone()
+    };
+    let target = format!("{}:{}", acl_host, port);
+    if !state.target_allowed(&target) {
+        let _ = client
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Ok(());
+    }
+
     // open origin tunnel
     let chosen = open_origin_tunnel(&state).await;
     let (_conn, mut send, mut recv) = match chosen {
@@ -672,6 +686,18 @@ async fn handle_http_proxy_inner(
                 return Ok(());
             }
         };
+        let acl_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{}]", host)
+        } else {
+            host.clone()
+        };
+        let target = format!("{}:{}", acl_host, port);
+        if !state.target_allowed(&target) {
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
         let chosen = open_origin_tunnel(&state).await;
         let (_conn, mut send, mut recv) = match chosen {
             Some(x) => x,

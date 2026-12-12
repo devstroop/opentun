@@ -1054,7 +1054,7 @@ fn private_ip(service_ip: &str) -> Option<String> {
             return None;
         }
     };
-    let stream = match TcpStream::connect_timeout(&sock, Duration::from_secs(1)) {
+    let stream = match TcpStream::connect_timeout(&sock, Duration::from_millis(200)) {
         Ok(s) => s,
         Err(e) => {
             tracing::debug!(%e, addr, "failed to connect for private_ip");

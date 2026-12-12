@@ -9,52 +9,139 @@ permissions:
   contents: write
   id-token: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   build:
-    name: Build and release
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            cross: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross toolchain (Linux aarch64)
+        if: ${{ matrix.cross }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --workspace --release --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          tag="${GITHUB_REF_NAME}"
+          stage="opentun-${tag}-${target}"
+          rm -rf "$stage" && mkdir -p "$stage"
+          ext=""
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then ext=".exe"; fi
+          for bin in opentun-control opentun-origin opentun-edge opentun-client opentun-k8s; do
+            cp "target/${target}/release/${bin}${ext}" "$stage/"
+          done
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            7z a "${stage}.zip" "./${stage}"/* > /dev/null
+          else
+            tar czf "${stage}.tar.gz" "$stage"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opentun-${{ matrix.target }}
+          path: opentun-${{ github.ref_name }}-${{ matrix.target }}.*
+          retention-days: 7
+
+  sbom:
+    name: Generate SBOM
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --release
-      - name: Generate SBOM
-        uses: anchore/sbom-action@v0
+      - uses: anchore/sbom-action@v0
         with:
           path: .
           format: spdx-json
           output-file: sbom.spdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.spdx.json
+          retention-days: 7
+
+  release:
+    name: Create release
+    needs: [build, sbom]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
-      - name: Sign artifacts
+
+      - name: Sign archives and SBOM
         run: |
           set -euo pipefail
-          for f in \
-            target/release/opentun-control \
-            target/release/opentun-origin \
-            target/release/opentun-edge \
-            target/release/opentun-client \
-            sbom.spdx.json; do
+          cd dist
+          for f in opentun-*.tar.gz opentun-*.zip; do
+            [ -e "$f" ] || continue
             cosign sign-blob --yes "$f" \
               --output-signature "$f.sig" \
               --output-certificate "$f.pem"
           done
+          if [ -f sbom.spdx.json ]; then
+            cosign sign-blob --yes sbom.spdx.json \
+              --output-signature sbom.spdx.json.sig \
+              --output-certificate sbom.spdx.json.pem
+          fi
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'sbom.spdx.json' \) -print0 \
+            | sort -z | xargs -0 sha256sum > SHA256SUMS
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            target/release/opentun-control
-            target/release/opentun-control.sig
-            target/release/opentun-control.pem
-            target/release/opentun-origin
-            target/release/opentun-origin.sig
-            target/release/opentun-origin.pem
-            target/release/opentun-edge
-            target/release/opentun-edge.sig
-            target/release/opentun-edge.pem
-            target/release/opentun-client
-            target/release/opentun-client.sig
-            target/release/opentun-client.pem
-            sbom.spdx.json
-            sbom.spdx.json.sig
-            sbom.spdx.json.pem
+          generate_release_notes: true
+          files: dist/**/*

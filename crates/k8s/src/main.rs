@@ -1,10 +1,10 @@
 use clap::Parser;
+use opentun_control::k8s::{K8sConfig, K8sController};
+use opentun_control::ControlState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
-use tunneld_edge::k8s::{K8sConfig, K8sController};
-use tunneld_edge::registry::EdgeState;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -16,7 +16,7 @@ struct Args {
     poll_seconds: u64,
     #[arg(long)]
     ingress_class: Option<String>,
-    #[arg(long, default_value = "tunneld.io/tunnel-id")]
+    #[arg(long, default_value = "opentun.io/tunnel-id")]
     annotation: String,
     // Edge admin push configuration
     #[arg(long, aliases = ["edge-url", "admin-url", "edge-admin-endpoint"])]
@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
     let args = Args::parse();
     let config = K8sConfig {
         kubeconfig: args.kubeconfig,
@@ -42,8 +42,8 @@ async fn main() -> anyhow::Result<()> {
         edge_admin_token: args.edge_admin_token,
         ..Default::default()
     };
-    let state = Arc::new(EdgeState::new());
+    let state = Arc::new(ControlState::new());
     let controller = K8sController::new(config, state);
-    tracing::info!("starting tunneld k8s ingress controller");
+    tracing::info!("starting opentun k8s ingress controller");
     controller.run().await
 }

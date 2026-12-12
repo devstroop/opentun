@@ -1,6 +1,6 @@
+use opentun_core::backpressure::{BackpressureGuard, StreamLimiter};
+use opentun_origin::ingress::IngressTable;
 use std::sync::Arc;
-use tunneld_core::backpressure::{BackpressureGuard, StreamLimiter};
-use tunneld_origin::ingress::IngressTable;
 
 #[test]
 fn origin_stream_limiter_enforces_configured_limit() {

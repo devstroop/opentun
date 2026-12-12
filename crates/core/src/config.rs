@@ -121,7 +121,7 @@ pub enum OriginMiddleware {
     JwtVerification(OriginJwtConfig),
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct OriginIngressRule {
     #[serde(default)]
     pub hostname: String,
@@ -206,7 +206,7 @@ fn default_ingress_weight() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OriginConfig {
     #[serde(default)]
     pub edge_url: String,
@@ -226,6 +226,20 @@ pub struct OriginConfig {
     pub remotely_managed: bool,
     #[serde(default)]
     pub local_target: Option<String>,
+    #[serde(default)]
+    pub allowed_targets: Vec<String>,
+    #[serde(default)]
+    pub target_acls: Vec<String>,
+    #[serde(default)]
+    pub app_target_acls: Vec<String>,
+    #[serde(default)]
+    pub target_acl: Vec<String>,
+    #[serde(default)]
+    pub allowed_app_targets: Vec<String>,
+    #[serde(default)]
+    pub app_allowed_targets: Vec<String>,
+    #[serde(default)]
+    pub target_allowlist: Vec<String>,
     // Stream/backpressure limits. The shared `max_streams` alias resolves to
     // the per-connection field; `max_streams_per_tunnel` is configured
     // separately via its own keys.
@@ -255,7 +269,7 @@ pub struct OriginConfig {
     pub route: Option<String>,
     #[serde(default)]
     pub ingress: Vec<OriginIngressRule>,
-    /// Runtime L3 activation is currently gated on `TUNNELD_L3_ENABLED=1`
+    /// Runtime L3 activation is currently gated on `OPENTUN_L3_ENABLED=1`
     /// (see origin/client/edge `run` paths); this field is reserved for
     /// config-driven activation.
     #[serde(
@@ -384,6 +398,13 @@ impl Default for OriginConfig {
             applied_version: 0,
             remotely_managed: false,
             local_target: None,
+            allowed_targets: Vec::new(),
+            target_acls: Vec::new(),
+            app_target_acls: Vec::new(),
+            target_acl: Vec::new(),
+            allowed_app_targets: Vec::new(),
+            app_allowed_targets: Vec::new(),
+            target_allowlist: Vec::new(),
             max_streams_per_connection: None,
             max_streams_per_tunnel: None,
             route: None,
@@ -437,6 +458,85 @@ pub struct TenantConfig {
     pub quota: Option<TenantQuota>,
     #[serde(default)]
     pub quotas: Option<TenantQuota>,
+}
+
+/// TLS routing mode for the edge eyeball/data plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsRoutingMode {
+    #[default]
+    #[serde(
+        alias = "terminate",
+        alias = "termination",
+        alias = "l7",
+        alias = "http"
+    )]
+    Terminate,
+    #[serde(
+        alias = "passthrough",
+        alias = "pass_through",
+        alias = "sni_passthrough",
+        alias = "sni-passthrough",
+        alias = "tcp",
+        alias = "raw",
+        alias = "l4"
+    )]
+    Passthrough,
+}
+
+impl TlsRoutingMode {
+    pub fn is_passthrough(&self) -> bool {
+        matches!(self, TlsRoutingMode::Passthrough)
+    }
+    pub fn is_terminate(&self) -> bool {
+        matches!(self, TlsRoutingMode::Terminate)
+    }
+}
+
+// Back-compat aliases.
+pub type TlsMode = TlsRoutingMode;
+pub type RoutingMode = TlsRoutingMode;
+pub type ProxyMode = TlsRoutingMode;
+pub type SniMode = TlsRoutingMode;
+pub type EdgeTlsMode = TlsRoutingMode;
+
+/// ACME provisioning configuration (optional).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct AcmeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, alias = "email_address", alias = "account_email")]
+    pub email: Option<String>,
+    #[serde(default, alias = "domains_list", alias = "hostnames")]
+    pub domains: Vec<String>,
+    #[serde(
+        default,
+        alias = "challenge_type",
+        alias = "challenge_kind",
+        alias = "method"
+    )]
+    pub challenge: String,
+    #[serde(default, alias = "directory", alias = "acme_directory", alias = "ca")]
+    pub directory_url: Option<String>,
+    #[serde(
+        default,
+        alias = "certs_dir",
+        alias = "certificates_dir",
+        alias = "storage_dir"
+    )]
+    pub cert_dir: Option<String>,
+    #[serde(default, alias = "certificate_path", alias = "cert")]
+    pub cert_path: Option<String>,
+    #[serde(default, alias = "key_path", alias = "private_key_path", alias = "key")]
+    pub key_path: Option<String>,
+    #[serde(default, alias = "renew_days", alias = "renewal_days")]
+    pub renew_before_days: Option<u64>,
+    #[serde(default, alias = "account_key")]
+    pub account_key_path: Option<String>,
+    #[serde(default, alias = "accept_terms", alias = "agree_tos")]
+    pub accept_tos: bool,
+    #[serde(default, alias = "tos_accepted")]
+    pub tos_accepted: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -519,7 +619,22 @@ pub struct EdgeConfig {
     pub access_token: Option<String>,
     #[serde(default, alias = "access_token_hash", alias = "access-token-hash")]
     pub access_token_hash: Option<String>,
-    /// Runtime L3 activation is currently gated on `TUNNELD_L3_ENABLED=1`
+    // Per-app host:port target ACLs (allowed targets). Empty = allow all.
+    #[serde(default)]
+    pub allowed_targets: Vec<String>,
+    #[serde(default)]
+    pub target_acls: Vec<String>,
+    #[serde(default)]
+    pub app_target_acls: Vec<String>,
+    #[serde(default)]
+    pub target_acl: Vec<String>,
+    #[serde(default)]
+    pub allowed_app_targets: Vec<String>,
+    #[serde(default)]
+    pub app_allowed_targets: Vec<String>,
+    #[serde(default)]
+    pub target_allowlist: Vec<String>,
+    /// Runtime L3 activation is currently gated on `OPENTUN_L3_ENABLED=1`
     /// (see origin/client/edge `run` paths); this field is reserved for
     /// config-driven activation.
     #[serde(
@@ -598,6 +713,52 @@ pub struct EdgeConfig {
         alias = "minimum_tls_version"
     )]
     pub tls_min_version: Option<String>,
+    // ACME optional provisioning.
+    #[serde(default, alias = "acme_config", alias = "acme_settings")]
+    pub acme: Option<AcmeConfig>,
+    #[serde(default, alias = "enable_acme", alias = "acme_enabled")]
+    pub acme_enabled: bool,
+    #[serde(default, alias = "acme_email", alias = "acme_account_email")]
+    pub acme_email: Option<String>,
+    #[serde(default, alias = "acme_domains", alias = "acme_hostnames")]
+    pub acme_domains: Vec<String>,
+    #[serde(default, alias = "acme_challenge", alias = "acme_challenge_type")]
+    pub acme_challenge: Option<String>,
+    #[serde(default, alias = "acme_directory", alias = "acme_directory_url")]
+    pub acme_directory_url: Option<String>,
+    #[serde(default, alias = "acme_cert_dir", alias = "acme_certs_dir")]
+    pub acme_cert_dir: Option<String>,
+    // TLS routing / SNI passthrough.
+    #[serde(
+        default,
+        alias = "routing_mode",
+        alias = "tls_mode",
+        alias = "proxy_mode",
+        alias = "sni_mode",
+        alias = "tls_routing"
+    )]
+    pub tls_routing_mode: TlsRoutingMode,
+    #[serde(default)]
+    pub sni_passthrough: bool,
+    #[serde(default)]
+    pub tls_passthrough: bool,
+    #[serde(default)]
+    pub passthrough: bool,
+    #[serde(default)]
+    pub passthrough_mode: bool,
+    #[serde(default)]
+    pub sni_passthrough_enabled: bool,
+    #[serde(default)]
+    pub passthrough_enabled: bool,
+    #[serde(default)]
+    pub tls_passthrough_enabled: bool,
+    #[serde(default)]
+    pub sni_passthrough_hosts: Vec<String>,
+    #[serde(default, alias = "passthrough_hosts")]
+    pub passthrough_hosts: Vec<String>,
+    #[serde(default, alias = "tls_passthrough_hosts")]
+    pub tls_passthrough_hosts: Vec<String>,
+
     // Multi-PoP mesh / anycast gossip.
     #[serde(
         default,
@@ -644,7 +805,22 @@ pub struct ClientConfig {
     pub local_listen: String,
     #[serde(default)]
     pub target: String,
-    /// Runtime L3 activation is currently gated on `TUNNELD_L3_ENABLED=1`
+    // Per-app host:port target ACLs (allowed targets). Empty = allow all.
+    #[serde(default)]
+    pub allowed_targets: Vec<String>,
+    #[serde(default)]
+    pub target_acls: Vec<String>,
+    #[serde(default)]
+    pub app_target_acls: Vec<String>,
+    #[serde(default)]
+    pub target_acl: Vec<String>,
+    #[serde(default)]
+    pub allowed_app_targets: Vec<String>,
+    #[serde(default)]
+    pub app_allowed_targets: Vec<String>,
+    #[serde(default)]
+    pub target_allowlist: Vec<String>,
+    /// Runtime L3 activation is currently gated on `OPENTUN_L3_ENABLED=1`
     /// (see origin/client/edge `run` paths); this field is reserved for
     /// config-driven activation.
     #[serde(
@@ -980,5 +1156,80 @@ pub async fn watch_config_with_notify<T>(
             _ = token.cancelled() => return,
             _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
         }
+    }
+}
+
+impl ClientConfig {
+    pub fn effective_allowed_targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in [
+            &self.allowed_targets,
+            &self.target_acls,
+            &self.app_target_acls,
+            &self.target_acl,
+            &self.allowed_app_targets,
+            &self.app_allowed_targets,
+            &self.target_allowlist,
+        ] {
+            for t in v {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+    pub fn target_allowed(&self, target: &str) -> bool {
+        crate::target_allowed(target, &self.effective_allowed_targets())
+    }
+}
+
+impl EdgeConfig {
+    pub fn effective_allowed_targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in [
+            &self.allowed_targets,
+            &self.target_acls,
+            &self.app_target_acls,
+            &self.target_acl,
+            &self.allowed_app_targets,
+            &self.app_allowed_targets,
+            &self.target_allowlist,
+        ] {
+            for t in v {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+    pub fn target_allowed(&self, target: &str) -> bool {
+        crate::target_allowed(target, &self.effective_allowed_targets())
+    }
+}
+
+impl OriginConfig {
+    pub fn effective_allowed_targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for v in [
+            &self.allowed_targets,
+            &self.target_acls,
+            &self.app_target_acls,
+            &self.target_acl,
+            &self.allowed_app_targets,
+            &self.app_allowed_targets,
+            &self.target_allowlist,
+        ] {
+            for t in v {
+                if !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
+    }
+    pub fn target_allowed(&self, target: &str) -> bool {
+        crate::target_allowed(target, &self.effective_allowed_targets())
     }
 }

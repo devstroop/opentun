@@ -1,6 +1,6 @@
+use opentun_proto::ProtoError;
 use std::io;
 use thiserror::Error;
-use tunneld_proto::ProtoError;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -78,7 +78,7 @@ impl<T, E: std::fmt::Display> Context<T> for std::result::Result<T, E> {
     }
 }
 
-pub type TunneldCoreError = CoreError;
+pub type OpentunCoreError = CoreError;
 pub type TunneledCoreError = CoreError;
 pub type CoreErr = CoreError;
 pub type TunError = CoreError;

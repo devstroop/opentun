@@ -255,7 +255,7 @@
           <rect width="159" height="27" rx="8" ry="8" fill="#064E3B"/>
           <path d="M8 0L151 0A8 8 0 0 1 159 8L159 19A8 8 0 0 1 151 27L8 27A8 8 0 0 1 0 19L0 8A8 8 0 0 1 8 0Z" fill="none" stroke="#10B981" stroke-width="2" clip-path="url(#clip1)"/>
           <g transform="translate(12, 6)">
-            <text font-family="Inter" font-size="12" font-weight="500" fill="#6EE7B7" xml:space="preserve"><tspan x="0" y="11.87">Implemented in tunneld</tspan></text>
+            <text font-family="Inter" font-size="12" font-weight="500" fill="#6EE7B7" xml:space="preserve"><tspan x="0" y="11.87">Implemented in opentun</tspan></text>
           </g>
         </g>
         <g transform="translate(171, 0)">
@@ -274,7 +274,7 @@
         <text font-family="Inter" font-size="16" font-weight="700" fill="#92400E" xml:space="preserve"><tspan x="0" y="15.32">1. Origin Discovery &amp; HA Supervisor</tspan></text>
       </g>
       <g transform="translate(24, 44)">
-        <text font-family="Inter" font-size="12" fill="#D97706" xml:space="preserve"><tspan x="0" y="11.87">tunneld-origin (supervisor.rs, origin_agent.rs)</tspan></text>
+        <text font-family="Inter" font-size="12" fill="#D97706" xml:space="preserve"><tspan x="0" y="11.87">opentun-origin (supervisor.rs, origin_agent.rs)</tspan></text>
       </g>
       <g transform="translate(24, 84)">
         <rect width="552" height="130" rx="12" ry="12" fill="#FFFFFF"/>
@@ -351,7 +351,7 @@
       <g transform="translate(24, 780)" filter="url(#fx7)">
         <rect width="416" height="240" fill="#FFE299"/>
         <g transform="translate(20, 20)">
-          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="0" y="17.82">cloudflared uses supervisor/ + edgediscovery/ to </tspan><tspan x="0" y="41.82">spread 4 HA connections across different Edge </tspan><tspan x="0" y="65.82">PoPs. Adding DNS/SRV discovery + region </tspan><tspan x="0" y="89.82">diversity to OriginSupervisor is the #1 HA upgrade </tspan><tspan x="0" y="113.82">for tunneld.</tspan></text>
+          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="0" y="17.82">cloudflared uses supervisor/ + edgediscovery/ to </tspan><tspan x="0" y="41.82">spread 4 HA connections across different Edge </tspan><tspan x="0" y="65.82">PoPs. Adding DNS/SRV discovery + region </tspan><tspan x="0" y="89.82">diversity to OriginSupervisor is the #1 HA upgrade </tspan><tspan x="0" y="113.82">for opentun.</tspan></text>
         </g>
         <g transform="translate(20, 204)">
           <text font-family="Inter" font-size="12" font-weight="500" fill="#000000" fill-opacity="0.5" letter-spacing="-0.13" xml:space="preserve"><tspan x="0" y="12.37">Design Direction</tspan></text>
@@ -365,7 +365,7 @@
         <text font-family="Inter" font-size="16" font-weight="700" fill="#115E59" xml:space="preserve"><tspan x="0" y="15.32">2. Edge Control Plane &amp; Registry</tspan></text>
       </g>
       <g transform="translate(24, 44)">
-        <text font-family="Inter" font-size="12" fill="#0D9488" xml:space="preserve"><tspan x="0" y="11.87">tunneld-edge (server.rs, registry.rs, router.rs)</tspan></text>
+        <text font-family="Inter" font-size="12" fill="#0D9488" xml:space="preserve"><tspan x="0" y="11.87">opentun-edge (server.rs, registry.rs, router.rs)</tspan></text>
       </g>
       <g transform="translate(24, 84)">
         <rect width="572" height="130" rx="12" ry="12" fill="#FFFFFF"/>
@@ -467,7 +467,7 @@
           </g>
         </g>
         <g transform="translate(18, 45)">
-          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">• Already in tunneld-proto: UpdateConfiguration, UpdateConfigurationResponse, </tspan><tspan x="0" y="29.87">SendLocalConfiguration</tspan></text>
+          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">• Already in opentun-proto: UpdateConfiguration, UpdateConfigurationResponse, </tspan><tspan x="0" y="29.87">SendLocalConfiguration</tspan></text>
         </g>
         <g transform="translate(18, 87)">
           <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">• Target Flow: Control API pushes versioned ingress/route config → Edge → Origin</tspan></text>
@@ -503,7 +503,7 @@
       <g transform="translate(24, 610)" filter="url(#fx15)">
         <rect width="416" height="240" fill="#D3BDFF"/>
         <g transform="translate(20, 20)">
-          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="0" y="17.82">tunneld-proto already defines </tspan><tspan x="0" y="41.82">UpdateConfiguration &amp; SendLocalConfiguration, </tspan><tspan x="0" y="65.82">and Cargo.toml already includes arc-swap! Wiring </tspan><tspan x="0" y="89.82">live config push over the control stream gives </tspan><tspan x="0" y="113.82">tunneld cloudflared-grade remote management.</tspan></text>
+          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="0" y="17.82">opentun-proto already defines </tspan><tspan x="0" y="41.82">UpdateConfiguration &amp; SendLocalConfiguration, </tspan><tspan x="0" y="65.82">and Cargo.toml already includes arc-swap! Wiring </tspan><tspan x="0" y="89.82">live config push over the control stream gives </tspan><tspan x="0" y="113.82">opentun cloudflared-grade remote management.</tspan></text>
         </g>
         <g transform="translate(20, 204)">
           <text font-family="Inter" font-size="12" font-weight="500" fill="#000000" fill-opacity="0.5" letter-spacing="-0.13" xml:space="preserve"><tspan x="0" y="12.37">Why this matters</tspan></text>

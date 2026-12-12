@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+FROM rust:slim AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p opentun-control
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --home /var/lib/opentun --create-home --shell /usr/sbin/nologin opentun
+COPY --from=builder /src/target/release/opentun-control /usr/local/bin/opentun-control
+USER opentun
+EXPOSE 20242/tcp
+ENTRYPOINT ["/usr/local/bin/opentun-control"]
+CMD ["--admin-listen", "0.0.0.0:20242"]

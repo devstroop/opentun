@@ -1,10 +1,18 @@
 # Kubernetes ingress controller (first slice)
 
-tunneld ships a minimal Kubernetes ingress controller in the `tunneld-k8s` crate.
-Today it watches `Ingress` resources and reconciles hostname-to-tunnel mappings
-into the edge's `EdgeState`; under the target split this moves to
-`tunneld-control` (removing `kube`/`k8s-openapi` from thin `tunneld-edge`),
-which then fans the resulting `EdgeSnapshot` deltas out to all thin edge PoPs.
+opentun ships a minimal Kubernetes ingress controller in the `opentun-k8s` crate.
+It watches `Ingress` resources and reconciles hostname-to-tunnel mappings into
+`opentun-control`, which owns the authoritative `EdgeState` and fans the
+resulting `EdgeSnapshot` deltas out to all thin `opentun-edge` PoPs (keeping
+`kube`/`k8s-openapi` out of thin edge nodes). The controller can run embedded
+in `opentun-control`:
+
+```sh
+opentun-control --k8s --kubeconfig ~/.kube/config --namespace opentun \
+  --edge-admin-url http://control:20242 --edge-admin-token "$ADMIN_TOKEN"
+```
+
+or as the standalone `opentun-k8s` binary.
 Eyeball HTTP traffic for those hostnames is then routed to the configured
 tunnel.
 
@@ -16,7 +24,7 @@ annotation:
 ```yaml
 metadata:
   annotations:
-    tunneld.io/tunnel-id: "0123456789abcdef0123456789abcdef"
+    opentun.io/tunnel-id: "0123456789abcdef0123456789abcdef"
 ```
 
 The value must be a 32-character lowercase/uppercase hex string (16 bytes). Each
@@ -34,15 +42,15 @@ Optionally filter by ingress class with `K8sConfig.ingress_class`.
 | `kubeconfig` | path (optional) | `None` | Path to kubeconfig. When unset, in-cluster/env inference is used. |
 | `namespace` | string (optional) | `None` (all) | Namespace to watch. |
 | `poll_interval` | duration | 30s | Polling interval between sync passes. |
-| `annotation` | string | `tunneld.io/tunnel-id` | Annotation key carrying the tunnel id. |
+| `annotation` | string | `opentun.io/tunnel-id` | Annotation key carrying the tunnel id. |
 | `ingress_class` | string (optional) | `None` | Only process ingresses of this class. |
 
 ## RBAC
 
-Apply `deploy/k8s/rbac.yaml` to grant the controller read access to ingresses:
+Apply `k8s/rbac.yaml` to grant the controller read access to ingresses:
 
 ```sh
-kubectl apply -f deploy/k8s/rbac.yaml
+kubectl apply -f k8s/rbac.yaml
 ```
 
 ## Limitations

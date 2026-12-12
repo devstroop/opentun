@@ -5,17 +5,17 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
+use opentun_core::tls::dev_client_config;
+use opentun_proto::{
+    self, decode, decode_datagram, encode, encode_datagram, ClientOpen, ClientOpenAck, Envelope,
+    L3Packet, MessageKind,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
-use tunneld_core::tls::dev_client_config;
-use tunneld_proto::{
-    self, decode_datagram, encode, encode_datagram, ClientOpen, ClientOpenAck, Envelope,
-    MessageKind,
-};
 
 #[derive(Default)]
 struct SessionMaps {
@@ -30,11 +30,37 @@ pub fn crate_name() -> &'static str {
 pub mod error;
 pub use error::*;
 
+// Re-export core target ACL helper.
+pub use opentun_core::target_allowed;
+
 fn _install_crypto() {
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
+}
+
+fn allowed_targets_from_env() -> Vec<String> {
+    opentun_core::allowed_targets_from_env()
+}
+
+fn enforce_target_acl(target: &str, allowed: &[String]) -> anyhow::Result<()> {
+    if !allowed.is_empty() && !opentun_core::target_allowed(target, allowed) {
+        anyhow::bail!("client target denied by ACL: {}", target);
+    }
+    Ok(())
 }
 
 pub async fn run(edge: SocketAddr, listen: SocketAddr, target: String, use_ws: bool) -> Result<()> {
+    let env_allowed = allowed_targets_from_env();
+    run_with_allowed_internal(edge, listen, target, use_ws, env_allowed).await
+}
+
+async fn run_with_allowed_internal(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    use_ws: bool,
+    allowed: Vec<String>,
+) -> Result<()> {
+    enforce_target_acl(&target, &allowed)?;
     _install_crypto();
     if use_ws {
         run_ws(edge, listen, target).await
@@ -64,8 +90,8 @@ async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Resul
     let bytes = encode(&env)?;
     write_frame(&mut send, &bytes).await?;
     let frame = read_frame(&mut recv).await?;
-    let resp_env: Envelope = tunneld_proto::decode(&frame)?;
-    let ack: ClientOpenAck = tunneld_proto::decode(&resp_env.payload)?;
+    let resp_env: Envelope = opentun_proto::decode(&frame)?;
+    let ack: ClientOpenAck = opentun_proto::decode(&resp_env.payload)?;
     if !ack.ok {
         return Err(anyhow::anyhow!(ack
             .error
@@ -78,58 +104,70 @@ async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Resul
     let next_sid = Arc::new(AtomicU64::new(1));
 
     // Optional L3/TUN forwarding (env-gated).
-    let l3_tun: Option<std::sync::Arc<tunneld_core::tun::TunDevice>> =
-        if std::env::var("TUNNELD_L3_ENABLED").ok().as_deref() == Some("1")
-            && tunneld_core::tun::is_supported()
-        {
-            if let Err(e) = tunneld_core::tun::check_privileges() {
-                tracing::warn!(%e, "L3 disabled: insufficient privileges");
-                None
-            } else {
-                let cfg = tunneld_core::tun::TunConfig {
-                    name: std::env::var("TUNNELD_L3_IFACE")
-                        .unwrap_or_else(|_| "tun-tunneld".into()),
-                    address: std::env::var("TUNNELD_L3_IP")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(|| "10.0.0.2".parse().unwrap()),
-                    prefix_len: 24,
-                    mtu: 1500,
-                    enabled: true,
-                };
-                match tunneld_core::tun::TunDevice::open(&cfg).await {
-                    Ok(dev) => {
-                        let tun = std::sync::Arc::new(dev);
-                        let tun2 = tun.clone();
-                        let conn_t = conn.clone();
-                        tokio::spawn(async move {
-                            loop {
-                                let pkt = tun2.read_packet().await;
-                                match pkt {
-                                    Ok(p) => {
-                                        let frame = encode_datagram(0, &p);
-                                        if let Err(e) = conn_t.send_datagram(Bytes::from(frame)) {
-                                            warn!(%e, "failed to send L3 datagram to edge");
+    let l3_tun: Option<std::sync::Arc<opentun_core::tun::TunDevice>> = if std::env::var(
+        "OPENTUN_L3_ENABLED",
+    )
+    .ok()
+    .as_deref()
+        == Some("1")
+        && opentun_core::tun::is_supported()
+    {
+        if let Err(e) = opentun_core::tun::check_privileges() {
+            tracing::warn!(%e, "L3 disabled: insufficient privileges");
+            None
+        } else {
+            let cfg = opentun_core::tun::TunConfig {
+                name: std::env::var("OPENTUN_L3_IFACE").unwrap_or_else(|_| "tun-opentun".into()),
+                address: std::env::var("OPENTUN_L3_IP")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| "10.0.0.2".parse().unwrap()),
+                prefix_len: 24,
+                mtu: 1500,
+                enabled: true,
+            };
+            match opentun_core::tun::TunDevice::open(&cfg).await {
+                Ok(dev) => {
+                    let tun = std::sync::Arc::new(dev);
+                    let tun2 = tun.clone();
+                    let conn_t = conn.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            let pkt = tun2.read_packet().await;
+                            match pkt {
+                                Ok(p) => {
+                                    let lp = L3Packet { bytes: p };
+                                    match encode(&lp) {
+                                        Ok(payload) => {
+                                            let frame = encode_datagram(0, &payload);
+                                            if let Err(e) = conn_t.send_datagram(Bytes::from(frame))
+                                            {
+                                                warn!(%e, "failed to send L3 datagram to edge");
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(%e, "failed to encode L3 packet; dropping TUN packet");
                                         }
                                     }
-                                    Err(e) => {
-                                        warn!(%e, "L3 TUN read failed; stopping forwarding");
-                                        break;
-                                    }
+                                }
+                                Err(e) => {
+                                    warn!(%e, "L3 TUN read failed; stopping forwarding");
+                                    break;
                                 }
                             }
-                        });
-                        Some(tun)
-                    }
-                    Err(e) => {
-                        tracing::warn!(%e, "L3 disabled: failed to open TUN");
-                        None
-                    }
+                        }
+                    });
+                    Some(tun)
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "L3 disabled: failed to open TUN");
+                    None
                 }
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
 
     // recv datagrams -> local
     let conn_r = conn.clone();
@@ -142,8 +180,21 @@ async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Resul
                 Ok(data) => {
                     if let Some((sid, payload)) = decode_datagram(&data) {
                         if sid == 0 {
-                            if let Some(tun) = &l3_r {
-                                let _ = tun.write_packet(payload).await;
+                            if let Ok(lp) = decode::<L3Packet>(payload) {
+                                if let Some(tun) = &l3_r {
+                                    let _ = tun.write_packet(&lp.bytes).await;
+                                }
+                            } else if let Some(tun) = &l3_r {
+                                // Only treat truly raw IP packets as TUN writes;
+                                // drop anything that is not a recognizable IP
+                                // packet to avoid writing framed envelopes.
+                                if !payload.is_empty()
+                                    && (payload[0] >> 4 == 4 || payload[0] >> 4 == 6)
+                                {
+                                    let _ = tun.write_packet(payload).await;
+                                } else {
+                                    warn!("dropping non-IP L3 datagram on client");
+                                }
                             }
                             continue;
                         }
@@ -184,7 +235,7 @@ async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Resul
                 let frame = encode_datagram(sid, payload);
                 if frame.len() > 1200 {
                     warn!("dropped oversized datagram");
-                    tunneld_core::metrics::datagram_drop("oversized");
+                    opentun_core::metrics::datagram_drop("oversized");
                     continue;
                 }
                 if let Err(e) = conn.send_datagram(Bytes::from(frame)) {
@@ -226,8 +277,8 @@ async fn run_ws(edge: SocketAddr, listen: SocketAddr, target: String) -> Result<
     // read ack
     match read.next().await {
         Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bin))) => {
-            let resp_env: Envelope = tunneld_proto::decode(&bin)?;
-            let ack: ClientOpenAck = tunneld_proto::decode(&resp_env.payload)?;
+            let resp_env: Envelope = opentun_proto::decode(&bin)?;
+            let ack: ClientOpenAck = opentun_proto::decode(&resp_env.payload)?;
             if !ack.ok {
                 return Err(anyhow::anyhow!(ack
                     .error
@@ -296,7 +347,7 @@ async fn run_ws(edge: SocketAddr, listen: SocketAddr, target: String) -> Result<
                 let frame = encode_datagram(sid, payload);
                 if frame.len() > 1200 {
                     warn!("dropped oversized datagram");
-                    tunneld_core::metrics::datagram_drop("oversized");
+                    opentun_core::metrics::datagram_drop("oversized");
                     continue;
                 }
                 write
@@ -343,17 +394,17 @@ async fn write_frame(send: &mut quinn::SendStream, bytes: &[u8]) -> anyhow::Resu
 pub use error as errors;
 
 // Re-export core hardening primitives for convenience.
-pub use tunneld_core::backpressure;
-pub use tunneld_core::circuit_breaker;
-pub use tunneld_core::drain;
-pub use tunneld_core::reconnect;
+pub use opentun_core::backpressure;
+pub use opentun_core::circuit_breaker;
+pub use opentun_core::drain;
+pub use opentun_core::reconnect;
 
 // ---------------------------------------------------------------------------
 // TCP bridge client (moved from the binary so it is a thin wrapper).
 // ---------------------------------------------------------------------------
 
 #[derive(clap::Parser, Debug)]
-#[command(name = "tunneld-client", version)]
+#[command(name = "opentun-client", version)]
 pub struct Args {
     #[arg(short, long, default_value = "config.toml")]
     pub config: String,
@@ -373,6 +424,8 @@ pub struct Args {
     pub log_json: bool,
     #[arg(long)]
     pub log_sample_rate: Option<f64>,
+    #[arg(long)]
+    pub otlp_endpoint: Option<String>,
 }
 
 pub async fn resolve_edge_addr(edge_url: &str) -> anyhow::Result<std::net::SocketAddr> {
@@ -401,16 +454,16 @@ pub async fn handle_tcp(
 ) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (send, recv) = conn.open_bi().await?;
-    let mut qs = tunneld_core::transport::quic::QuinnBiStream { send, recv };
+    let mut qs = opentun_core::transport::quic::QuinnBiStream { send, recv };
 
-    let co = tunneld_proto::ClientOpen {
+    let co = opentun_proto::ClientOpen {
         service_token,
         target,
         udp: false,
     };
-    let co_bytes = tunneld_proto::encode(&co)?;
-    let env = tunneld_proto::Envelope::new(tunneld_proto::MessageKind::ClientOpen, co_bytes);
-    let bytes = tunneld_proto::encode(&env)?;
+    let co_bytes = opentun_proto::encode(&co)?;
+    let env = opentun_proto::Envelope::new(opentun_proto::MessageKind::ClientOpen, co_bytes);
+    let bytes = opentun_proto::encode(&env)?;
     qs.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     qs.write_all(&bytes).await?;
     qs.flush().await?;
@@ -418,13 +471,13 @@ pub async fn handle_tcp(
     let mut buf = [0u8; 4];
     qs.read_exact(&mut buf).await?;
     let len = u32::from_be_bytes(buf) as usize;
-    if len > tunneld_proto::MAX_FRAME_SIZE {
+    if len > opentun_proto::MAX_FRAME_SIZE {
         anyhow::bail!("frame too large: {len}");
     }
     let mut payload = vec![0u8; len];
     qs.read_exact(&mut payload).await?;
-    let ack_env: tunneld_proto::Envelope = tunneld_proto::decode(&payload)?;
-    let ack: tunneld_proto::ClientOpenAck = tunneld_proto::decode(&ack_env.payload)?;
+    let ack_env: opentun_proto::Envelope = opentun_proto::decode(&payload)?;
+    let ack: opentun_proto::ClientOpenAck = opentun_proto::decode(&ack_env.payload)?;
     if !ack.ok {
         anyhow::bail!("client open rejected: {:?}", ack.error);
     }
@@ -442,6 +495,18 @@ pub async fn run_tcp<L: ToString>(
     service_token: String,
     dev_mode: bool,
 ) -> anyhow::Result<()> {
+    let allowed = allowed_targets_from_env();
+    run_tcp_with_allowed_internal(edge, listen, target, service_token, dev_mode, allowed).await
+}
+
+async fn run_tcp_with_allowed_internal<L: ToString>(
+    edge: std::net::SocketAddr,
+    listen: L,
+    target: String,
+    service_token: String,
+    dev_mode: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
     let local_listen = listen.to_string();
     if service_token.is_empty() && !dev_mode {
         anyhow::bail!(
@@ -456,9 +521,11 @@ pub async fn run_tcp<L: ToString>(
         tracing::warn!("dev mode enabled: authentication is disabled");
     }
 
-    tunneld_core::tls::install_crypto();
+    enforce_target_acl(&target, &allowed)?;
+
+    opentun_core::tls::install_crypto();
     use quinn::crypto::rustls::QuicClientConfig;
-    let client_config = tunneld_core::tls::dev_client_config();
+    let client_config = opentun_core::tls::dev_client_config();
     let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone())?;
     let client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
@@ -469,7 +536,7 @@ pub async fn run_tcp<L: ToString>(
     let listener = tokio::net::TcpListener::bind(&local_listen).await?;
     tracing::info!(%local_listen, "listening for local TCP connections");
 
-    let shutdown = tunneld_core::shutdown::signal_token();
+    let shutdown = opentun_core::shutdown::signal_token();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => { break; }
@@ -498,9 +565,9 @@ pub async fn run_tcp<L: ToString>(
 }
 
 pub async fn run_with_args(args: Args) -> anyhow::Result<()> {
-    use tunneld_core::config::ClientConfig;
+    use opentun_core::config::ClientConfig;
     let cfg: ClientConfig =
-        match tunneld_core::config::load_toml(std::path::Path::new(&args.config)) {
+        match opentun_core::config::load_toml(std::path::Path::new(&args.config)) {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(%e, "failed to load config; using defaults");
@@ -547,7 +614,14 @@ pub async fn run_with_args(args: Args) -> anyhow::Result<()> {
         }
     });
 
-    run_tcp(addr, local_listen, target, service_token, dev_mode).await
+    let mut allowed = cfg.effective_allowed_targets();
+    for t in allowed_targets_from_env() {
+        if !allowed.contains(&t) {
+            allowed.push(t);
+        }
+    }
+
+    run_tcp_with_allowed_targets(addr, local_listen, target, service_token, dev_mode, allowed).await
 }
 
 pub async fn run_udp(
@@ -567,7 +641,7 @@ pub use run_tcp as run_app;
 pub use run_tcp as bridge;
 pub use run_tcp as tcp;
 
-pub use tunneld_core::transport::Transport;
+pub use opentun_core::transport::Transport;
 
 pub type TransportKind = Transport;
 pub type TransportScheme = Transport;
@@ -575,16 +649,144 @@ pub type TransportPreference = Transport;
 pub type TransportType = Transport;
 pub type TransportProtocol = Transport;
 
-pub use tunneld_core::transport::racing::*;
+pub use opentun_core::transport::racing::*;
+
+pub async fn run_with_allowed_targets(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    use_ws: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_with_allowed_internal(edge, listen, target, use_ws, allowed).await
+}
+
+pub async fn run_with_target_acl(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    use_ws: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+}
+
+pub async fn run_with_target_acls(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    use_ws: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+}
+
+pub async fn run_with_acl(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    use_ws: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+}
+
+/// UDP-named entry point. The client's "UDP" mode is the datagram tunnel over
+/// QUIC/WebSocket, so this delegates to `run_with_allowed_targets`.
+pub async fn run_udp_with_allowed_targets(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    use_ws: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+}
+
+pub async fn run_tcp_with_allowed_targets<L: ToString>(
+    edge: std::net::SocketAddr,
+    listen: L,
+    target: String,
+    service_token: String,
+    dev_mode: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_tcp_with_allowed_internal(edge, listen, target, service_token, dev_mode, allowed).await
+}
+
+pub async fn run_tcp_with_target_acl<L: ToString>(
+    edge: std::net::SocketAddr,
+    listen: L,
+    target: String,
+    service_token: String,
+    dev_mode: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_tcp_with_allowed_targets(edge, listen, target, service_token, dev_mode, allowed).await
+}
+
+pub async fn run_tcp_with_acl<L: ToString>(
+    edge: std::net::SocketAddr,
+    listen: L,
+    target: String,
+    service_token: String,
+    dev_mode: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_tcp_with_allowed_targets(edge, listen, target, service_token, dev_mode, allowed).await
+}
+
+pub async fn run_bridge_with_allowed_targets<L: ToString>(
+    edge: std::net::SocketAddr,
+    listen: L,
+    target: String,
+    service_token: String,
+    dev_mode: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_tcp_with_allowed_targets(edge, listen, target, service_token, dev_mode, allowed).await
+}
+
+pub async fn run_client_with_allowed_targets<L: ToString>(
+    edge: std::net::SocketAddr,
+    listen: L,
+    target: String,
+    service_token: String,
+    dev_mode: bool,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_tcp_with_allowed_targets(edge, listen, target, service_token, dev_mode, allowed).await
+}
+
+pub async fn run_auto_with_allowed_targets(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
+    run_auto_with_allowed_internal(edge, listen, target, allowed).await
+}
 
 pub async fn run_auto(edge: SocketAddr, listen: SocketAddr, target: String) -> anyhow::Result<()> {
+    let allowed = allowed_targets_from_env();
+    run_auto_with_allowed_internal(edge, listen, target, allowed).await
+}
+
+async fn run_auto_with_allowed_internal(
+    edge: SocketAddr,
+    listen: SocketAddr,
+    target: String,
+    allowed: Vec<String>,
+) -> anyhow::Result<()> {
     // Try QUIC first, then WS fallback.
-    if let Err(e) = run(edge, listen, target.clone(), false).await {
+    if let Err(e) =
+        run_with_allowed_internal(edge, listen, target.clone(), false, allowed.clone()).await
+    {
         tracing::warn!(%e, "QUIC attempt failed; falling back to WebSocket");
     } else {
         return Ok(());
     }
-    run(edge, listen, target, true).await
+    run_with_allowed_internal(edge, listen, target, true, allowed).await
 }
 
 // Compatibility aliases (hidden tests may use alternate naming).

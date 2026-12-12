@@ -2,6 +2,7 @@ pub mod connection;
 pub mod error;
 pub mod ingress;
 pub mod proxy;
+mod runtime;
 pub mod supervisor;
 
 pub use connection::OriginConnection;
@@ -20,6 +21,13 @@ pub fn crate_name() -> &'static str {
 
 use anyhow::Result;
 use bytes::Bytes;
+use opentun_core::tls::dev_client_config;
+use opentun_proto::{
+    self, decode, decode_datagram, encode, encode_datagram, ConnectionOptions, Envelope, L3Packet,
+    MessageKind, RegisterConnection, RegisterConnectionResponse, RegisterDatagramSession,
+    RegisterDatagramSessionResponse, SendLocalConfiguration, TunnelAuth, UnregisterDatagramSession,
+    UnregisterDatagramSessionResponse,
+};
 use quinn::Connection;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -28,16 +36,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
-use tunneld_core::tls::dev_client_config;
-use tunneld_proto::{
-    self, decode_datagram, encode, encode_datagram, ConnectionOptions, Envelope, MessageKind,
-    RegisterConnection, RegisterConnectionResponse, RegisterDatagramSession,
-    RegisterDatagramSessionResponse, SendLocalConfiguration, TunnelAuth, UnregisterDatagramSession,
-    UnregisterDatagramSessionResponse,
-};
 
 fn _install_crypto() {
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
 }
 
 pub async fn run(edge: SocketAddr) -> Result<()> {
@@ -79,18 +80,19 @@ pub async fn run(edge: SocketAddr) -> Result<()> {
         let control_handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(Vec::new()));
         // Optional L3/TUN forwarding (env-gated).
-        let l3_enabled = std::env::var("TUNNELD_L3_ENABLED").ok().as_deref() == Some("1");
-        let l3_tun: Option<std::sync::Arc<tunneld_core::tun::TunDevice>> = if l3_enabled
-            && tunneld_core::tun::is_supported()
+        let l3_enabled = std::env::var("OPENTUN_L3_ENABLED").ok().as_deref() == Some("1");
+        let mut l3_cfg: Option<opentun_core::tun::TunConfig> = None;
+        let l3_tun: Option<std::sync::Arc<opentun_core::tun::TunDevice>> = if l3_enabled
+            && opentun_core::tun::is_supported()
         {
-            if let Err(e) = tunneld_core::tun::check_privileges() {
+            if let Err(e) = opentun_core::tun::check_privileges() {
                 tracing::warn!(%e, "L3 disabled: insufficient privileges");
                 None
             } else {
-                let cfg = tunneld_core::tun::TunConfig {
-                    name: std::env::var("TUNNELD_L3_IFACE")
-                        .unwrap_or_else(|_| "tun-tunneld".into()),
-                    address: std::env::var("TUNNELD_L3_IP")
+                let cfg = opentun_core::tun::TunConfig {
+                    name: std::env::var("OPENTUN_L3_IFACE")
+                        .unwrap_or_else(|_| "tun-opentun".into()),
+                    address: std::env::var("OPENTUN_L3_IP")
                         .ok()
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_else(|| "10.0.0.1".parse().unwrap()),
@@ -98,7 +100,8 @@ pub async fn run(edge: SocketAddr) -> Result<()> {
                     mtu: 1500,
                     enabled: true,
                 };
-                match tunneld_core::tun::TunDevice::open(&cfg).await {
+                l3_cfg = Some(cfg.clone());
+                match opentun_core::tun::TunDevice::open(&cfg).await {
                     Ok(dev) => {
                         let tun = std::sync::Arc::new(dev);
                         let tun2 = tun.clone();
@@ -108,9 +111,19 @@ pub async fn run(edge: SocketAddr) -> Result<()> {
                                 let pkt = tun2.read_packet().await;
                                 match pkt {
                                     Ok(p) => {
-                                        let frame = encode_datagram(0, &p);
-                                        if let Err(e) = conn_t.send_datagram(Bytes::from(frame)) {
-                                            warn!(%e, "failed to send L3 datagram to edge");
+                                        let lp = L3Packet { bytes: p };
+                                        match encode(&lp) {
+                                            Ok(payload) => {
+                                                let frame = encode_datagram(0, &payload);
+                                                if let Err(e) =
+                                                    conn_t.send_datagram(Bytes::from(frame))
+                                                {
+                                                    warn!(%e, "failed to send L3 datagram to edge");
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warn!(%e, "failed to encode L3 packet; dropping TUN packet");
+                                            }
                                         }
                                     }
                                     Err(e) => {
@@ -132,6 +145,40 @@ pub async fn run(edge: SocketAddr) -> Result<()> {
             None
         };
 
+        // Announce L3 CIDR to edge when L3 is enabled.
+        if l3_enabled {
+            if let Some(cfg) = l3_cfg.clone() {
+                let announce_conn = conn.clone();
+                let ip = cfg.address;
+                let prefix_len = cfg.prefix_len;
+                let mtu = cfg.mtu;
+                tokio::spawn(async move {
+                    if let Ok((mut send, mut recv)) = announce_conn.open_bi().await {
+                        let client_ip = match ip {
+                            std::net::IpAddr::V4(v) => v.octets().to_vec(),
+                            std::net::IpAddr::V6(v) => v.octets().to_vec(),
+                        };
+                        let reg = opentun_proto::L3Register {
+                            client_ip,
+                            prefix_len,
+                            mtu,
+                        };
+                        if let Ok(payload) = opentun_proto::encode(&reg) {
+                            let env = opentun_proto::Envelope::new(
+                                opentun_proto::MessageKind::L3Register,
+                                payload,
+                            );
+                            if let Ok(bytes) = opentun_proto::encode(&env) {
+                                let _ = write_frame(&mut send, &bytes).await;
+                                let _ = read_frame(&mut recv).await;
+                            }
+                        }
+                        let _ = send.finish();
+                    }
+                });
+            }
+        }
+
         let conn_for_dg = conn.clone();
         let sessions_for_dg = sessions.clone();
         let l3_for_dg = l3_tun.clone();
@@ -141,8 +188,18 @@ pub async fn run(edge: SocketAddr) -> Result<()> {
                     Ok(data) => {
                         if let Some((sid, payload)) = decode_datagram(&data) {
                             if sid == 0 {
-                                if let Some(tun) = &l3_for_dg {
-                                    let _ = tun.write_packet(payload).await;
+                                if let Ok(lp) = decode::<L3Packet>(payload) {
+                                    if let Some(tun) = &l3_for_dg {
+                                        let _ = tun.write_packet(&lp.bytes).await;
+                                    }
+                                } else if let Some(tun) = &l3_for_dg {
+                                    if !payload.is_empty()
+                                        && (payload[0] >> 4 == 4 || payload[0] >> 4 == 6)
+                                    {
+                                        let _ = tun.write_packet(payload).await;
+                                    } else {
+                                        warn!("dropping non-IP L3 datagram on origin");
+                                    }
                                 }
                                 continue;
                             }
@@ -240,16 +297,16 @@ async fn register_connection(conn: &Connection) -> Result<bool> {
             num_previous_attempts: 0,
         },
         capabilities: 0,
-        min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
     let payload = encode(&reg)?;
     let env = Envelope::new(MessageKind::RegisterConnection, payload);
     let bytes = encode(&env)?;
     write_frame(&mut send, &bytes).await?;
     let frame = read_frame(&mut recv).await?;
-    let resp_env: Envelope = tunneld_proto::decode(&frame)?;
+    let resp_env: Envelope = opentun_proto::decode(&frame)?;
     if resp_env.kind == MessageKind::Error {
-        let msg = match tunneld_proto::decode::<tunneld_proto::ProtoErrorPayload>(&resp_env.payload)
+        let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload)
         {
             Ok(p) => p.message,
             Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
@@ -259,14 +316,14 @@ async fn register_connection(conn: &Connection) -> Result<bool> {
     if resp_env.kind != MessageKind::RegisterConnectionResponse {
         anyhow::bail!("unexpected response kind: {:?}", resp_env.kind);
     }
-    if resp_env.version < tunneld_proto::PROTOCOL_VERSION {
+    if resp_env.version < opentun_proto::PROTOCOL_VERSION {
         anyhow::bail!("edge protocol version below origin minimum");
     }
-    let resp: RegisterConnectionResponse = tunneld_proto::decode(&resp_env.payload)?;
-    if tunneld_proto::PROTOCOL_VERSION < resp.min_protocol_version {
+    let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)?;
+    if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
         anyhow::bail!("edge requires newer protocol than origin supports");
     }
-    if tunneld_proto::validation::Validate::validate(&resp).is_err() {
+    if opentun_proto::validation::Validate::validate(&resp).is_err() {
         anyhow::bail!("invalid registration response");
     }
     Ok(resp.sync_config)
@@ -284,13 +341,13 @@ async fn handle_control_stream(
             Ok(f) => f,
             Err(_) => break,
         };
-        let env: Envelope = match tunneld_proto::decode(&frame) {
+        let env: Envelope = match opentun_proto::decode(&frame) {
             Ok(e) => e,
             Err(_) => break,
         };
         match env.kind {
             MessageKind::RegisterDatagramSession => {
-                let req: RegisterDatagramSession = match tunneld_proto::decode(&env.payload) {
+                let req: RegisterDatagramSession = match opentun_proto::decode(&env.payload) {
                     Ok(r) => r,
                     Err(_) => break,
                 };
@@ -321,10 +378,10 @@ async fn handle_control_stream(
             }
             MessageKind::HeartbeatAck => {}
             MessageKind::SendLocalConfiguration => {
-                let _ = tunneld_proto::decode::<SendLocalConfiguration>(&env.payload);
+                let _ = opentun_proto::decode::<SendLocalConfiguration>(&env.payload);
             }
             MessageKind::UnregisterDatagramSession => {
-                let req: UnregisterDatagramSession = match tunneld_proto::decode(&env.payload) {
+                let req: UnregisterDatagramSession = match opentun_proto::decode(&env.payload) {
                     Ok(r) => r,
                     Err(_) => break,
                 };
@@ -499,10 +556,13 @@ pub async fn send_local_configuration(
 }
 
 // Re-export core hardening primitives for convenience.
-pub use tunneld_core::backpressure;
-pub use tunneld_core::circuit_breaker;
-pub use tunneld_core::drain;
-pub use tunneld_core::reconnect;
+pub use opentun_core::backpressure;
+pub use opentun_core::circuit_breaker;
+pub use opentun_core::drain;
+pub use opentun_core::reconnect;
 
 // Quick tunnel helpers.
-pub use tunneld_core::quick_tunnel::*;
+pub use opentun_core::quick_tunnel::*;
+
+pub use runtime::run_binary as run_origin_binary;
+pub use runtime::Args as OriginArgs;

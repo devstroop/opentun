@@ -1,17 +1,17 @@
 //! TCP/WebSocket edge helpers (spawn_edge) preserving the v1 API.
 
+#[cfg(feature = "dev-tls")]
+use opentun_core::tls::dev_server_config;
+use opentun_proto::{
+    decode, encode, BodyChunk, BodyEnd, Envelope, HttpRequestHead, HttpResponseHead, MessageKind,
+    TcpAck, TcpOpen,
+};
 use quinn::crypto::rustls::QuicServerConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing;
-#[cfg(feature = "dev-tls")]
-use tunneld_core::tls::dev_server_config;
-use tunneld_proto::{
-    decode, encode, BodyChunk, BodyEnd, Envelope, HttpRequestHead, HttpResponseHead, MessageKind,
-    TcpAck, TcpOpen,
-};
 
 pub type EdgeState = crate::registry::EdgeState;
 
@@ -30,7 +30,7 @@ pub async fn spawn_edge_with_config(
     http_proxy: bool,
     socks_proxy: bool,
     tcp_target: Option<(String, u16)>,
-    config: &tunneld_core::config::EdgeConfig,
+    config: &opentun_core::config::EdgeConfig,
 ) -> anyhow::Result<EdgeHandle> {
     // QUIC origin listener
     let server_config = dev_server_config();
@@ -165,7 +165,7 @@ pub async fn spawn_edge(
     socks_proxy: bool,
     tcp_target: Option<(String, u16)>,
 ) -> anyhow::Result<EdgeHandle> {
-    let config = tunneld_core::config::EdgeConfig::default();
+    let config = opentun_core::config::EdgeConfig::default();
     spawn_edge_with_config(tcp_proxy, http_proxy, socks_proxy, tcp_target, &config).await
 }
 
@@ -188,7 +188,7 @@ pub async fn spawn_edge_with_config(
     http_proxy: bool,
     socks_proxy: bool,
     tcp_target: Option<(String, u16)>,
-    _config: &tunneld_core::config::EdgeConfig,
+    _config: &opentun_core::config::EdgeConfig,
 ) -> anyhow::Result<EdgeHandle> {
     let _ = (tcp_proxy, http_proxy, socks_proxy, tcp_target);
     Err(anyhow::anyhow!(
@@ -208,26 +208,26 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                 if env.kind != MessageKind::RegisterConnection {
                     break;
                 }
-                use tunneld_proto::RegisterConnection;
+                use opentun_proto::RegisterConnection;
                 let reg: RegisterConnection = match decode(&env.payload) {
                     Ok(r) => r,
                     Err(_) => break,
                 };
-                if env.version < tunneld_proto::PROTOCOL_VERSION {
+                if env.version < opentun_proto::PROTOCOL_VERSION {
                     tracing::warn!(
                         version = env.version,
                         "origin protocol version below edge minimum"
                     );
                     break;
                 }
-                if tunneld_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+                if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
                     tracing::warn!(
                         min = reg.min_protocol_version,
                         "origin requires newer protocol than edge supports"
                     );
                     break;
                 }
-                if tunneld_proto::validation::Validate::validate(&reg).is_err() {
+                if opentun_proto::validation::Validate::validate(&reg).is_err() {
                     tracing::warn!("origin registration rejected: invalid registration");
                     break;
                 }
@@ -241,8 +241,15 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                         break;
                     }
                 }
+                let negotiated_caps = opentun_proto::negotiate_capabilities(
+                    reg.capabilities,
+                    opentun_proto::EDGE_CAPABILITIES,
+                );
                 let transport = crate::registry::transport_from_conn(conn.clone());
                 state.conns.insert(reg.tunnel_id, conn.clone());
+                state
+                    .conn_capabilities
+                    .insert(reg.tunnel_id, negotiated_caps);
                 // Unified origin connection registry (ActiveConn).
                 state.registry.register(
                     crate::registry::ActiveConn::new_with_tenant(
@@ -250,7 +257,8 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                         reg.conn_index,
                         reg.auth.account_tag.clone(),
                     )
-                    .with_connection(conn.clone()),
+                    .with_connection(conn.clone())
+                    .with_capabilities(negotiated_caps),
                 );
                 // Share the unified transport map so eyeball/router see this origin.
                 state.connections.insert(reg.tunnel_id, transport.clone());
@@ -260,25 +268,27 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                         .connections
                         .remove_if(&reg.tunnel_id, |_, t| std::sync::Arc::ptr_eq(t, &transport));
                     let sid = conn.stable_id();
-                    state
+                    let removed_conn = state
                         .conns
                         .remove_if(&reg.tunnel_id, |_, c| c.stable_id() == sid);
+                    // Only drop capabilities if this connection actually owned
+                    // the conns entry, so a newer connection's caps survive.
+                    if removed_conn.is_some() {
+                        state.conn_capabilities.remove(&reg.tunnel_id);
+                    }
                     tracing::warn!(tenant = %reg.auth.account_tag, "origin registration rejected: tenant connection limit");
                     return Ok(());
                 }
                 let tunnel_id = reg.tunnel_id;
                 let sid = conn.stable_id();
-                use tunneld_proto::RegisterConnectionResponse;
+                use opentun_proto::RegisterConnectionResponse;
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
                     location: "local".into(),
                     remotely_managed: false,
                     sync_config: true,
-                    capabilities: tunneld_proto::negotiate_capabilities(
-                        reg.capabilities,
-                        tunneld_proto::EDGE_CAPABILITIES,
-                    ),
-                    min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+                    capabilities: negotiated_caps,
+                    min_protocol_version: opentun_proto::PROTOCOL_VERSION,
                 };
                 let resp_env = Envelope::new(
                     MessageKind::RegisterConnectionResponse,
@@ -290,13 +300,18 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                     let _ = (send, recv);
                 });
                 conn.closed().await;
-                state
+                let removed_conn = state
                     .conns
                     .remove_if(&tunnel_id, |_, c| c.stable_id() == sid);
                 state
                     .connections
                     .remove_if(&tunnel_id, |_, t| std::sync::Arc::ptr_eq(t, &transport));
                 state.registry.remove(tunnel_id);
+                // Only drop capabilities if this connection owned the conns
+                // entry, so a newer connection's caps survive.
+                if removed_conn.is_some() {
+                    state.conn_capabilities.remove(&tunnel_id);
+                }
                 state.unregister_connection_tenant(tunnel_id);
                 return Ok(());
             }
@@ -336,7 +351,7 @@ async fn handle_tcp_proxy(
     state: Arc<EdgeState>,
 ) -> anyhow::Result<()> {
     let _bp_guard =
-        tunneld_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
+        opentun_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
     if !_bp_guard.acquired() {
         tracing::warn!("tcp proxy rejected: stream limit exceeded");
         // Explicitly close the client connection so the rejection is observable
@@ -401,7 +416,7 @@ async fn handle_socks_proxy(
     state: Arc<EdgeState>,
 ) -> anyhow::Result<()> {
     let _bp_guard =
-        tunneld_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
+        opentun_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
     if !_bp_guard.acquired() {
         tracing::warn!("socks proxy rejected: stream limit exceeded");
         // Best-effort SOCKS5 general-failure reply.
@@ -571,9 +586,9 @@ async fn handle_http_proxy(
     state: Arc<EdgeState>,
 ) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
-    let _guard = tunneld_core::metrics::proxy_streams_active_guard();
+    let _guard = opentun_core::metrics::proxy_streams_active_guard();
     let res = handle_http_proxy_inner(client, state).await;
-    tunneld_core::metrics::stream_duration_seconds(start.elapsed().as_secs_f64());
+    opentun_core::metrics::stream_duration_seconds(start.elapsed().as_secs_f64());
     res
 }
 
@@ -582,7 +597,7 @@ async fn handle_http_proxy_inner(
     state: Arc<EdgeState>,
 ) -> anyhow::Result<()> {
     let _bp_guard =
-        tunneld_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
+        opentun_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
     if !_bp_guard.acquired() {
         let _ = client
             .write_all(
@@ -1015,10 +1030,10 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> anyhow::Result<Envelope>
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > tunneld_proto::MAX_FRAME_SIZE {
-        return Err(anyhow::anyhow!(tunneld_proto::ProtoError::FrameTooLarge(
+    if len > opentun_proto::MAX_FRAME_SIZE {
+        return Err(anyhow::anyhow!(opentun_proto::ProtoError::FrameTooLarge(
             len,
-            tunneld_proto::MAX_FRAME_SIZE
+            opentun_proto::MAX_FRAME_SIZE
         )));
     }
     let mut buf = vec![0u8; len];
@@ -1033,4 +1048,57 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, env: &Envelope) -> anyhow
     w.write_all(&bytes).await?;
     w.flush().await?;
     Ok(())
+}
+
+/// SNI TLS passthrough: peek the ClientHello, resolve the tunnel by SNI, and
+/// relay the raw TLS stream to the origin without terminating TLS.
+pub async fn handle_sni_passthrough(
+    mut client: tokio::net::TcpStream,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<()> {
+    let mut buf = vec![0u8; 4096];
+    let n = client.peek(&mut buf).await.unwrap_or(0);
+    if n == 0 {
+        return Ok(());
+    }
+    let sni = opentun_core::tls::parse_sni_from_client_hello(&buf[..n]);
+    // Gate on passthrough eligibility: global passthrough mode must be on, or the
+    // resolved SNI host must itself be a passthrough host. Otherwise terminate.
+    let eligible = sni
+        .as_ref()
+        .map(|h| {
+            crate::router::is_passthrough_mode(&state)
+                || crate::router::is_sni_passthrough_host(&state, h)
+        })
+        .unwrap_or(false);
+    if !eligible {
+        let _ = client.shutdown().await;
+        return Ok(());
+    }
+    let tunnel_id = sni
+        .as_ref()
+        .and_then(|h| crate::router::resolve_tunnel_for_host(&state, h));
+    let transport = tunnel_id.and_then(|id| state.connections.get(&id).map(|v| v.clone()));
+    if let Some(transport) = transport {
+        if let Ok((mut origin, _)) = transport.open_bi().await {
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut origin).await;
+            return Ok(());
+        }
+    }
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+pub async fn handle_tls_passthrough(
+    client: tokio::net::TcpStream,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<()> {
+    handle_sni_passthrough(client, state).await
+}
+
+pub async fn handle_passthrough(
+    client: tokio::net::TcpStream,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<()> {
+    handle_sni_passthrough(client, state).await
 }

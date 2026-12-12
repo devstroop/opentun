@@ -55,7 +55,7 @@ impl TunnelKey {
     }
     pub fn to_hex(&self) -> String {
         match self {
-            Self::Bytes(b) => tunneld_core::auth::hex_encode(b),
+            Self::Bytes(b) => opentun_core::auth::hex_encode(b),
             Self::Hex(s) => s.trim().to_string(),
         }
     }
@@ -95,6 +95,8 @@ pub struct ActiveConn {
     pub counter_lock: Mutex<()>,
     /// Optional underlying QUIC connection handle.
     pub connection: Option<quinn::Connection>,
+    /// Negotiated capability bitmask for this connection.
+    pub capabilities: std::sync::atomic::AtomicU64,
     pub remote_addr: Option<String>,
     /// Tenant/account identifier for isolation.
     pub tenant_id: String,
@@ -128,6 +130,7 @@ impl ActiveConn {
             stream_count: AtomicUsize::new(0),
             counter_lock: Mutex::new(()),
             connection: None,
+            capabilities: std::sync::atomic::AtomicU64::new(0),
             remote_addr: None,
             tenant_id: t.clone(),
             tenant: t.clone(),
@@ -150,6 +153,16 @@ impl ActiveConn {
     pub fn with_connection(mut self, conn: quinn::Connection) -> Self {
         self.connection = Some(conn);
         self
+    }
+
+    pub fn with_capabilities(self, caps: u64) -> Self {
+        self.capabilities
+            .store(caps, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    pub fn capabilities(&self) -> u64 {
+        self.capabilities.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn status_value(&self) -> ConnStatus {
@@ -569,7 +582,7 @@ impl EdgeRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|c| tunneld_core::auth::hex_encode(&c.conn_uuid).to_ascii_lowercase() == key);
+            .any(|c| opentun_core::auth::hex_encode(&c.conn_uuid).to_ascii_lowercase() == key);
         if !exists {
             return false;
         }
@@ -655,11 +668,47 @@ mod tests {
     }
 }
 
+// Implement the control crate's unified-registry abstraction so the admin
+// `Registry` can enrich/snapshot/count/locate tunnels via the shared
+// `EdgeRegistry`.
+impl opentun_control::admin::UnifiedEdgeRegistry for EdgeRegistry {
+    fn lookup_connection(&self, tunnel_id: [u8; 16]) -> Option<(String, String, String)> {
+        let guard = self.connections.read().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find(|c| c.conn_uuid == tunnel_id).map(|c| {
+            (
+                c.account_tag.clone(),
+                c.tenant_id.clone(),
+                c.remote_addr.clone().unwrap_or_default(),
+            )
+        })
+    }
+
+    fn len(&self) -> usize {
+        EdgeRegistry::len(self)
+    }
+
+    fn contains_tunnel(&self, tunnel_id_hex: &str) -> bool {
+        let key = tunnel_id_hex.to_ascii_lowercase();
+        let guard = self.connections.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .any(|c| opentun_core::auth::hex_encode(&c.conn_uuid).to_ascii_lowercase() == key)
+    }
+
+    fn drain_tunnel(&self, tunnel_id: &str) -> bool {
+        EdgeRegistry::drain_tunnel(self, tunnel_id)
+    }
+
+    fn undrain_tunnel(&self, tunnel_id: &str) -> bool {
+        EdgeRegistry::undrain_tunnel(self, tunnel_id)
+    }
+}
+
 // --- http-proxy edge state (tunnel transport map) ---
 
 use dashmap::DashMap;
+use opentun_core::TunnelTransport;
 use quinn::Connection;
-use tunneld_core::TunnelTransport;
 
 pub type TenantHostMap = Arc<DashMap<String, [u8; 16]>>;
 
@@ -669,7 +718,21 @@ pub struct EdgeState {
     /// QUIC origin connections (tcp/socks/bastion/http-v1 proxy path) sharing
     /// the same tunnel ids as `connections`.
     pub conns: Arc<DashMap<[u8; 16], quinn::Connection>>,
+    pub conn_capabilities: Arc<DashMap<[u8; 16], u64>>,
     pub hostname_to_tunnel: Arc<DashMap<String, [u8; 16]>>,
+    // SNI TLS passthrough routing (backends terminate TLS themselves).
+    pub sni_passthrough_enabled: Arc<AtomicBool>,
+    pub passthrough_enabled: Arc<AtomicBool>,
+    pub tls_passthrough_enabled: Arc<AtomicBool>,
+    pub sni_passthrough: Arc<AtomicBool>,
+    pub tls_passthrough: Arc<AtomicBool>,
+    pub passthrough_mode: Arc<AtomicBool>,
+    pub sni_passthrough_hosts: Arc<DashMap<String, [u8; 16]>>,
+    pub passthrough_hosts: Arc<DashMap<String, [u8; 16]>>,
+    pub tls_passthrough_hosts: Arc<DashMap<String, [u8; 16]>>,
+    pub sni_passthrough_hostnames: Arc<DashMap<String, [u8; 16]>>,
+    pub passthrough_hostnames: Arc<DashMap<String, [u8; 16]>>,
+    pub tls_passthrough_hostnames: Arc<DashMap<String, [u8; 16]>>,
     /// Tenant (account) that owns each connection.
     pub connection_tenants: Arc<DashMap<[u8; 16], String>>,
     /// Connections grouped by tenant.
@@ -688,13 +751,31 @@ pub struct EdgeState {
     /// Expected access token hash for Zero Trust eyeball access (Argon2id/legacy).
     pub access_token_hash_str: Arc<std::sync::Mutex<Option<String>>>,
     /// Zero-Trust IdP/JWT policy engine.
-    pub policy_engine: Arc<crate::policy::PolicyEngine>,
+    pub policy_engine: Arc<opentun_control::policy::PolicyEngine>,
     /// Optional JWT policy (IdP).
-    pub jwt_policy: Arc<std::sync::Mutex<Option<tunneld_core::jwt::JwtPolicy>>>,
+    pub jwt_policy: Arc<std::sync::Mutex<Option<opentun_core::jwt::JwtPolicy>>>,
+    /// OIDC configuration (interactive login).
+    pub oidc_config: Arc<std::sync::Mutex<Option<opentun_control::policy::OidcConfig>>>,
+    pub oidc: Arc<std::sync::Mutex<Option<opentun_control::policy::OidcConfig>>>,
+    pub session_secret: Arc<std::sync::Mutex<Option<String>>>,
+    pub session_signing_secret: Arc<std::sync::Mutex<Option<String>>>,
+    pub cookie_secret: Arc<std::sync::Mutex<Option<String>>>,
+    pub rbac_rules: Arc<std::sync::Mutex<Vec<opentun_control::policy::RbacRule>>>,
+    pub resource_policies: Arc<std::sync::Mutex<Vec<opentun_control::policy::RbacRule>>>,
+    pub oidc_auth_states: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, opentun_control::policy::OidcAuthRequest>,
+        >,
+    >,
     /// Audit log for policy decisions.
-    pub audit_log: Arc<crate::admin::AuditLog>,
+    pub audit_log: Arc<opentun_control::admin::AuditLog>,
+    /// Per-app host:port target ACL allowlist (empty = allow all).
+    pub allowed_targets: Vec<String>,
     /// Concurrent stream/request limiter for eyeball backpressure.
-    pub stream_limiter: Arc<tunneld_core::backpressure::StreamLimiter>,
+    pub stream_limiter: Arc<opentun_core::backpressure::StreamLimiter>,
+    // TLS routing mode (terminate vs passthrough).
+    pub tls_routing_mode: opentun_core::config::TlsRoutingMode,
+    pub routing_mode: opentun_core::config::TlsRoutingMode,
     // TCP/SOCKS/Bastion (tcp_edge) specific.
     pub tcp_target: Option<(String, u16)>,
     pub expected_account_tag: Option<String>,
@@ -703,12 +784,14 @@ pub struct EdgeState {
     pub cordoned: Arc<AtomicBool>,
     /// Tunnel ids currently draining.
     pub draining_tunnels: Arc<Mutex<HashSet<String>>>,
+    /// Read-only policy snapshot consumed by the policy enforcer.
+    pub policy_snapshot: Arc<arc_swap::ArcSwap<opentun_proto::CompiledPolicy>>,
     /// Unified origin connection registry (ActiveConn).
     pub registry: Arc<EdgeRegistry>,
     /// Alias for `registry`.
     pub edge_registry: Arc<EdgeRegistry>,
     /// Unified admin connection registry.
-    pub admin_registry: crate::admin::Registry,
+    pub admin_registry: opentun_control::admin::Registry,
     /// Multi-PoP mesh state.
     pub mesh: Arc<crate::mesh::Mesh>,
     /// Peer list (PoP endpoints).
@@ -719,41 +802,72 @@ pub struct EdgeState {
     pub anycast_addr: Arc<std::sync::Mutex<Option<String>>>,
     /// Peer list alias.
     pub peer_list: Arc<std::sync::Mutex<Vec<crate::mesh::Peer>>>,
+    /// Shared control-sync snapshot (ArcSwap for lock-free reads). Canonical
+    /// storage; `edge_snapshot` and `control_snapshot` are clones of the SAME
+    /// underlying ArcSwap, so a store through any alias is visible through all
+    /// of them. Do not replace one alias independently.
+    pub snapshot: Arc<arc_swap::ArcSwap<opentun_proto::EdgeSnapshot>>,
+    /// Alias for `snapshot` (same underlying ArcSwap).
+    pub edge_snapshot: Arc<arc_swap::ArcSwap<opentun_proto::EdgeSnapshot>>,
+    /// Alias for `snapshot` (same underlying ArcSwap).
+    pub control_snapshot: Arc<arc_swap::ArcSwap<opentun_proto::EdgeSnapshot>>,
+    /// Shared guard consolidating monotonic version gating with core.
+    /// Authoritative source of truth for the last applied snapshot version.
+    pub snapshot_guard: std::sync::Arc<opentun_core::SnapshotVersionGuard>,
 }
 
 static TENANT_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 impl EdgeState {
     pub fn new() -> Self {
         let cordoned = Arc::new(AtomicBool::new(false));
         let draining_tunnels: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let policy_snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(
+            opentun_proto::CompiledPolicy::default(),
+        ));
         let connections: Arc<DashMap<[u8; 16], Arc<dyn TunnelTransport + Send + Sync>>> =
             Arc::new(DashMap::new());
         let conns: Arc<DashMap<[u8; 16], quinn::Connection>> = Arc::new(DashMap::new());
+        let conn_capabilities: Arc<DashMap<[u8; 16], u64>> = Arc::new(DashMap::new());
         // Prefer the canonical constructor, then share the cordon/draining Arcs
         // so admin mutations propagate to the unified registry view.
         let mut shared_edge_registry = EdgeRegistry::new();
         shared_edge_registry.cordoned = cordoned.clone();
         shared_edge_registry.draining = draining_tunnels.clone();
         let shared_edge_registry = Arc::new(shared_edge_registry);
+        let admin_registry = {
+            let mut r = opentun_control::admin::Registry::new();
+            r.draining_tunnels = draining_tunnels.clone();
+            r.cordoned = cordoned.clone();
+            r.edge_connections = Some(connections.clone());
+            r.edge_conns = Some(conns.clone());
+            r.edge_registry = Some(shared_edge_registry.clone());
+            r
+        };
         let mesh = Arc::new(crate::mesh::Mesh::new());
         let peers = mesh.peers_handle();
         let peer_list = peers.clone();
+        let shared_snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(
+            opentun_proto::EdgeSnapshot::default(),
+        ));
         let anycast_address = mesh.anycast_handle();
         let anycast_addr = anycast_address.clone();
-        let admin_registry = crate::admin::Registry {
-            inner: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            draining_tunnels: draining_tunnels.clone(),
-            cordoned: cordoned.clone(),
-            edge_connections: Some(connections.clone()),
-            edge_conns: Some(conns.clone()),
-            edge_registry: Some(shared_edge_registry.clone()),
-            local_configurations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        };
         Self {
             connections,
             conns,
+            conn_capabilities,
             hostname_to_tunnel: Arc::new(DashMap::new()),
+            sni_passthrough_enabled: Arc::new(AtomicBool::new(false)),
+            passthrough_enabled: Arc::new(AtomicBool::new(false)),
+            tls_passthrough_enabled: Arc::new(AtomicBool::new(false)),
+            sni_passthrough: Arc::new(AtomicBool::new(false)),
+            tls_passthrough: Arc::new(AtomicBool::new(false)),
+            passthrough_mode: Arc::new(AtomicBool::new(false)),
+            sni_passthrough_hosts: Arc::new(DashMap::new()),
+            passthrough_hosts: Arc::new(DashMap::new()),
+            tls_passthrough_hosts: Arc::new(DashMap::new()),
+            sni_passthrough_hostnames: Arc::new(DashMap::new()),
+            passthrough_hostnames: Arc::new(DashMap::new()),
+            tls_passthrough_hostnames: Arc::new(DashMap::new()),
             connection_tenants: Arc::new(DashMap::new()),
             tenant_connections: Arc::new(DashMap::new()),
             hostname_tenants: Arc::new(DashMap::new()),
@@ -763,15 +877,27 @@ impl EdgeState {
             default_tenant_max_connections: None,
             tunnel_secret_hash_str: Arc::new(std::sync::Mutex::new(None)),
             access_token_hash_str: Arc::new(std::sync::Mutex::new(None)),
-            policy_engine: Arc::new(crate::policy::PolicyEngine::new()),
+            policy_engine: Arc::new(opentun_control::policy::PolicyEngine::new()),
             jwt_policy: Arc::new(std::sync::Mutex::new(None)),
-            audit_log: Arc::new(crate::admin::AuditLog::default()),
-            stream_limiter: Arc::new(tunneld_core::backpressure::StreamLimiter::new(4096)),
+            oidc_config: Arc::new(std::sync::Mutex::new(None)),
+            oidc: Arc::new(std::sync::Mutex::new(None)),
+            session_secret: Arc::new(std::sync::Mutex::new(None)),
+            session_signing_secret: Arc::new(std::sync::Mutex::new(None)),
+            cookie_secret: Arc::new(std::sync::Mutex::new(None)),
+            rbac_rules: Arc::new(std::sync::Mutex::new(Vec::new())),
+            resource_policies: Arc::new(std::sync::Mutex::new(Vec::new())),
+            oidc_auth_states: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            audit_log: Arc::new(opentun_control::admin::AuditLog::default()),
+            allowed_targets: Vec::new(),
+            stream_limiter: Arc::new(opentun_core::backpressure::StreamLimiter::new(4096)),
+            tls_routing_mode: opentun_core::config::TlsRoutingMode::Terminate,
+            routing_mode: opentun_core::config::TlsRoutingMode::Terminate,
             tcp_target: None,
             expected_account_tag: None,
             expected_tunnel_secret: None,
             cordoned,
             draining_tunnels,
+            policy_snapshot: policy_snapshot.clone(),
             registry: shared_edge_registry.clone(),
             edge_registry: shared_edge_registry,
             admin_registry,
@@ -780,12 +906,16 @@ impl EdgeState {
             anycast_address,
             anycast_addr,
             peer_list,
+            snapshot: shared_snapshot.clone(),
+            edge_snapshot: shared_snapshot.clone(),
+            control_snapshot: shared_snapshot,
+            snapshot_guard: std::sync::Arc::new(opentun_core::SnapshotVersionGuard::default()),
         }
     }
 
     /// Build an `EdgeState` from a core `EdgeConfig`, applying tenant
     /// quotas/limits at runtime.
-    pub fn from_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn from_config(config: &opentun_core::config::EdgeConfig) -> Self {
         let mut state = Self::new();
         state.max_connections_per_tenant = config.max_connections_per_tenant;
         state.default_tenant_max_connections =
@@ -827,7 +957,94 @@ impl EdgeState {
         }
         let stream_limit = config.stream_limit();
         state.stream_limiter =
-            Arc::new(tunneld_core::backpressure::StreamLimiter::new(stream_limit));
+            Arc::new(opentun_core::backpressure::StreamLimiter::new(stream_limit));
+
+        // TLS routing / SNI passthrough from config.
+        state.tls_routing_mode = config.tls_routing_mode;
+        state.routing_mode = config.tls_routing_mode;
+        let enabled = config.sni_passthrough
+            || config.tls_passthrough
+            || config.passthrough
+            || config.passthrough_mode
+            || config.sni_passthrough_enabled
+            || config.passthrough_enabled
+            || config.tls_passthrough_enabled
+            || config.tls_routing_mode.is_passthrough();
+        state
+            .sni_passthrough
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        state
+            .tls_passthrough
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        state
+            .passthrough_mode
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        state
+            .passthrough_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        state
+            .tls_passthrough_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        state
+            .sni_passthrough_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        if enabled {
+            state.tls_routing_mode = opentun_core::config::TlsRoutingMode::Passthrough;
+            state.routing_mode = opentun_core::config::TlsRoutingMode::Passthrough;
+        }
+        // SNI passthrough config.
+        if config.sni_passthrough
+            || config.passthrough
+            || config.tls_passthrough
+            || config.sni_passthrough_enabled
+            || config.passthrough_enabled
+            || config.tls_passthrough_enabled
+        {
+            state
+                .sni_passthrough_enabled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state
+                .passthrough_enabled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state
+                .tls_passthrough_enabled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state
+                .sni_passthrough
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state
+                .tls_passthrough
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state
+                .passthrough_mode
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for h in config
+            .sni_passthrough_hosts
+            .iter()
+            .chain(config.passthrough_hosts.iter())
+            .chain(config.tls_passthrough_hosts.iter())
+        {
+            if let Some(tid) = state.hostname_to_tunnel.get(h).map(|e| *e.value()) {
+                state.sni_passthrough_hosts.insert(h.clone(), tid);
+            } else {
+                state.sni_passthrough_hosts.insert(h.clone(), [0u8; 16]);
+            }
+            state.passthrough_hosts.insert(h.clone(), [0u8; 16]);
+            state.tls_passthrough_hosts.insert(h.clone(), [0u8; 16]);
+            state.sni_passthrough_hostnames.insert(h.clone(), [0u8; 16]);
+            state.passthrough_hostnames.insert(h.clone(), [0u8; 16]);
+            state.tls_passthrough_hostnames.insert(h.clone(), [0u8; 16]);
+        }
+        // Target ACLs from config (plus env overrides).
+        let mut allowed = config.effective_allowed_targets();
+        for t in opentun_core::allowed_targets_from_env() {
+            if !allowed.contains(&t) {
+                allowed.push(t);
+            }
+        }
+        state.allowed_targets = allowed;
+
         // Multi-PoP mesh config.
         for p in &config.peers {
             let canonical = canonicalize_peer(p);
@@ -854,27 +1071,27 @@ impl EdgeState {
         state
     }
 
-    pub fn new_with_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn new_with_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn with_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn with_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn from_edge_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn from_edge_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn from_core_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn from_core_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn load_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn load_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn load(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn load(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
@@ -1189,26 +1406,41 @@ impl EdgeState {
     }
 }
 
+impl EdgeState {
+    /// Build a `ControlState` that shares the underlying state maps with this
+    /// edge state, so a `K8sController` reconciles into the same hostname
+    /// mappings used for routing.
+    pub fn to_control_state(&self) -> std::sync::Arc<opentun_control::ControlState> {
+        std::sync::Arc::new(opentun_control::ControlState {
+            connections: self.connections.clone(),
+            hostname_to_tunnel: self.hostname_to_tunnel.clone(),
+            hostname_tenants: self.hostname_tenants.clone(),
+            tenant_hostname_to_tunnel: self.tenant_hostname_to_tunnel.clone(),
+            connection_tenants: self.connection_tenants.clone(),
+        })
+    }
+}
+
 impl Default for EdgeState {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl From<&tunneld_core::config::EdgeConfig> for EdgeState {
-    fn from(config: &tunneld_core::config::EdgeConfig) -> Self {
+impl From<&opentun_core::config::EdgeConfig> for EdgeState {
+    fn from(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 }
 
-impl From<tunneld_core::config::EdgeConfig> for EdgeState {
-    fn from(config: tunneld_core::config::EdgeConfig) -> Self {
+impl From<opentun_core::config::EdgeConfig> for EdgeState {
+    fn from(config: opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(&config)
     }
 }
 
 pub fn transport_from_conn(conn: Connection) -> Arc<dyn TunnelTransport + Send + Sync> {
-    Arc::new(tunneld_core::QuinnTransport { conn })
+    Arc::new(opentun_core::QuinnTransport { conn })
 }
 
 #[cfg(test)]
@@ -1298,5 +1530,40 @@ fn canonicalize_peer(p: &str) -> String {
         p.trim().to_string()
     } else {
         s
+    }
+}
+
+impl EdgeState {
+    pub fn effective_allowed_targets(&self) -> Vec<String> {
+        self.allowed_targets.clone()
+    }
+    pub fn target_allowed(&self, target: &str) -> bool {
+        opentun_core::target_allowed(target, &self.effective_allowed_targets())
+    }
+}
+
+impl EdgeState {
+    pub fn control_snapshot_load(&self) -> Arc<opentun_proto::EdgeSnapshot> {
+        self.snapshot.load_full()
+    }
+
+    pub fn apply_control_snapshot(
+        &self,
+        incoming: opentun_proto::EdgeSnapshot,
+        key: &[u8],
+    ) -> Result<(), opentun_core::ControlSyncError> {
+        // Delegate signature verification + monotonic gating + store to core.
+        // The guard's atomic accept() is the synchronization point; no global
+        // lock is needed.
+        opentun_core::apply_edge_snapshot(&self.snapshot, incoming, key, &self.snapshot_guard)?;
+        Ok(())
+    }
+
+    pub fn apply_snapshot(
+        &self,
+        incoming: opentun_proto::EdgeSnapshot,
+        key: &[u8],
+    ) -> Result<(), opentun_core::ControlSyncError> {
+        self.apply_control_snapshot(incoming, key)
     }
 }

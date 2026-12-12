@@ -1,12 +1,12 @@
-//! Minimal Kubernetes Ingress controller slice for tunneld.
+//! Minimal Kubernetes Ingress controller slice for opentun.
 //!
 //! Watches (polls) `Ingress` resources in a namespace/all namespaces and syncs
-//! their hostnames to tunnel-id mappings into an [`crate::registry::EdgeState`].
+//! their hostnames to tunnel-id mappings into an [`crate::registry::ControlState`].
 //!
 //! Tunnel id is resolved from an Ingress annotation (default
-//! `tunneld.io/tunnel-id`, value is a 32-char hex string encoding 16 bytes).
+//! `opentun.io/tunnel-id`, value is a 32-char hex string encoding 16 bytes).
 
-use crate::registry::EdgeState;
+use crate::ControlState;
 use k8s_openapi::api::networking::v1::Ingress;
 use kube::api::{Api, ListParams};
 use kube::config::{Config as KubeConfig, KubeConfigOptions, Kubeconfig};
@@ -20,7 +20,7 @@ use tokio::time;
 use tracing::{info, warn};
 
 /// Default annotation carrying the tunnel id (32 hex chars).
-pub const DEFAULT_TUNNEL_ID_ANNOTATION: &str = "tunneld.io/tunnel-id";
+pub const DEFAULT_TUNNEL_ID_ANNOTATION: &str = "opentun.io/tunnel-id";
 
 /// Configuration for the Kubernetes ingress controller.
 #[derive(Clone, Debug)]
@@ -53,12 +53,29 @@ pub struct K8sConfig {
     pub admin_address: Option<String>,
     pub edge_token: Option<String>,
     pub admin_token: Option<String>,
+    pub edge_password: Option<String>,
     pub edge_admin_password: Option<String>,
     pub admin_password: Option<String>,
+    pub password: Option<String>,
     pub token: Option<String>,
     pub edge_admin: Option<EdgeAdminConfig>,
     pub edge: Option<EdgeAdminConfig>,
     pub admin: Option<EdgeAdminConfig>,
+    // Control-plane push configuration aliases.
+    pub control_admin_url: Option<String>,
+    pub control_url: Option<String>,
+    pub control_admin_endpoint: Option<String>,
+    pub control_endpoint: Option<String>,
+    pub control_admin_addr: Option<String>,
+    pub control_admin_address: Option<String>,
+    pub control_addr: Option<String>,
+    pub control_address: Option<String>,
+    pub control_token: Option<String>,
+    pub control_admin_token: Option<String>,
+    pub control_admin_password: Option<String>,
+    pub control_password: Option<String>,
+    pub control_admin: Option<EdgeAdminConfig>,
+    pub control: Option<EdgeAdminConfig>,
 }
 
 /// Configuration for pushing Ingress mappings to an edge admin API.
@@ -66,6 +83,7 @@ pub struct K8sConfig {
 pub struct EdgeAdminConfig {
     pub url: Option<String>,
     pub token: Option<String>,
+    pub password: Option<String>,
 }
 
 /// Alias.
@@ -95,12 +113,28 @@ impl Default for K8sConfig {
             edge_admin_token: None,
             edge_token: None,
             admin_token: None,
+            edge_password: None,
             edge_admin_password: None,
             admin_password: None,
+            password: None,
             token: None,
             edge_admin: None,
             edge: None,
             admin: None,
+            control_admin_url: None,
+            control_url: None,
+            control_admin_endpoint: None,
+            control_endpoint: None,
+            control_admin_addr: None,
+            control_admin_address: None,
+            control_addr: None,
+            control_address: None,
+            control_token: None,
+            control_admin_token: None,
+            control_admin_password: None,
+            control_password: None,
+            control_admin: None,
+            control: None,
         }
     }
 }
@@ -141,9 +175,39 @@ impl K8sConfig {
         if let Some(v) = &self.admin_address {
             candidates.push(v.clone());
         }
-        for cfg in [&self.edge_admin, &self.edge, &self.admin]
-            .into_iter()
-            .flatten()
+        if let Some(v) = &self.control_admin_url {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_url {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_admin_endpoint {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_endpoint {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_admin_addr {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_admin_address {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_addr {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_address {
+            candidates.push(v.clone());
+        }
+        for cfg in [
+            &self.edge_admin,
+            &self.edge,
+            &self.admin,
+            &self.control_admin,
+            &self.control,
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Some(v) = &cfg.url {
                 candidates.push(v.clone());
@@ -175,11 +239,109 @@ impl K8sConfig {
         if let Some(v) = &self.token {
             candidates.push(v.clone());
         }
-        for cfg in [&self.edge_admin, &self.edge, &self.admin]
-            .into_iter()
-            .flatten()
+        if let Some(v) = &self.control_token {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_admin_token {
+            candidates.push(v.clone());
+        }
+        for cfg in [
+            &self.edge_admin,
+            &self.edge,
+            &self.admin,
+            &self.control_admin,
+            &self.control,
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Some(v) = &cfg.token {
+                candidates.push(v.clone());
+            }
+        }
+        candidates
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .find(|s| !s.is_empty())
+    }
+
+    /// Resolve the edge-admin-role password from its own aliases.
+    pub fn edge_admin_password(&self) -> Option<String> {
+        let mut candidates = Vec::new();
+        if let Some(v) = &self.edge_admin_password {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.edge_password {
+            candidates.push(v.clone());
+        }
+        for cfg in [&self.edge_admin, &self.edge].into_iter().flatten() {
+            if let Some(v) = &cfg.password {
+                candidates.push(v.clone());
+            }
+        }
+        candidates
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .find(|s| !s.is_empty())
+    }
+
+    /// Resolve the admin-role password from its own aliases.
+    pub fn admin_password(&self) -> Option<String> {
+        let mut candidates = Vec::new();
+        if let Some(v) = &self.admin_password {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.password {
+            candidates.push(v.clone());
+        }
+        for cfg in [&self.admin].into_iter().flatten() {
+            if let Some(v) = &cfg.password {
+                candidates.push(v.clone());
+            }
+        }
+        candidates
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .find(|s| !s.is_empty())
+    }
+
+    /// Resolve the control-plane-role password from its own aliases.
+    pub fn control_admin_password(&self) -> Option<String> {
+        let mut candidates = Vec::new();
+        if let Some(v) = &self.control_admin_password {
+            candidates.push(v.clone());
+        }
+        if let Some(v) = &self.control_password {
+            candidates.push(v.clone());
+        }
+        for cfg in [&self.control_admin, &self.control].into_iter().flatten() {
+            if let Some(v) = &cfg.password {
+                candidates.push(v.clone());
+            }
+        }
+        candidates
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .find(|s| !s.is_empty())
+    }
+
+    /// Resolve the generic password alias.
+    pub fn password(&self) -> Option<String> {
+        let mut candidates = Vec::new();
+        if let Some(v) = &self.password {
+            candidates.push(v.clone());
+        }
+        for cfg in [
+            &self.edge_admin,
+            &self.edge,
+            &self.admin,
+            &self.control_admin,
+            &self.control,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(v) = &cfg.password {
                 candidates.push(v.clone());
             }
         }
@@ -197,13 +359,13 @@ pub type KubernetesConfig = K8sConfig;
 /// Controller handle.
 pub struct K8sController {
     config: K8sConfig,
-    state: Arc<EdgeState>,
+    state: Arc<ControlState>,
     managed: Arc<Mutex<HashSet<String>>>,
     edge_client: Option<Arc<EdgePushClient>>,
 }
 
 impl K8sController {
-    pub fn new(config: K8sConfig, state: Arc<EdgeState>) -> Self {
+    pub fn new(config: K8sConfig, state: Arc<ControlState>) -> Self {
         let edge_client = EdgePushClient::from_config(&config).map(Arc::new);
         Self {
             config,
@@ -214,13 +376,13 @@ impl K8sController {
     }
 
     /// Alias constructors.
-    pub fn with_config(config: K8sConfig, state: Arc<EdgeState>) -> Self {
+    pub fn with_config(config: K8sConfig, state: Arc<ControlState>) -> Self {
         Self::new(config, state)
     }
 
     pub fn with_edge_client(
         config: K8sConfig,
-        state: Arc<EdgeState>,
+        state: Arc<ControlState>,
         client: Arc<EdgePushClient>,
     ) -> Self {
         let mut c = Self::new(config, state);
@@ -230,7 +392,7 @@ impl K8sController {
 
     pub fn with_push_client(
         config: K8sConfig,
-        state: Arc<EdgeState>,
+        state: Arc<ControlState>,
         client: Arc<EdgePushClient>,
     ) -> Self {
         Self::with_edge_client(config, state, client)
@@ -238,17 +400,21 @@ impl K8sController {
 
     pub fn with_edge(
         config: K8sConfig,
-        state: Arc<EdgeState>,
+        state: Arc<ControlState>,
         client: Arc<EdgePushClient>,
     ) -> Self {
         Self::with_edge_client(config, state, client)
     }
 
-    pub fn with_state(state: Arc<EdgeState>) -> Self {
+    pub fn with_state(state: Arc<ControlState>) -> Self {
         Self::new(K8sConfig::default(), state)
     }
 
-    pub fn with_client(config: K8sConfig, state: Arc<EdgeState>, client: EdgePushClient) -> Self {
+    pub fn with_client(
+        config: K8sConfig,
+        state: Arc<ControlState>,
+        client: EdgePushClient,
+    ) -> Self {
         Self::with_edge_client(config, state, Arc::new(client))
     }
 
@@ -256,7 +422,7 @@ impl K8sController {
         &self.config
     }
 
-    pub fn state(&self) -> Arc<EdgeState> {
+    pub fn state(&self) -> Arc<ControlState> {
         self.state.clone()
     }
 
@@ -467,8 +633,8 @@ pub fn tunnel_id_from_ingress(ing: &Ingress, annotation: &str) -> Option<[u8; 16
     for key in [
         annotation,
         DEFAULT_TUNNEL_ID_ANNOTATION,
-        "tunneld.io/tunnel",
-        "tunneld.io/tunnel-id",
+        "opentun.io/tunnel",
+        "opentun.io/tunnel-id",
     ] {
         if let Some(v) = ann.get(key) {
             if let Some(id) = parse_tunnel_id(v) {
@@ -529,14 +695,14 @@ pub fn ingress_class_matches(ing: &Ingress, config: &K8sConfig) -> bool {
     false
 }
 
-/// Apply a list of ingresses into EdgeState. Returns number of mappings.
+/// Apply a list of ingresses into ControlState. Returns number of mappings.
 ///
 /// The `managed` set must be the same instance across sync passes: it is cleared
 /// and rebuilt from `desired` on every call, and stale-host removal only
 /// considers hosts recorded in it. Callers that construct a fresh `HashSet` per
 /// pass will not remove previously-managed hosts.
 pub fn apply_ingresses(
-    state: &EdgeState,
+    state: &ControlState,
     ingresses: &[Ingress],
     managed: &mut HashSet<String>,
     annotation: &str,
@@ -571,7 +737,7 @@ pub fn apply_ingresses(
 
 /// Convenience alias.
 pub fn sync_ingresses(
-    state: &EdgeState,
+    state: &ControlState,
     ingresses: &[Ingress],
     managed: &mut HashSet<String>,
     annotation: &str,
@@ -607,7 +773,7 @@ pub fn mappings_from_ingresses(ingresses: &[Ingress], annotation: &str) -> Vec<(
 
 /// Alias for compatibility with possible expected names.
 pub fn sync_ingress_resources(
-    state: &EdgeState,
+    state: &ControlState,
     ingresses: &[Ingress],
     managed: &mut HashSet<String>,
     annotation: &str,
@@ -619,7 +785,7 @@ pub fn sync_ingress_resources(
 pub async fn sync_once_with_client(
     client: &Client,
     config: &K8sConfig,
-    state: &EdgeState,
+    state: &ControlState,
     managed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
     let ingresses = list_ingresses(client, config).await?;
@@ -691,7 +857,7 @@ mod tests {
 
     #[test]
     fn apply_syncs_mappings() {
-        let state = EdgeState::new();
+        let state = ControlState::new();
         let managed = &mut HashSet::new();
         let ing = mk_ingress(&["a.example.com"], Some("0123456789abcdef0123456789abcdef"));
         let n = apply_ingresses(&state, &[ing], managed, DEFAULT_TUNNEL_ID_ANNOTATION);
@@ -701,7 +867,7 @@ mod tests {
 
     #[test]
     fn apply_removes_stale() {
-        let state = EdgeState::new();
+        let state = ControlState::new();
         state
             .hostname_to_tunnel
             .insert("old.example.com".into(), [9u8; 16]);
@@ -719,9 +885,9 @@ mod tests {
     #[test]
     fn ingress_class_filter() {
         let mut ing = mk_ingress(&["x.example.com"], Some("0123456789abcdef0123456789abcdef"));
-        ing.spec.as_mut().unwrap().ingress_class_name = Some("tunneld".into());
+        ing.spec.as_mut().unwrap().ingress_class_name = Some("opentun".into());
         let cfg = K8sConfig {
-            ingress_class: Some("tunneld".into()),
+            ingress_class: Some("opentun".into()),
             ..Default::default()
         };
         assert!(ingress_class_matches(&ing, &cfg));
@@ -978,7 +1144,7 @@ mod push_tests {
 
     #[tokio::test]
     async fn push_mappings_success() {
-        tunneld_core::tls::install_crypto();
+        opentun_core::tls::install_crypto();
         #[derive(Clone, Default)]
         struct Captured(Arc<Mutex<Option<serde_json::Value>>>);
         async fn handler(

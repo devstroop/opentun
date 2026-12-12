@@ -1,0 +1,43 @@
+version: "3.9"
+services:
+  control:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.control
+    ports:
+      - "20242:20242/tcp"
+    command: ["--admin-listen", "0.0.0.0:20242"]
+
+  edge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.edge
+    depends_on:
+      control:
+        condition: service_started
+        required: false
+    ports:
+      - "4433:4433/tcp"
+      - "4433:4433/udp"
+    volumes:
+      - ./edge.toml:/etc/opentun/edge.toml:ro
+    command: ["--config", "/etc/opentun/edge.toml"]
+
+  origin:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.origin
+    depends_on: [edge]
+    volumes:
+      - ./origin.toml:/etc/opentun/origin.toml:ro
+    command: ["--config", "/etc/opentun/origin.toml"]
+
+  client:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.client
+    depends_on: [edge]
+    ports:
+      - "8080:8080/udp"
+    volumes:
+      - ./client.toml:/etc/opentun/client.toml:ro

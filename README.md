@@ -1,14 +1,14 @@
-# tunneld
+# opentun
 
-A self-hosted Rust reverse-tunnel, L4/L7 proxy, and L3 private networking stack: **QUIC** (with **HTTP/2**, **Yamux/TLS**, and **WebSocket** fallback racing) connecting private **origin** daemons (`tunneld-origin`), **edge** PoPs (`tunneld-edge`), and access **clients** (`tunneld-client`) without opening inbound firewall ports.
+A self-hosted Rust reverse-tunnel, L4/L7 proxy, and L3 private networking stack: **QUIC** (with **HTTP/2**, **Yamux/TLS**, and **WebSocket** fallback racing) connecting private **origin** daemons (`opentun-origin`), **edge** PoPs (`opentun-edge`), and access **clients** (`opentun-client`) without opening inbound firewall ports.
 
 ```mermaid
 flowchart LR
-  Eyeball["Public Eyeballs (HTTP/WS/TLS)"] --> Edge["Thin tunneld-edge<br/>Router · Policy Enforcer · /healthz /readyz /metrics"]
-  Client["tunneld-client<br/>TCP · WebSocket · L3 TUN"] --> Edge
-  Control["tunneld-control<br/>Admin API · OIDC/RBAC · ACME · K8s Sync · AuditLog"] <-.->|"Outbound mTLS ControlSync<br/>(Signed EdgeSnapshot ↔ Telemetry)"| Edge
+  Eyeball["Public Eyeballs (HTTP/WS/TLS)"] --> Edge["Thin opentun-edge<br/>Router · Policy Enforcer · /healthz /readyz /metrics"]
+  Client["opentun-client<br/>TCP · WebSocket · L3 TUN"] --> Edge
+  Control["opentun-control<br/>Admin API · OIDC/RBAC · ACME · K8s Sync · AuditLog"] <-.->|"Outbound mTLS ControlSync<br/>(Signed EdgeSnapshot ↔ Telemetry)"| Edge
   Edge <-->|"Outbound Tunnel<br/>QUIC · H2 · Yamux · WS"| FW["Firewall / NAT<br/>Inbound Ports: NONE"]
-  FW <--> Origin["tunneld-origin<br/>HA Supervisor · Ingress · Proxy"]
+  FW <--> Origin["opentun-origin<br/>HA Supervisor · Ingress · Proxy"]
   Origin --> Upstream["Private Services<br/>http:// · tcp:// · udp://"]
 ```
 
@@ -20,21 +20,21 @@ flowchart LR
 - **L4/L7 Proxy Modes**: HTTP/HTTPS edge termination, WebSocket, raw TCP, HTTP CONNECT, SOCKS5, Bastion, and UDP datagrams
 - **L7 Ingress & Middleware**: `ArcSwap<IngressTable>` with host/wildcard/path/method matching, weighted tiers, active health checks, rate limiting, header rewrites, CORS, and JWT checks
 - **L3 Private Routing & DNS**: Linux TUN / macOS `utun` (`sid=0`), `ClientIpAllocator`, longest-prefix IPv4/IPv6 CIDR routing, ICMP echo/TTL, split-DNS proxy, and Quick Tunnels (`--url`)
-- **Zero-Trust Security**: Post-quantum ML-KEM TLS (`TUNNELD_POST_QUANTUM`), rotatable mTLS, Argon2id auth, JWT policy engine (`policy.rs`), and multi-tenant isolation
-- **Resilience & Operations**: Dynamic HA `ConnTracker`, `CircuitBreaker`, `StreamLimiter` backpressure, Prometheus metrics, and Kubernetes `Ingress` sync (`tunneld-k8s`)
-- **Control Plane**: Separate `tunneld-control` binary owns the Admin Control API (`/admin/tunnels`, `/drain`, `/cordon`, `/audit`), tenant/token authority, OIDC/RBAC/ACME, centralized `AuditLog`, and K8s sync; thin `tunneld-edge` keeps only `/healthz`, `/readyz`, and `/metrics`
+- **Zero-Trust Security**: Post-quantum ML-KEM TLS (`OPENTUN_POST_QUANTUM`), rotatable mTLS, Argon2id auth, JWT policy engine (`policy.rs`), and multi-tenant isolation
+- **Resilience & Operations**: Dynamic HA `ConnTracker`, `CircuitBreaker`, `StreamLimiter` backpressure, Prometheus metrics, and Kubernetes `Ingress` sync (`opentun-k8s`)
+- **Control Plane**: Separate `opentun-control` binary owns the Admin Control API (`/admin/tunnels`, `/drain`, `/cordon`, `/audit`), tenant/token authority, OIDC/RBAC/ACME, centralized `AuditLog`, and K8s sync; thin `opentun-edge` keeps only `/healthz`, `/readyz`, and `/metrics`
 
 ## Workspace Crates
 
 | Crate | Role |
 | :--- | :--- |
-| `tunneld-proto` | `FrameCodec`, `postcard` `Envelope`, `MessageKind`, datagram & IP/ICMP packet codecs |
-| `tunneld-core` | Transports (`quinn`, `h2`, `yamux`, `racing`), TLS/PQ, auth, JWT, audit log, mesh, L3/TUN, metrics |
-| `tunneld-control` | Admin Control API, tenant/token authority, OIDC/RBAC/ACME, centralized `AuditLog`, K8s sync target, air-gappable management plane |
-| `tunneld-edge` | Thin data-plane forwarder: eyeball HTTP/WS listener, hostname `router`, TCP/SOCKS5/Bastion proxies, read-only policy enforcer, ControlSync client, `/healthz` `/readyz` `/metrics` |
-| `tunneld-origin` | `OriginSupervisor`, `OriginConnection`, `IngressTable` + L7 middleware, HTTP/TCP/UDP proxy, management API |
-| `tunneld-client` | Client CLI/library for TCP, WebSocket, and L3 TUN access |
-| `tunneld-k8s` | Standalone Kubernetes `Ingress` controller syncing routes to `tunneld-control` |
+| `opentun-proto` | `FrameCodec`, `postcard` `Envelope`, `MessageKind`, datagram & IP/ICMP packet codecs |
+| `opentun-core` | Transports (`quinn`, `h2`, `yamux`, `racing`), TLS/PQ, auth, JWT, audit log, mesh, L3/TUN, metrics |
+| `opentun-control` | Admin Control API, tenant/token authority, OIDC/RBAC/ACME, centralized `AuditLog`, K8s sync target, centralized management plane |
+| `opentun-edge` | Thin data-plane forwarder: eyeball HTTP/WS listener, hostname `router`, TCP/SOCKS5/Bastion proxies, read-only policy enforcer, ControlSync client, `/healthz` `/readyz` `/metrics` |
+| `opentun-origin` | `OriginSupervisor`, `OriginConnection`, `IngressTable` + L7 middleware, HTTP/TCP/UDP proxy, management API |
+| `opentun-client` | Client CLI/library for TCP, WebSocket, and L3 TUN access |
+| `opentun-k8s` | Standalone Kubernetes `Ingress` controller syncing routes to `opentun-control` |
 
 ## Documentation & Architecture Book
 
@@ -45,7 +45,7 @@ flowchart LR
   - [04 — L3 Mesh, Split-DNS & Quick Tunnels](docs/architecture/04-l3-mesh-and-split-dns.md)
   - [05 — Multi-PoP Mesh & Kubernetes](docs/architecture/05-multipop-and-k8s.md)
   - [06 — Security, Resilience & Observability](docs/architecture/06-security-resilience-observability.md)
-  - [07 — Ecosystem Comparison (`tunneld` vs `cloudflared` vs `Pangolin`)](docs/architecture/07-ecosystem-comparison.md)
+  - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/architecture/07-ecosystem-comparison.md)
 - [Configuration reference](docs/configuration.md)
 - [Kubernetes deployment](docs/kubernetes.md)
 - [Examples](examples/README.md)
@@ -61,21 +61,21 @@ cargo test --workspace
 
 ```sh
 # Edge
-cargo run --bin tunneld-edge -- --listen 0.0.0.0:4433 --dev-mode
+cargo run --bin opentun-edge -- --listen 0.0.0.0:4433 --dev-mode
 
 # Origin
-cargo run --bin tunneld-origin -- --edge 127.0.0.1:4433 --dev-mode
+cargo run --bin opentun-origin -- --edge 127.0.0.1:4433 --dev-mode
 
 # Client
-cargo run --bin tunneld-client -- --edge 127.0.0.1:4433 --target 127.0.0.1:8080
+cargo run --bin opentun-client -- --edge 127.0.0.1:4433 --target 127.0.0.1:8080
 ```
 
 ## Packaging
 
-- Docker: `deploy/docker/`
-- systemd: `deploy/systemd/`
+- Docker: `docker/` (includes `Dockerfile.control`, `Dockerfile.edge`, `Dockerfile.origin`, `Dockerfile.client`, and `docker-compose.yml` with an optional control dependency for edge)
+- systemd: `systemd/` (includes `opentun-control.service`)
 - Install script: `scripts/install.sh`
-- Kubernetes: `deploy/k8s/`
+- Kubernetes: `k8s/`
 
 ## License
 

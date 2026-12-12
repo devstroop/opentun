@@ -1,0 +1,56 @@
+[package]
+name = "opentun-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "opentun-control"
+path = "src/bin/opentun-control.rs"
+
+[features]
+default = ["dev-tls"]
+dev-tls = ["opentun-core/dev-tls"]
+otlp = ["opentun-core/otlp"]
+otel = ["otlp"]
+otlp-tracing = ["otlp"]
+tracing-otlp = ["otlp"]
+opentelemetry = ["otlp"]
+
+[dependencies]
+opentun-proto = { path = "../proto" }
+opentun-core = { path = "../core" }
+kube = { version = "0.98", features = ["client", "rustls-tls", "runtime"] }
+k8s-openapi = { version = "0.24", features = ["latest"] }
+hyper-rustls = { version = "0.27", features = ["http1", "webpki-tokio", "webpki-roots", "rustls-native-certs"] }
+webpki-roots = "1.0"
+rustls-native-certs = "0.8"
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-rustls = "0.26"
+bytes.workspace = true
+serde.workspace = true
+serde_json = "1"
+thiserror.workspace = true
+anyhow.workspace = true
+subtle = "2"
+rustls.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+quinn.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+arc-swap.workspace = true
+dashmap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+jsonwebtoken.workspace = true
+reqwest = { version = "0.12", features = ["json"] }
+
+[lints]
+workspace = true

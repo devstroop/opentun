@@ -1,11 +1,11 @@
+use opentun_core::config::{shared_config, OriginConfig};
+use opentun_edge::spawn_edge;
+use opentun_origin::supervisor::OriginSupervisor;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tunneld_core::config::{shared_config, OriginConfig};
-use tunneld_edge::spawn_edge;
-use tunneld_origin::supervisor::OriginSupervisor;
 
 #[tokio::test]
 async fn socks_connect() {

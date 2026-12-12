@@ -1,31 +1,44 @@
 pub mod anycast;
+pub mod control_sync;
 pub mod cross_pop;
 pub mod error;
 pub mod eyeball;
 pub mod gossip;
-pub mod k8s;
+pub mod health;
 pub mod mesh;
 pub mod multi_pop;
 pub mod multi_pop_mesh;
 pub mod peer;
 pub mod peer_selection;
 pub mod peers;
-pub mod policy;
 pub mod pop;
 pub mod registry;
 pub mod router;
+mod runtime;
 pub mod server;
 pub mod tcp_edge;
+pub use runtime::run_binary as run_edge_binary;
+pub use runtime::Args as EdgeArgs;
 
-pub use admin::build_admin_router;
-pub use admin::AuditEntry;
-pub use admin::AuditLog;
-pub use admin::Registry as AdminRegistry;
+pub use control_sync::ControlSyncClient;
 pub use error::*;
+pub use health::router as health_router;
 pub use mesh::*;
-pub use policy::*;
+#[cfg(feature = "acme")]
+pub use opentun_core::acme;
+pub use opentun_core::config::AcmeConfig;
+pub use opentun_core::config::TlsRoutingMode;
+pub use opentun_core::tls::parse_sni_from_client_hello;
+pub use opentun_proto::EdgeSnapshot;
 pub use registry::*;
+pub use router::is_passthrough_mode;
+pub use router::parse_sni;
+pub use router::resolve_passthrough_tunnel;
+pub use router::sni_passthrough_route;
 pub use server::*;
+pub use tcp_edge::handle_passthrough;
+pub use tcp_edge::handle_sni_passthrough;
+pub use tcp_edge::handle_tls_passthrough;
 pub use tcp_edge::spawn_edge;
 pub use tcp_edge::spawn_edge_with_config;
 pub use tcp_edge::EdgeHandle;
@@ -40,6 +53,14 @@ pub type ActiveConnection = crate::registry::ActiveConn;
 
 use anyhow::Result;
 use bytes::Bytes;
+#[cfg(feature = "dev-tls")]
+use opentun_core::tls::dev_server_config;
+use opentun_proto::{
+    self, decode, decode_datagram, encode, encode_datagram, ClientOpen, ClientOpenAck, Envelope,
+    L3Packet, L3Register, L3RegisterAck, MessageKind, RegisterConnection,
+    RegisterConnectionResponse, RegisterDatagramSession, RegisterDatagramSessionResponse,
+    UnregisterDatagramSession,
+};
 use quinn::Connection;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,15 +70,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
-#[cfg(feature = "dev-tls")]
-use tunneld_core::tls::dev_server_config;
-use tunneld_proto::{
-    self, decode_datagram, encode, encode_datagram, ClientOpen, ClientOpenAck, Envelope,
-    MessageKind, RegisterConnection, RegisterConnectionResponse, RegisterDatagramSession,
-    RegisterDatagramSessionResponse, UnregisterDatagramSession,
-};
 
 const MAX_DATAGRAM: usize = 1200;
+
+type OriginRoute = (IpAddr, u8, Connection);
 
 #[derive(Clone)]
 enum ClientSink {
@@ -103,7 +119,15 @@ struct SessionTable {
 }
 
 fn _install_crypto() {
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
+}
+
+use std::sync::OnceLock;
+static EDGE_AUDIT_LOG: OnceLock<Arc<opentun_control::admin::AuditLog>> = OnceLock::new();
+pub fn edge_audit_log() -> Arc<opentun_control::admin::AuditLog> {
+    EDGE_AUDIT_LOG
+        .get_or_init(|| Arc::new(opentun_control::admin::AuditLog::default()))
+        .clone()
 }
 
 #[cfg(feature = "dev-tls")]
@@ -118,6 +142,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
     info!(%listen, "edge listening (QUIC)");
 
     let origin_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
+    let origin_routes: Arc<Mutex<Vec<OriginRoute>>> = Arc::new(Mutex::new(Vec::new()));
     let sessions: Arc<Mutex<SessionTable>> = Arc::new(Mutex::new(SessionTable::default()));
     let client_targets: Arc<Mutex<std::collections::HashMap<u64, (IpAddr, u16)>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -126,6 +151,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
 
     // QUIC accept loop
     let origin_slot_q = origin_slot.clone();
+    let origin_routes_q = origin_routes.clone();
     let sessions_q = sessions.clone();
     let client_targets_q = client_targets.clone();
     let client_counter_q = client_counter.clone();
@@ -140,12 +166,14 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
                 }
             };
             let origin_slot = origin_slot_q.clone();
+            let origin_routes = origin_routes_q.clone();
             let sessions = sessions_q.clone();
             let client_targets = client_targets_q.clone();
             let client_counter = client_counter_q.clone();
             tokio::spawn(handle_quic_conn(
                 conn,
                 origin_slot,
+                origin_routes,
                 sessions,
                 client_targets,
                 client_counter,
@@ -157,6 +185,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
     // WS fallback TCP listener on same port
     let ws_listener = TcpListener::bind(listen).await?;
     let origin_slot_w = origin_slot.clone();
+    let origin_routes_w = origin_routes.clone();
     let sessions_w = sessions.clone();
     let client_targets_w = client_targets.clone();
     let client_counter_w = client_counter.clone();
@@ -166,12 +195,14 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
         loop {
             if let Ok((stream, _)) = ws_listener.accept().await {
                 let origin_slot = origin_slot_w.clone();
+                let origin_routes = origin_routes_w.clone();
                 let sessions = sessions_w.clone();
                 let client_targets = client_targets_w.clone();
                 let client_counter = client_counter_w.clone();
                 tokio::spawn(handle_ws_conn(
                     stream,
                     origin_slot,
+                    origin_routes,
                     sessions,
                     client_targets,
                     client_counter,
@@ -189,13 +220,14 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
 pub async fn run(listen: SocketAddr) -> Result<()> {
     let _ = listen;
     Err(anyhow::anyhow!(
-        "dev-tls feature is required for tunneld_edge::run without configured certificates"
+        "dev-tls feature is required for opentun_edge::run without configured certificates"
     ))
 }
 
 async fn handle_quic_conn(
     conn: Connection,
     origin_slot: Arc<Mutex<Option<Connection>>>,
+    origin_routes: Arc<Mutex<Vec<OriginRoute>>>,
     sessions: Arc<Mutex<SessionTable>>,
     client_targets: Arc<Mutex<std::collections::HashMap<u64, (IpAddr, u16)>>>,
     client_counter: Arc<AtomicU64>,
@@ -210,32 +242,32 @@ async fn handle_quic_conn(
                     Ok(f) => f,
                     Err(_) => continue,
                 };
-                let env: Envelope = match tunneld_proto::decode(&frame) {
+                let env: Envelope = match opentun_proto::decode(&frame) {
                     Ok(e) => e,
                     Err(_) => continue,
                 };
                 match env.kind {
                     MessageKind::RegisterConnection => {
                         // origin registration
-                        let reg: RegisterConnection = match tunneld_proto::decode(&env.payload) {
+                        let reg: RegisterConnection = match opentun_proto::decode(&env.payload) {
                             Ok(r) => r,
                             Err(_) => continue,
                         };
-                        if env.version < tunneld_proto::PROTOCOL_VERSION {
+                        if env.version < opentun_proto::PROTOCOL_VERSION {
                             warn!(
                                 version = env.version,
                                 "origin protocol version below edge minimum"
                             );
                             continue;
                         }
-                        if tunneld_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+                        if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
                             warn!(
                                 min = reg.min_protocol_version,
                                 "origin requires newer protocol than edge supports"
                             );
                             continue;
                         }
-                        if tunneld_proto::validation::Validate::validate(&reg).is_err() {
+                        if opentun_proto::validation::Validate::validate(&reg).is_err() {
                             warn!("origin registration rejected: invalid registration");
                             continue;
                         }
@@ -244,11 +276,11 @@ async fn handle_quic_conn(
                             location: "local".into(),
                             remotely_managed: false,
                             sync_config: true,
-                            capabilities: tunneld_proto::negotiate_capabilities(
+                            capabilities: opentun_proto::negotiate_capabilities(
                                 reg.capabilities,
-                                tunneld_proto::EDGE_CAPABILITIES,
+                                opentun_proto::EDGE_CAPABILITIES,
                             ),
-                            min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+                            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
                         };
                         let Ok(payload) = encode(&resp) else {
                             continue;
@@ -275,8 +307,15 @@ async fn handle_quic_conn(
                             t.sessions.clear();
                             t.client_sessions.clear();
                         }
+                        // Clear stale L3 CIDR routes for this connection.
+                        {
+                            let cid = conn.stable_id();
+                            let mut routes = origin_routes.lock().await;
+                            routes.retain(|(_, _, c)| c.stable_id() != cid);
+                        }
                         // spawn origin datagram recv loop
                         let origin_slot2 = origin_slot.clone();
+                        let origin_routes2 = origin_routes.clone();
                         let sessions2 = sessions.clone();
                         let conn2 = conn.clone();
                         let conn_id = conn.stable_id();
@@ -290,6 +329,9 @@ async fn handle_quic_conn(
                                 table.sessions.clear();
                                 table.client_sessions.clear();
                             }
+                            // Remove L3 routes for this connection.
+                            let mut routes = origin_routes2.lock().await;
+                            routes.retain(|(_, _, c)| c.stable_id() != conn_id);
                         });
                         info!("origin registered");
                     }
@@ -302,8 +344,8 @@ async fn handle_quic_conn(
                         continue;
                     }
                     MessageKind::SendLocalConfiguration => {
-                        if let Ok(slc) = tunneld_proto::decode::<
-                            tunneld_proto::SendLocalConfiguration,
+                        if let Ok(slc) = opentun_proto::decode::<
+                            opentun_proto::SendLocalConfiguration,
                         >(&env.payload)
                         {
                             // no admin registry in this path; log only
@@ -315,8 +357,73 @@ async fn handle_quic_conn(
                         let _ = send.finish();
                         continue;
                     }
+                    MessageKind::L3Register => {
+                        let reg: L3Register = match opentun_proto::decode(&env.payload) {
+                            Ok(r) => r,
+                            Err(_) => {
+                                let _ = send.finish();
+                                continue;
+                            }
+                        };
+                        let ip = if reg.client_ip.len() == 4 {
+                            IpAddr::V4(std::net::Ipv4Addr::new(
+                                reg.client_ip[0],
+                                reg.client_ip[1],
+                                reg.client_ip[2],
+                                reg.client_ip[3],
+                            ))
+                        } else if reg.client_ip.len() == 16 {
+                            let mut arr = [0u8; 16];
+                            arr.copy_from_slice(&reg.client_ip);
+                            IpAddr::V6(std::net::Ipv6Addr::from(arr))
+                        } else {
+                            let _ = send.finish();
+                            continue;
+                        };
+                        let max_prefix: u8 = if ip.is_ipv4() { 32 } else { 128 };
+                        if reg.prefix_len > max_prefix {
+                            let ack = L3RegisterAck {
+                                ok: false,
+                                assigned_ip: reg.client_ip.clone(),
+                                gateway_ip: reg.client_ip.clone(),
+                                prefix_len: reg.prefix_len,
+                                error: Some("invalid prefix length".into()),
+                            };
+                            if let Ok(payload) = encode(&ack) {
+                                let env = Envelope::new(MessageKind::L3RegisterAck, payload);
+                                if let Ok(bytes) = encode(&env) {
+                                    let _ = write_frame(&mut send, &bytes).await;
+                                }
+                            }
+                            let _ = send.finish();
+                            continue;
+                        }
+                        // Remove any previous routes for this connection.
+                        {
+                            let cid = conn.stable_id();
+                            let mut routes = origin_routes.lock().await;
+                            routes.retain(|(_, _, c)| c.stable_id() != cid);
+                            let net = opentun_core::route::mask_address(ip, reg.prefix_len);
+                            routes.push((net, reg.prefix_len, conn.clone()));
+                        }
+                        let ack = L3RegisterAck {
+                            ok: true,
+                            assigned_ip: reg.client_ip.clone(),
+                            gateway_ip: reg.client_ip.clone(),
+                            prefix_len: reg.prefix_len,
+                            error: None,
+                        };
+                        if let Ok(payload) = encode(&ack) {
+                            let env = Envelope::new(MessageKind::L3RegisterAck, payload);
+                            if let Ok(bytes) = encode(&env) {
+                                let _ = write_frame(&mut send, &bytes).await;
+                            }
+                        }
+                        let _ = send.finish();
+                        continue;
+                    }
                     MessageKind::ClientOpen => {
-                        let co: ClientOpen = match tunneld_proto::decode(&env.payload) {
+                        let co: ClientOpen = match opentun_proto::decode(&env.payload) {
                             Ok(c) => c,
                             Err(_) => continue,
                         };
@@ -351,6 +458,7 @@ async fn handle_quic_conn(
                         }
                         // spawn client->origin forwarder
                         let origin_slot = origin_slot.clone();
+                        let origin_routes = origin_routes.clone();
                         let sessions = sessions.clone();
                         let client_targets = client_targets.clone();
                         let conn_c = conn.clone();
@@ -360,6 +468,7 @@ async fn handle_quic_conn(
                                 conn_c,
                                 cid,
                                 origin_slot,
+                                origin_routes,
                                 sessions,
                                 client_targets,
                                 edge_session_counter,
@@ -437,6 +546,7 @@ async fn client_recv_loop_quic(
     conn: Connection,
     cid: u64,
     origin_slot: Arc<Mutex<Option<Connection>>>,
+    origin_routes: Arc<Mutex<Vec<OriginRoute>>>,
     sessions: Arc<Mutex<SessionTable>>,
     client_targets: Arc<Mutex<std::collections::HashMap<u64, (IpAddr, u16)>>>,
     edge_session_counter: Arc<AtomicU64>,
@@ -452,8 +562,11 @@ async fn client_recv_loop_quic(
                     continue;
                 };
                 if client_sid == 0 {
-                    // L3 raw IP forwarding to origin.
-                    let origin_conn = origin_slot.lock().await.clone();
+                    // L3 forwarding to the origin whose announced CIDR contains
+                    // the destination of the inner IP packet.
+                    let dst = parse_l3_destination(payload);
+                    let origin_conn =
+                        select_origin_connection(&origin_slot, &origin_routes, dst).await;
                     if let Some(oc) = origin_conn {
                         let frame = encode_datagram(0, payload);
                         if let Err(e) = oc.send_datagram(Bytes::from(frame)) {
@@ -506,9 +619,9 @@ async fn client_recv_loop_quic(
                                 if write_frame(&mut s, &bytes).await.is_ok() {
                                     if let Ok(frame) = read_frame(&mut r).await {
                                         if let Ok(resp_env) =
-                                            tunneld_proto::decode::<Envelope>(&frame)
+                                            opentun_proto::decode::<Envelope>(&frame)
                                         {
-                                            if let Ok(resp) = tunneld_proto::decode::<
+                                            if let Ok(resp) = opentun_proto::decode::<
                                                 RegisterDatagramSessionResponse,
                                             >(
                                                 &resp_env.payload
@@ -613,6 +726,7 @@ async fn client_recv_loop_quic(
 async fn handle_ws_conn(
     stream: tokio::net::TcpStream,
     origin_slot: Arc<Mutex<Option<Connection>>>,
+    origin_routes: Arc<Mutex<Vec<OriginRoute>>>,
     sessions: Arc<Mutex<SessionTable>>,
     client_targets: Arc<Mutex<std::collections::HashMap<u64, (IpAddr, u16)>>>,
     client_counter: Arc<AtomicU64>,
@@ -629,9 +743,9 @@ async fn handle_ws_conn(
     let mut handshake_ok = false;
     let cid = client_counter.fetch_add(1, Ordering::Relaxed);
     if let Some(Ok(Message::Binary(bin))) = read.next().await {
-        if let Ok(env) = tunneld_proto::decode::<Envelope>(&bin) {
+        if let Ok(env) = opentun_proto::decode::<Envelope>(&bin) {
             if env.kind == MessageKind::ClientOpen {
-                if let Ok(co) = tunneld_proto::decode::<ClientOpen>(&env.payload) {
+                if let Ok(co) = opentun_proto::decode::<ClientOpen>(&env.payload) {
                     let t = co.target.clone();
                     let resolved =
                         match tokio::task::spawn_blocking(move || resolve_target(&t)).await {
@@ -677,7 +791,9 @@ async fn handle_ws_conn(
             // if it's a datagram frame
             if let Some((client_sid, payload)) = decode_datagram(&bin) {
                 if client_sid == 0 {
-                    let origin_conn = origin_slot.lock().await.clone();
+                    let dst = parse_l3_destination(payload);
+                    let origin_conn =
+                        select_origin_connection(&origin_slot, &origin_routes, dst).await;
                     if let Some(oc) = origin_conn {
                         let frame = encode_datagram(0, payload);
                         if let Err(e) = oc.send_datagram(Bytes::from(frame)) {
@@ -728,9 +844,9 @@ async fn handle_ws_conn(
                                 if write_frame(&mut s, &bytes).await.is_ok() {
                                     if let Ok(frame) = read_frame(&mut r).await {
                                         if let Ok(resp_env) =
-                                            tunneld_proto::decode::<Envelope>(&frame)
+                                            opentun_proto::decode::<Envelope>(&frame)
                                         {
-                                            if let Ok(resp) = tunneld_proto::decode::<
+                                            if let Ok(resp) = opentun_proto::decode::<
                                                 RegisterDatagramSessionResponse,
                                             >(
                                                 &resp_env.payload
@@ -889,7 +1005,7 @@ async fn cleanup_client(
 
 fn drop_oversized() {
     warn!("dropped oversized datagram");
-    tunneld_core::metrics::datagram_drop("oversized");
+    opentun_core::metrics::datagram_drop("oversized");
 }
 
 fn resolve_target(target: &str) -> (IpAddr, u16) {
@@ -987,17 +1103,50 @@ async fn write_frame(send: &mut quinn::SendStream, bytes: &[u8]) -> anyhow::Resu
 
 // expose read/write? no
 
-pub mod admin;
-pub use admin as management;
-pub use admin as admin_api;
-pub use admin::*;
 pub use error as errors;
 
 // Re-export core hardening primitives for convenience.
-pub use tunneld_core::backpressure;
-pub use tunneld_core::circuit_breaker;
-pub use tunneld_core::drain;
-pub use tunneld_core::reconnect;
+pub use opentun_core::backpressure;
+pub use opentun_core::circuit_breaker;
+pub use opentun_core::drain;
+pub use opentun_core::reconnect;
 
-// Re-export k8s controller types at crate root for convenience.
-pub use k8s::*;
+fn parse_l3_destination(payload: &[u8]) -> Option<IpAddr> {
+    // payload may be an encoded L3Packet or a raw IP packet.
+    if let Ok(lp) = decode::<L3Packet>(payload) {
+        if let Ok(pkt) = opentun_proto::packet::IpPacket::parse(&lp.bytes) {
+            return Some(pkt.dst());
+        }
+    }
+    if let Ok(pkt) = opentun_proto::packet::IpPacket::parse(payload) {
+        return Some(pkt.dst());
+    }
+    None
+}
+
+async fn select_origin_connection(
+    origin_slot: &Arc<Mutex<Option<Connection>>>,
+    origin_routes: &Arc<Mutex<Vec<OriginRoute>>>,
+    dst: Option<IpAddr>,
+) -> Option<Connection> {
+    if let Some(dst) = dst {
+        let routes = origin_routes.lock().await;
+        // longest prefix match
+        let mut best: Option<(u8, Connection)> = None;
+        for (net, prefix, conn) in routes.iter() {
+            if opentun_core::route::contains(*net, *prefix, dst) {
+                match best {
+                    Some((best_p, _)) if *prefix > best_p => {
+                        best = Some((*prefix, conn.clone()));
+                    }
+                    None => best = Some((*prefix, conn.clone())),
+                    _ => {}
+                }
+            }
+        }
+        if let Some((_, c)) = best {
+            return Some(c);
+        }
+    }
+    origin_slot.lock().await.clone()
+}

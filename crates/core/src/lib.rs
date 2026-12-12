@@ -1,8 +1,11 @@
-//! Shared primitives for tunneld: transport trait, TLS, config, shutdown, metrics.
+//! Shared primitives for opentun: transport trait, TLS, config, shutdown, metrics.
 
 pub mod audit;
 pub mod auth;
 pub mod config;
+pub mod control_sync;
+pub use arc_swap::ArcSwap;
+pub use control_sync::*;
 pub mod dns;
 pub mod jwt;
 pub use dns::*;
@@ -18,11 +21,14 @@ pub use edgediscovery as discovery;
 pub use edgediscovery::*;
 pub mod quick_tunnel;
 pub mod validation;
-pub use tunneld_proto::packet;
+pub use opentun_proto::packet;
+#[cfg(feature = "acme")]
+pub mod acme;
 pub mod anycast;
 pub mod backpressure;
 pub mod circuit_breaker;
 pub mod cross_pop;
+pub mod diagnostic;
 pub mod drain;
 pub mod error;
 pub mod gossip;
@@ -39,6 +45,8 @@ pub mod reconnect;
 pub mod route;
 pub mod shutdown;
 pub mod tls;
+#[cfg(feature = "acme")]
+pub use acme::*;
 pub mod tracing_init;
 pub mod transport;
 pub mod tun;
@@ -58,6 +66,7 @@ pub use error::{Context, CoreError, Error};
 pub use audit::*;
 pub use backpressure::*;
 pub use circuit_breaker::*;
+pub use diagnostic::*;
 pub use drain::*;
 pub use jwt::*;
 pub use mesh::*;
@@ -110,3 +119,6 @@ mod tests {
         assert_eq!(strip_port("::1"), "::1");
     }
 }
+
+pub mod target_acl;
+pub use target_acl::*;

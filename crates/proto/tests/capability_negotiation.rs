@@ -1,4 +1,4 @@
-use tunneld_proto::{
+use opentun_proto::{
     decode, encode, ConnectionOptions, ProtoErrorPayload, RegisterConnection,
     RegisterConnectionResponse, TunnelAuth, PROTOCOL_VERSION,
 };
@@ -116,7 +116,7 @@ fn proto_error_payload_roundtrip() {
 #[test]
 fn capability_negotiation_intersect() {
     assert_eq!(
-        tunneld_proto::negotiate_capabilities(0b1111, 0b1010),
+        opentun_proto::negotiate_capabilities(0b1111, 0b1010),
         0b1010
     );
 }

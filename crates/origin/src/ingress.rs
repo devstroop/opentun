@@ -3,22 +3,22 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 // L7 middleware type aliases (re-exported from core config).
-pub type RateLimitConfig = tunneld_core::config::OriginRateLimitConfig;
+pub type RateLimitConfig = opentun_core::config::OriginRateLimitConfig;
 pub type RateLimit = RateLimitConfig;
 pub type RateLimitMiddleware = RateLimitConfig;
 pub type RateLimiterConfig = RateLimitConfig;
-pub type HeaderRewriteConfig = tunneld_core::config::OriginHeaderRewriteConfig;
+pub type HeaderRewriteConfig = opentun_core::config::OriginHeaderRewriteConfig;
 pub type HeaderRewrite = HeaderRewriteConfig;
 pub type HeadersConfig = HeaderRewriteConfig;
 pub type HeaderManipulation = HeaderRewriteConfig;
-pub type CorsConfig = tunneld_core::config::OriginCorsConfig;
+pub type CorsConfig = opentun_core::config::OriginCorsConfig;
 pub type CorsPolicy = CorsConfig;
 pub type Cors = CorsConfig;
-pub type JwtConfig = tunneld_core::config::OriginJwtConfig;
+pub type JwtConfig = opentun_core::config::OriginJwtConfig;
 pub type JwtVerification = JwtConfig;
 pub type JwtAuth = JwtConfig;
 pub type JwtMiddleware = JwtConfig;
-pub type Middleware = tunneld_core::config::OriginMiddleware;
+pub type Middleware = opentun_core::config::OriginMiddleware;
 pub type MiddlewareConfig = Middleware;
 pub type MiddlewareRule = Middleware;
 pub type IngressMiddleware = Middleware;
@@ -165,7 +165,7 @@ pub struct IngressTable {
     /// `IngressTable::new`/`Default` to obtain an independent counter.
     pub counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Concurrent stream limiter for backpressure on this origin.
-    pub stream_limiter: std::sync::Arc<tunneld_core::backpressure::StreamLimiter>,
+    pub stream_limiter: std::sync::Arc<opentun_core::backpressure::StreamLimiter>,
     /// Stable identity for this table instance, used to deduplicate background
     /// tasks (such as health checks) across reloads without relying on pointer
     /// identity. Carried over by `replace_ingress_table`.
@@ -177,7 +177,7 @@ impl Default for IngressTable {
         Self {
             rules: Vec::new(),
             counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            stream_limiter: std::sync::Arc::new(tunneld_core::backpressure::StreamLimiter::new(
+            stream_limiter: std::sync::Arc::new(opentun_core::backpressure::StreamLimiter::new(
                 4096,
             )),
             id: next_id(),
@@ -210,7 +210,7 @@ impl IngressTable {
         path: &str,
         method: Option<&str>,
     ) -> Option<IngressRule> {
-        let host = tunneld_core::strip_port(host).to_ascii_lowercase();
+        let host = opentun_core::strip_port(host).to_ascii_lowercase();
         // Collect all matching rules.
         let mut candidates: Vec<(usize, usize, IngressRule)> = Vec::new(); // (host_spec, path_len, rule)
         for r in &self.rules {
@@ -661,7 +661,7 @@ impl IngressTable {
         Self {
             rules,
             counter,
-            stream_limiter: std::sync::Arc::new(tunneld_core::backpressure::StreamLimiter::new(
+            stream_limiter: std::sync::Arc::new(opentun_core::backpressure::StreamLimiter::new(
                 max_streams,
             )),
             id: next_id(),
@@ -685,7 +685,7 @@ impl IngressTable {
 
     /// Build an [`IngressTable`] from an [`OriginConfig`], deriving rules and
     /// the stream limit from configuration.
-    pub fn from_config(config: &tunneld_core::config::OriginConfig) -> Self {
+    pub fn from_config(config: &opentun_core::config::OriginConfig) -> Self {
         let cfg = config;
         let rules: Vec<IngressRule> = cfg
             .ingress
@@ -739,49 +739,49 @@ impl IngressTable {
     }
 
     /// Alias for [`IngressTable::from_config`].
-    pub fn from_origin_config(config: &tunneld_core::config::OriginConfig) -> Self {
+    pub fn from_origin_config(config: &opentun_core::config::OriginConfig) -> Self {
         Self::from_config(config)
     }
 
     /// Alias for [`IngressTable::from_config`].
-    pub fn from_core_config(config: &tunneld_core::config::OriginConfig) -> Self {
+    pub fn from_core_config(config: &opentun_core::config::OriginConfig) -> Self {
         Self::from_config(config)
     }
 
     /// Alias for [`IngressTable::from_config`].
-    pub fn new_with_config(config: &tunneld_core::config::OriginConfig) -> Self {
+    pub fn new_with_config(config: &opentun_core::config::OriginConfig) -> Self {
         Self::from_config(config)
     }
 
     /// Alias for [`IngressTable::from_config`].
-    pub fn with_config(config: &tunneld_core::config::OriginConfig) -> Self {
+    pub fn with_config(config: &opentun_core::config::OriginConfig) -> Self {
         Self::from_config(config)
     }
 
     /// Alias for [`IngressTable::from_config`].
-    pub fn load_config(config: &tunneld_core::config::OriginConfig) -> Self {
+    pub fn load_config(config: &opentun_core::config::OriginConfig) -> Self {
         Self::from_config(config)
     }
 
     /// Alias for [`IngressTable::from_config`].
-    pub fn load(config: &tunneld_core::config::OriginConfig) -> Self {
+    pub fn load(config: &opentun_core::config::OriginConfig) -> Self {
         Self::from_config(config)
     }
 
     /// Derive the configured stream limit from an [`OriginConfig`].
-    pub fn stream_limit_from_config(config: &tunneld_core::config::OriginConfig) -> usize {
+    pub fn stream_limit_from_config(config: &opentun_core::config::OriginConfig) -> usize {
         config.stream_limit()
     }
 }
 
-impl From<tunneld_core::config::OriginConfig> for IngressTable {
-    fn from(config: tunneld_core::config::OriginConfig) -> Self {
+impl From<opentun_core::config::OriginConfig> for IngressTable {
+    fn from(config: opentun_core::config::OriginConfig) -> Self {
         Self::from_config(&config)
     }
 }
 
-impl From<&tunneld_core::config::OriginConfig> for IngressTable {
-    fn from(config: &tunneld_core::config::OriginConfig) -> Self {
+impl From<&opentun_core::config::OriginConfig> for IngressTable {
+    fn from(config: &opentun_core::config::OriginConfig) -> Self {
         Self::from_config(config)
     }
 }

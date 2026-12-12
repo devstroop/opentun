@@ -1,4 +1,4 @@
-use tunneld_edge::registry::EdgeState;
+use opentun_edge::registry::EdgeState;
 
 #[test]
 fn tenant_hostname_isolation() {
@@ -42,8 +42,8 @@ fn tenant_connection_limits() {
 
 #[test]
 fn admin_tenant_aggregation() {
-    use tunneld_edge::admin::ConnectionInfo;
-    use tunneld_edge::admin::Registry;
+    use opentun_control::admin::ConnectionInfo;
+    use opentun_control::admin::Registry;
     let reg = Registry::new();
     reg.register(
         [1u8; 16],

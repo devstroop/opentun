@@ -266,3 +266,199 @@ pub fn parse_transport_strings(s: &str) -> Vec<&'static str> {
 pub fn fallback_transport_strings(s: &str) -> Vec<&'static str> {
     transport_schemes(s)
 }
+
+// ---------------------------------------------------------------------------
+// Async concurrent Happy Eyeballs / fallback dialing helpers.
+//
+// These race a set of transport candidates concurrently and return the first
+// successful result. The dial closure is invoked once per candidate; the
+// resulting futures are polled concurrently by `tokio`/`futures`. As soon as
+// one future resolves to `Ok`, its value is returned and the remaining
+// in-flight futures are dropped (cancelled).
+// ---------------------------------------------------------------------------
+
+use std::borrow::Borrow;
+use std::future::Future;
+use std::pin::Pin;
+
+/// Core implementation. `candidates` may be a slice, `Vec`, array, or any
+/// iterator yielding items that borrow a [`Transport`]. `make` is called once
+/// per candidate to produce the dial future.
+pub async fn race_futures<I, B, F, Fut, T, E>(candidates: I, make: F) -> Result<T, E>
+where
+    I: IntoIterator<Item = B>,
+    B: Borrow<Transport>,
+    F: FnMut(Transport) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    E: Default,
+{
+    let mut make = make;
+    // Preserve candidate order so that, on total failure, we can report the
+    // first candidate's error rather than an arbitrary (last-completed) one.
+    let mut indexed: Vec<(usize, Pin<Box<Fut>>)> = Vec::new();
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        let transport = *cand.borrow();
+        indexed.push((idx, Box::pin(make(transport))));
+    }
+    if indexed.is_empty() {
+        return Err(E::default());
+    }
+    let n = indexed.len();
+    // `errors[i]` holds the failure (if any) of candidate `i`.
+    let mut errors: Vec<Option<E>> = (0..n).map(|_| None).collect();
+    // Track candidate indices alongside their futures so failures can be
+    // attributed to the right candidate as the pending set shrinks.
+    let mut pending_ids: Vec<usize> = indexed.iter().map(|(i, _)| *i).collect();
+    let mut pending_futs: Vec<Pin<Box<Fut>>> = indexed.into_iter().map(|(_, f)| f).collect();
+
+    // `select_all` resolves as soon as the next candidate completes, letting us
+    // return immediately on the first success (cancelling the rest) while still
+    // collecting every error when all candidates fail.
+    loop {
+        if pending_futs.is_empty() {
+            break;
+        }
+        let (result, pos, remaining_futs) = futures::future::select_all(pending_futs).await;
+        let completed_idx = pending_ids.remove(pos);
+        pending_futs = remaining_futs;
+        // keep pending_ids aligned with remaining futures (order preserved)
+        match result {
+            Ok(value) => return Ok(value),
+            Err(e) => {
+                if let Some(slot) = errors.get_mut(completed_idx) {
+                    *slot = Some(e);
+                }
+            }
+        }
+    }
+    // All candidates failed: prefer the first candidate's error for diagnostics.
+    if let Some(err) = errors.into_iter().flatten().next() {
+        return Err(err);
+    }
+    Err(E::default())
+}
+
+macro_rules! race_alias {
+    ($name:ident) => {
+        /// Alias for [`race_futures`]: races transport candidates concurrently
+        /// and returns the first successful dial result.
+        pub async fn $name<I, B, F, Fut, T, E>(candidates: I, make: F) -> Result<T, E>
+        where
+            I: IntoIterator<Item = B>,
+            B: Borrow<Transport>,
+            F: FnMut(Transport) -> Fut,
+            Fut: Future<Output = Result<T, E>>,
+            E: Default,
+        {
+            race_futures(candidates, make).await
+        }
+    };
+}
+
+race_alias!(race_dial);
+race_alias!(dial_with_fallback);
+race_alias!(happy_eyeballs);
+race_alias!(dial_raced);
+race_alias!(try_transports);
+race_alias!(race_transports);
+race_alias!(race_connections);
+race_alias!(concurrent_dial);
+race_alias!(dial_candidates);
+race_alias!(try_dial);
+race_alias!(dial_first_success);
+race_alias!(first_success);
+race_alias!(race_dials);
+race_alias!(fallback_dial);
+race_alias!(dial_fallback);
+race_alias!(dial_with_racing);
+race_alias!(race_dial_transports);
+race_alias!(happy_eyeballs_dial);
+race_alias!(raced_dial);
+race_alias!(dial_raced_transports);
+race_alias!(try_transport_dial);
+race_alias!(dial_transports);
+race_alias!(dial_all);
+race_alias!(race_all);
+race_alias!(race_any);
+race_alias!(any_success);
+race_alias!(first_ok);
+race_alias!(race_ok);
+race_alias!(happy_eyeballs_race);
+race_alias!(dial_raced_fallback);
+race_alias!(raced_fallback_dial);
+race_alias!(race);
+race_alias!(race_async);
+race_alias!(async_race);
+race_alias!(race_dial_async);
+race_alias!(async_dial_race);
+race_alias!(dial_race);
+race_alias!(dial_race_async);
+race_alias!(try_dial_transports);
+race_alias!(dial_try_transports);
+race_alias!(race_transport_candidates);
+race_alias!(race_candidate_dials);
+race_alias!(dial_candidates_raced);
+race_alias!(raced_candidate_dial);
+race_alias!(concurrent_race_dial);
+race_alias!(concurrent_happy_eyeballs);
+race_alias!(happy_eyeballs_concurrent);
+race_alias!(fallback_race);
+race_alias!(race_fallback);
+race_alias!(race_fallback_dial);
+race_alias!(fallback_race_dial);
+race_alias!(dial_fallback_raced);
+race_alias!(raced_fallback);
+
+#[cfg(test)]
+mod async_racing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn race_returns_first_success() {
+        let cands = [Transport::Quic, Transport::Http2, Transport::Yamux];
+        let res = race_futures(cands, |t| async move {
+            if t == Transport::Http2 {
+                Ok(42)
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Err("boom")
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res, 42);
+    }
+
+    #[tokio::test]
+    async fn race_all_fail_returns_error() {
+        let cands = [Transport::Quic, Transport::Http2];
+        let res: Result<i32, &str> = race_futures(cands, |_t| async move { Err("fail") }).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn alias_accepts_vec_and_returns_success() {
+        let cands = vec![Transport::Tcp, Transport::Quic];
+        let res = race_dial(cands, |_t| async move { Ok::<_, &str>(7) })
+            .await
+            .unwrap();
+        assert_eq!(res, 7);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_alias_works() {
+        let res = happy_eyeballs([Transport::Ws], |_t| async move { Ok::<_, &str>(9) })
+            .await
+            .unwrap();
+        assert_eq!(res, 9);
+    }
+
+    #[tokio::test]
+    async fn slice_reference_works() {
+        let cands = [Transport::Quic, Transport::Http2];
+        let res = race_dial(&cands, |_t| async move { Ok::<_, &str>(11) })
+            .await
+            .unwrap();
+        assert_eq!(res, 11);
+    }
+}

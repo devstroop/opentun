@@ -506,11 +506,11 @@ async fn pprof_heap(
     if !authorized(&state, &headers, &q.access_token, &q.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let mut resp = Response::new(axum::body::Body::from(Vec::<u8>::new()));
-    resp.headers_mut()
-        .insert("content-type", "application/octet-stream".parse().unwrap());
-    *resp.status_mut() = StatusCode::OK;
-    resp
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "pprof heap profile unavailable on this platform",
+    )
+        .into_response()
 }
 
 async fn pprof_goroutine(
@@ -521,11 +521,11 @@ async fn pprof_goroutine(
     if !authorized(&state, &headers, &q.access_token, &q.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let mut resp = Response::new(axum::body::Body::from(Vec::<u8>::new()));
-    resp.headers_mut()
-        .insert("content-type", "application/octet-stream".parse().unwrap());
-    *resp.status_mut() = StatusCode::OK;
-    resp
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "pprof goroutine profile unavailable on this platform",
+    )
+        .into_response()
 }
 
 async fn ingress_handler(

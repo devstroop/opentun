@@ -806,20 +806,53 @@ async fn handle_oidc_login(
     resp
 }
 
+fn oidc_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(%e, "failed to build oidc http client; using default");
+                    reqwest::Client::default()
+                }
+            }
+        })
+        .clone()
+}
+
 async fn handle_oidc_callback(
     state: &Arc<EdgeState>,
     _host: &str,
     query: &str,
 ) -> Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>> {
-    // parse code/state
+    // parse code/state/error
     let mut code = String::new();
     let mut st = String::new();
+    let mut oauth_error = String::new();
     for part in query.split('&') {
         if let Some(v) = part.strip_prefix("code=") {
             code = url_decode(v);
         } else if let Some(v) = part.strip_prefix("state=") {
             st = url_decode(v);
+        } else if let Some(v) = part.strip_prefix("error=") {
+            oauth_error = url_decode(v);
         }
+    }
+
+    // Surface provider-reported errors and missing authorization codes before
+    // attempting a token exchange.
+    if !oauth_error.is_empty() {
+        tracing::warn!(error = %oauth_error, "oidc callback reported an error");
+        return error_response(StatusCode::BAD_REQUEST);
+    }
+    if code.is_empty() {
+        tracing::warn!("oidc callback missing authorization code");
+        return error_response(StatusCode::BAD_REQUEST);
     }
 
     let auth_req = state
@@ -872,7 +905,7 @@ async fn handle_oidc_callback(
     };
 
     // token exchange
-    let client = reqwest::Client::new();
+    let client = oidc_http_client();
     let mut params = HashMap::new();
     params.insert("grant_type", "authorization_code");
     params.insert("code", &code);
@@ -915,7 +948,7 @@ async fn handle_oidc_callback(
         let audience = cfg.client_id.clone().or_else(|| cfg.audience.clone());
 
         if let Some(url) = jwks_uri {
-            match reqwest::get(&url).await {
+            match client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(text) = resp.text().await {
                         if let Ok(c) = opentun_core::jwt::verify_oidc_id_token(
@@ -966,7 +999,7 @@ async fn handle_oidc_callback(
             let issuer = cfg.issuer.clone().or_else(|| Some(disc.issuer.clone()));
             let audience = cfg.client_id.clone().or_else(|| cfg.audience.clone());
             if let Some(url) = jwks_uri {
-                match reqwest::get(&url).await {
+                match client.get(&url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(text) = resp.text().await {
                             if let Ok(c) = opentun_core::jwt::verify_oidc_id_token(

@@ -126,9 +126,36 @@ async fn handle_request_inner(
             .get(hyper::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "));
-        let ok = provided
-            .map(|t| opentun_core::auth::verify_secret_auto(t.as_bytes(), &expected))
-            .unwrap_or(false);
+        // Offload Argon2id verification (CPU-heavy, sync) off the Tokio
+        // hot path. Verification is performed on every request; no result
+        // cache is maintained.
+        let ok = match provided {
+            Some(t) => {
+                // Bound admission of concurrent Argon2 verifications to avoid
+                // unbounded spawn_blocking under load. Fail closed if saturated.
+                // Note: a timed-out verification cannot be cancelled, so this
+                // bounds admission rather than execution; abandoned tasks may
+                // briefly exceed the cap until they finish.
+                static VERIFY_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+                let permit = match VERIFY_SEM.try_acquire() {
+                    Ok(p) => p,
+                    Err(_) => return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE)),
+                };
+                let t = t.to_string();
+                let expected = expected.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    opentun_core::auth::verify_secret_auto(t.as_bytes(), &expected)
+                });
+                let res =
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+                        Ok(Ok(v)) => v,
+                        _ => false,
+                    };
+                drop(permit);
+                res
+            }
+            None => false,
+        };
         if !ok {
             return Ok(error_response(StatusCode::UNAUTHORIZED));
         }

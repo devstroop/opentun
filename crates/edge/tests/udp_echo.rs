@@ -31,9 +31,16 @@ async fn udp_echo() {
     let target = "127.0.0.1:19101".to_string();
     let edge_for_client = edge_addr;
     tokio::spawn(async move {
-        opentun_client::run(edge_for_client, listen_addr, target, false)
-            .await
-            .unwrap();
+        opentun_client::run_with_allowed_targets(
+            edge_for_client,
+            listen_addr,
+            target,
+            false,
+            vec!["*".to_string()],
+            "dev".to_string(),
+        )
+        .await
+        .unwrap();
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
 

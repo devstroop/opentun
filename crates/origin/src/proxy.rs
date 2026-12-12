@@ -124,7 +124,13 @@ pub async fn handle_data_stream_inner(
                             has_body: true,
                         };
                         if send_head(&mut framed, resp_head).await.is_ok() {
-                            let _ = send_chunk(&mut framed, BodyChunk { bytes: b"request body too large".to_vec() }).await;
+                            let _ = send_chunk(
+                                &mut framed,
+                                BodyChunk {
+                                    bytes: b"request body too large".to_vec(),
+                                },
+                            )
+                            .await;
                             let _ = send_end(&mut framed).await;
                         }
                         return;

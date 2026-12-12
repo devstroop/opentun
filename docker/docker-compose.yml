@@ -1,9 +1,21 @@
 version: "3.9"
 services:
+  control:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.control
+    ports:
+      - "20242:20242/tcp"
+    command: ["--admin-listen", "0.0.0.0:20242"]
+
   edge:
     build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile.edge
+      context: ..
+      dockerfile: docker/Dockerfile.edge
+    depends_on:
+      control:
+        condition: service_started
+        required: false
     ports:
       - "4433:4433/tcp"
       - "4433:4433/udp"
@@ -13,8 +25,8 @@ services:
 
   origin:
     build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile.origin
+      context: ..
+      dockerfile: docker/Dockerfile.origin
     depends_on: [edge]
     volumes:
       - ./origin.toml:/etc/tunneld/origin.toml:ro
@@ -22,8 +34,8 @@ services:
 
   client:
     build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile.client
+      context: ..
+      dockerfile: docker/Dockerfile.client
     depends_on: [edge]
     ports:
       - "8080:8080/udp"

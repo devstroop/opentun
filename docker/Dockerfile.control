@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+FROM rust:slim AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p tunneld-control
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --home /var/lib/tunneld --create-home --shell /usr/sbin/nologin tunneld
+COPY --from=builder /src/target/release/tunneld-control /usr/local/bin/tunneld-control
+USER tunneld
+EXPOSE 20242/tcp
+ENTRYPOINT ["/usr/local/bin/tunneld-control"]
+CMD ["--admin-listen", "0.0.0.0:20242"]

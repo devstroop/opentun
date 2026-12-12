@@ -23,6 +23,8 @@ struct Args {
     sync_key: Option<String>,
     #[arg(long, aliases = ["sync-ca", "sync-ca-path", "mtls-ca", "mtls-ca-path", "ca", "ca-cert", "ca-cert-path", "ca-bundle"])]
     sync_ca: Option<String>,
+    #[arg(long, aliases = ["control-sync-signing-key", "sync-signing-key", "signing-key", "sync-signing-key-hex"])]
+    sync_signing_key: Option<String>,
 
     // Audit store
     #[arg(long, aliases = ["audit-store", "audit-store-path", "audit-log", "audit-log-path", "audit_path", "audit-path", "audit_store", "audit_log_path"])]
@@ -124,12 +126,21 @@ async fn main() -> anyhow::Result<()> {
     if let Some(addr) = &args.sync_listen {
         if !addr.trim().is_empty() {
             let sync_addr: SocketAddr = addr.trim().parse()?;
-            let ca = args.sync_ca.clone().unwrap_or_default();
-            let cert = args.sync_cert.clone().unwrap_or_default();
-            let key = args.sync_key.clone().unwrap_or_default();
+            let read_pem = |s: String| -> String {
+                if s.contains("-----BEGIN") {
+                    s
+                } else {
+                    std::fs::read_to_string(&s).unwrap_or(s)
+                }
+            };
+            let ca = read_pem(args.sync_ca.clone().unwrap_or_default());
+            let cert = read_pem(args.sync_cert.clone().unwrap_or_default());
+            let key = read_pem(args.sync_key.clone().unwrap_or_default());
+            let signing_key =
+                normalize_signing_key(args.sync_signing_key.clone().unwrap_or_default());
             let shutdown_sync = shutdown.clone();
             let handle = tokio::spawn(async move {
-                run_sync_listener(sync_addr, &ca, &cert, &key, shutdown_sync).await
+                run_sync_listener(sync_addr, &ca, &cert, &key, signing_key, shutdown_sync).await
             });
             sync_task = Some(handle);
         }
@@ -271,6 +282,7 @@ async fn run_sync_listener(
     ca: &str,
     cert: &str,
     key: &str,
+    signing_key: Vec<u8>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     use tokio_rustls::TlsAcceptor;
@@ -290,6 +302,7 @@ async fn run_sync_listener(
                     Ok((stream, peer)) => {
                         let acceptor = acceptor.clone();
                         let shutdown_conn = shutdown.clone();
+                        let signing_key = signing_key.clone();
                         conn_tasks.spawn(async move {
                             let accepted = tokio::select! {
                                 _ = shutdown_conn.cancelled() => {
@@ -301,18 +314,48 @@ async fn run_sync_listener(
                             match accepted {
                                 Ok(mut tls) => {
                                     tracing::info!(%peer, "control sync client connected");
-                                    // Keep connection open; independent operation handled by client.
-                                    // Read until close or shutdown.
-                                    let mut buf = [0u8; 1024];
+                                    // Push signed/unsigned EdgeSnapshot frames periodically.
+                                    use tokio::io::AsyncWriteExt;
+                                    let mut version: u64 = 1;
                                     loop {
+                                        if shutdown_conn.is_cancelled() {
+                                            break;
+                                        }
+                                        let now = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        let mut snap = opentun_proto::EdgeSnapshot {
+                                            version,
+                                            snapshot_version: version,
+                                            issued_at: now,
+                                            timestamp: now,
+                                            ..Default::default()
+                                        };
+                                        if !signing_key.is_empty() {
+                                            let _ = opentun_core::sign_in_place(&mut snap, &signing_key);
+                                        }
+                                        let bytes = match opentun_proto::encode(&snap) {
+                                            Ok(b) => b,
+                                            Err(e) => {
+                                                tracing::warn!(%e, "encode snapshot failed");
+                                                break;
+                                            }
+                                        };
+                                        if tls.write_all(&(bytes.len() as u32).to_be_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                        if tls.write_all(&bytes).await.is_err() {
+                                            break;
+                                        }
+                                        if tls.flush().await.is_err() {
+                                            break;
+                                        }
+                                        tracing::debug!(version, "pushed control snapshot");
+                                        version = version.saturating_add(1);
                                         tokio::select! {
                                             _ = shutdown_conn.cancelled() => break,
-                                            r = tokio::io::AsyncReadExt::read(&mut tls, &mut buf) => {
-                                                match r {
-                                                    Ok(0) | Err(_) => break,
-                                                    Ok(_) => {}
-                                                }
-                                            }
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
                                         }
                                     }
                                 }
@@ -334,4 +377,30 @@ async fn run_sync_listener(
     // Cancel and await in-flight connection tasks so they do not outlive shutdown.
     conn_tasks.shutdown().await;
     Ok(())
+}
+
+fn normalize_signing_key(input: String) -> Vec<u8> {
+    let trimmed = input.trim().to_string();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let source = if trimmed.contains("-----BEGIN") {
+        trimmed.clone()
+    } else {
+        std::fs::read_to_string(&trimmed)
+            .map(|s| s.trim().to_string())
+            .unwrap_or(trimmed.clone())
+    };
+    if !source.is_empty() && source.len() % 2 == 0 && source.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        let mut out = Vec::with_capacity(source.len() / 2);
+        for i in (0..source.len()).step_by(2) {
+            match u8::from_str_radix(&source[i..i + 2], 16) {
+                Ok(b) => out.push(b),
+                Err(_) => return source.as_bytes().to_vec(),
+            }
+        }
+        return out;
+    }
+    source.as_bytes().to_vec()
 }

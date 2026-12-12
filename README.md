@@ -1,5 +1,7 @@
 # opentun
 
+[![codecov](https://codecov.io/gh/devstroop/opentun/branch/master/graph/badge.svg)](https://codecov.io/gh/devstroop/opentun)
+
 A self-hosted Rust reverse-tunnel, L4/L7 proxy, and L3 private networking stack: **QUIC** (with **HTTP/2**, **Yamux/TLS**, and **WebSocket** fallback racing) connecting private **origin** daemons (`opentun-origin`), **edge** PoPs (`opentun-edge`), and access **clients** (`opentun-client`) without opening inbound firewall ports.
 
 ```mermaid

@@ -786,6 +786,10 @@ pub struct EdgeState {
     pub draining_tunnels: Arc<Mutex<HashSet<String>>>,
     /// Read-only policy snapshot consumed by the policy enforcer.
     pub policy_snapshot: Arc<arc_swap::ArcSwap<opentun_proto::CompiledPolicy>>,
+    /// Fallback (TLS/yamux/HTTP2) origin transports keyed by routing key
+    /// (account tag / tunnel id hex), used to route eyeball traffic when an
+    /// origin connects over a non-QUIC transport.
+    pub fallback_connections: Arc<dashmap::DashMap<String, Vec<Arc<dyn opentun_core::TunnelTransport + Send + Sync>>>>,
     /// Unified origin connection registry (ActiveConn).
     pub registry: Arc<EdgeRegistry>,
     /// Alias for `registry`.
@@ -826,6 +830,8 @@ impl EdgeState {
         ));
         let connections: Arc<DashMap<[u8; 16], Arc<dyn TunnelTransport + Send + Sync>>> =
             Arc::new(DashMap::new());
+        let fallback_connections: Arc<DashMap<String, Vec<Arc<dyn opentun_core::TunnelTransport + Send + Sync>>>> =
+            Arc::new(DashMap::new());
         let conns: Arc<DashMap<[u8; 16], quinn::Connection>> = Arc::new(DashMap::new());
         let conn_capabilities: Arc<DashMap<[u8; 16], u64>> = Arc::new(DashMap::new());
         // Prefer the canonical constructor, then share the cordon/draining Arcs
@@ -853,6 +859,7 @@ impl EdgeState {
         let anycast_addr = anycast_address.clone();
         Self {
             connections,
+            fallback_connections,
             conns,
             conn_capabilities,
             hostname_to_tunnel: Arc::new(DashMap::new()),

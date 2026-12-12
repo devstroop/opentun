@@ -195,7 +195,7 @@ mod linux {
                 let name_bytes = cfg.name.as_bytes();
                 let n = name_bytes.len().min(libc::IFNAMSIZ - 1);
                 for i in 0..n {
-                    ifr.ifr_name[i] = name_bytes[i] as i8;
+                    ifr.ifr_name[i] = name_bytes[i] as libc::c_char;
                 }
                 let flags = libc::IFF_TUN | libc::IFF_NO_PI;
                 ifr.ifr_ifru.ifru_flags = flags as i16;

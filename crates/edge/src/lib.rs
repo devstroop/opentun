@@ -125,9 +125,7 @@ fn _install_crypto() {
 }
 
 use std::sync::OnceLock;
-#[cfg(feature = "compat")]
 static EDGE_AUDIT_LOG: OnceLock<Arc<tunneld_control::admin::AuditLog>> = OnceLock::new();
-#[cfg(feature = "compat")]
 pub fn edge_audit_log() -> Arc<tunneld_control::admin::AuditLog> {
     EDGE_AUDIT_LOG
         .get_or_init(|| Arc::new(tunneld_control::admin::AuditLog::default()))

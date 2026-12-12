@@ -10,8 +10,7 @@ name = "tunneld-control"
 path = "src/bin/tunneld-control.rs"
 
 [features]
-default = ["dev-tls", "compat"]
-compat = []
+default = ["dev-tls"]
 dev-tls = ["tunneld-core/dev-tls"]
 otlp = ["tunneld-core/otlp"]
 otel = ["otlp"]

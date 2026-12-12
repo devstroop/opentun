@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
+use opentun_proto::ProtoError;
 use std::io;
-use tunneld_proto::ProtoError;
 
 /// Unified abstraction over a bidirectional tunnel transport (QUIC or TLS+yamux).
 #[async_trait]

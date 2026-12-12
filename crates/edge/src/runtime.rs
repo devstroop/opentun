@@ -9,19 +9,19 @@ use tokio::sync::Mutex;
 use crate::control_sync::ControlSyncClient;
 use crate::health;
 use crate::registry::EdgeState;
-use quinn::crypto::rustls::QuicServerConfig;
-use tunneld_control::admin::{self as admin, ConnectionInfo, Registry as AdminRegistry};
-use tunneld_core::config::EdgeConfig;
+use opentun_control::admin::{self as admin, ConnectionInfo, Registry as AdminRegistry};
+use opentun_core::config::EdgeConfig;
 #[cfg(feature = "dev-tls")]
-use tunneld_core::tls::dev_server_config;
-use tunneld_core::transport::http2::Http2Transport;
-use tunneld_core::transport::quic::QuinnBiStream;
-use tunneld_core::transport::yamux::YamuxTransport;
-use tunneld_core::TunnelTransport;
-use tunneld_proto::{
+use opentun_core::tls::dev_server_config;
+use opentun_core::transport::http2::Http2Transport;
+use opentun_core::transport::quic::QuinnBiStream;
+use opentun_core::transport::yamux::YamuxTransport;
+use opentun_core::TunnelTransport;
+use opentun_proto::{
     self, ClientOpen, ClientOpenAck, Envelope, MessageKind, RegisterConnection,
     RegisterConnectionResponse, SendLocalConfiguration,
 };
+use quinn::crypto::rustls::QuicServerConfig;
 use uuid::Uuid;
 
 #[derive(Parser, Debug)]
@@ -48,7 +48,7 @@ pub struct Args {
     admin_listen: String,
     #[arg(long, default_value = "", aliases = ["admin-token", "token"])]
     admin_token: String,
-    // Control-sync (outbound to tunneld-control)
+    // Control-sync (outbound to opentun-control)
     #[arg(long, aliases = ["control-sync-endpoint", "control-sync-addr", "control-endpoint", "control-url", "sync-endpoint"])]
     control_sync_endpoint: Option<String>,
     #[arg(long, aliases = ["control-sync-signing-key", "signing-key", "sync-signing-key"])]
@@ -144,11 +144,11 @@ impl Registry {
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let json_logs = args.log_json
         || args.log_format.eq_ignore_ascii_case("json")
-        || tunneld_core::tracing_init::json_from_env();
+        || opentun_core::tracing_init::json_from_env();
     let sample_rate = args
         .log_sample_rate
-        .or_else(tunneld_core::tracing_init::sample_rate_from_env);
-    tunneld_core::tracing_init::init_with_otlp(
+        .or_else(opentun_core::tracing_init::sample_rate_from_env);
+    opentun_core::tracing_init::init_with_otlp(
         json_logs,
         sample_rate,
         None,
@@ -156,9 +156,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     );
     // Ensure a single, consistent rustls crypto provider is installed before any
     // TLS key parsing or handshake occurs.
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
     let mut cfg: Option<EdgeConfig> = match &args.config {
-        Some(p) => Some(tunneld_core::config::load_toml(std::path::Path::new(p))?),
+        Some(p) => Some(opentun_core::config::load_toml(std::path::Path::new(p))?),
         None => None,
     };
     let listen = cfg
@@ -180,12 +180,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let expected = if let Some(h) = &args.service_token_hash {
         Some(h.clone())
     } else if let Some(t) = &args.service_token {
-        Some(tunneld_core::auth::hash_secret_argon2(t.as_bytes())?)
+        Some(opentun_core::auth::hash_secret_argon2(t.as_bytes())?)
     } else if let Some(c) = &cfg {
         if let Some(h) = &c.service_token_hash {
             Some(h.clone())
         } else if let Some(t) = &c.service_token {
-            Some(tunneld_core::auth::hash_secret_argon2(t.as_bytes())?)
+            Some(opentun_core::auth::hash_secret_argon2(t.as_bytes())?)
         } else {
             None
         }
@@ -207,12 +207,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let access_expected = if let Some(h) = &args.access_token_hash {
         Some(h.clone())
     } else if let Some(t) = &args.access_token {
-        Some(tunneld_core::auth::hash_secret_argon2(t.as_bytes())?)
+        Some(opentun_core::auth::hash_secret_argon2(t.as_bytes())?)
     } else if let Some(c) = &cfg {
         if let Some(h) = &c.access_token_hash {
             Some(h.clone())
         } else if let Some(t) = &c.access_token {
-            Some(tunneld_core::auth::hash_secret_argon2(t.as_bytes())?)
+            Some(opentun_core::auth::hash_secret_argon2(t.as_bytes())?)
         } else {
             None
         }
@@ -229,15 +229,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             c.access_token = None;
             c.access_token_hash = Some(h.clone());
         }
-        std::env::set_var("TUNNELD_ACCESS_TOKEN_HASH", h);
+        std::env::set_var("OPENTUN_ACCESS_TOKEN_HASH", h);
     }
     if access_expected.is_some() {
         tracing::info!("Zero Trust access token configured");
     }
 
     // metrics
-    if tunneld_core::metrics::install_prometheus().await.is_some() {
-        tunneld_core::metrics::record_build_info();
+    if opentun_core::metrics::install_prometheus().await.is_some() {
+        opentun_core::metrics::record_build_info();
     }
 
     let admin_addr: SocketAddr = args.admin_listen.parse()?;
@@ -255,7 +255,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tracing::warn!(%admin_addr, "admin server bound to all interfaces; consider 127.0.0.1");
     }
 
-    let shutdown = tunneld_core::shutdown::signal_token();
+    let shutdown = opentun_core::shutdown::signal_token();
 
     let registry = Registry::new();
     let admin_registry = AdminRegistry::new();
@@ -306,7 +306,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .clone()
         .or_else(|| cfg.as_ref().and_then(|c| c.certs_dir.clone()));
 
-    let resolver = std::sync::Arc::new(tunneld_core::tls::SniCertResolver::new());
+    let resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
     let mut loaded = false;
     if let Some(dir) = &certs_dir {
         match resolver.load_dir(std::path::Path::new(dir)) {
@@ -353,7 +353,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 .and_then(|c| c.acme.clone())
                 .unwrap_or_default();
             let provisioner =
-                tunneld_core::acme::AcmeProvisioner::from_core_config(&acme_cfg, resolver.clone());
+                opentun_core::acme::AcmeProvisioner::from_core_config(&acme_cfg, resolver.clone());
             tokio::spawn(async move {
                 provisioner.run().await;
             });
@@ -362,7 +362,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
 
     let tls_server_config = if loaded {
-        tunneld_core::tls::server_config_with_resolver(resolver.clone(), tls_min_version.as_deref())
+        opentun_core::tls::server_config_with_resolver(resolver.clone(), tls_min_version.as_deref())
     } else {
         #[cfg(feature = "dev-tls")]
         {
@@ -395,19 +395,19 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let control_sync_endpoint = args
         .control_sync_endpoint
         .clone()
-        .or_else(|| std::env::var("TUNNELD_CONTROL_SYNC_ENDPOINT").ok())
+        .or_else(|| std::env::var("OPENTUN_CONTROL_SYNC_ENDPOINT").ok())
         .or_else(|| std::env::var("CONTROL_SYNC_ENDPOINT").ok());
     let mut control_sync_handle: Option<tokio::task::JoinHandle<()>> = None;
     if let Some(endpoint) = control_sync_endpoint {
         let mut signing_key = args
             .control_sync_signing_key
             .clone()
-            .or_else(|| std::env::var("TUNNELD_CONTROL_SYNC_SIGNING_KEY").ok())
+            .or_else(|| std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY").ok())
             .map(|s| s.into_bytes())
             .unwrap_or_default();
         // Also accept hex-encoded keys.
         if signing_key.is_empty() {
-            if let Ok(hex) = std::env::var("TUNNELD_CONTROL_SYNC_SIGNING_KEY_HEX") {
+            if let Ok(hex) = std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY_HEX") {
                 signing_key = (0..hex.len())
                     .step_by(2)
                     .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
@@ -416,8 +416,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         let allow_unsigned = args.allow_unsigned_snapshots
             || dev_mode
-            || std::env::var("TUNNELD_DEV_MODE").ok().as_deref() == Some("1")
-            || std::env::var("TUNNELD_ALLOW_UNSIGNED_SNAPSHOTS")
+            || std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1")
+            || std::env::var("OPENTUN_ALLOW_UNSIGNED_SNAPSHOTS")
                 .ok()
                 .as_deref()
                 == Some("1");
@@ -686,7 +686,7 @@ async fn handle_stream(
         return Ok(());
     }
     let len = u32::from_be_bytes(buf4) as usize;
-    if len > tunneld_proto::MAX_FRAME_SIZE {
+    if len > opentun_proto::MAX_FRAME_SIZE {
         tracing::warn!(len, "frame too large");
         return Ok(());
     }
@@ -695,7 +695,7 @@ async fn handle_stream(
         tracing::debug!(%e, "failed to read frame payload");
         return Ok(());
     }
-    let env: Envelope = match tunneld_proto::decode(&payload) {
+    let env: Envelope = match opentun_proto::decode(&payload) {
         Ok(e) => e,
         Err(e) => {
             tracing::error!(%e, "decode envelope");
@@ -705,7 +705,7 @@ async fn handle_stream(
 
     match env.kind {
         MessageKind::RegisterConnection => {
-            let reg: RegisterConnection = match tunneld_proto::decode(&env.payload) {
+            let reg: RegisterConnection = match opentun_proto::decode(&env.payload) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(%e, "decode register");
@@ -713,32 +713,32 @@ async fn handle_stream(
                 }
             };
             // Enforce protocol version compatibility (no silent downgrades).
-            if env.version < tunneld_proto::PROTOCOL_VERSION {
+            if env.version < opentun_proto::PROTOCOL_VERSION {
                 tracing::warn!(
                     version = env.version,
                     "origin protocol version below edge minimum"
                 );
                 return Ok(());
             }
-            if tunneld_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+            if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
                 tracing::warn!(
                     min = reg.min_protocol_version,
                     "origin requires newer protocol than edge supports"
                 );
                 return Ok(());
             }
-            if tunneld_proto::validation::Validate::validate(&reg).is_err() {
+            if opentun_proto::validation::Validate::validate(&reg).is_err() {
                 tracing::warn!("origin registration rejected: invalid registration");
                 return Ok(());
             }
             // Authenticate the origin before registration.
             let origin_ok = match &expected {
-                Some(exp) => tunneld_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp),
+                Some(exp) => opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp),
                 None => dev_mode,
             };
             if !origin_ok {
                 tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
-                tunneld_core::metrics::errors_inc("auth");
+                opentun_core::metrics::errors_inc("auth");
                 let _ = send.finish();
                 return Ok(());
             }
@@ -757,7 +757,7 @@ async fn handle_stream(
             // Only register a tunnel-id key when the origin provides a unique one;
             // a zeroed id is shared by every origin and would create a catch-all bucket.
             if reg.tunnel_id != [0u8; 16] {
-                keys.push(tunneld_core::auth::hex_encode(&reg.tunnel_id));
+                keys.push(opentun_core::auth::hex_encode(&reg.tunnel_id));
             }
             registry.register(keys, conn.clone()).await;
             tunnel_ids.insert(conn.stable_id(), reg.tunnel_id);
@@ -794,15 +794,15 @@ async fn handle_stream(
                 location: "local".into(),
                 remotely_managed: false,
                 sync_config: true,
-                capabilities: tunneld_proto::negotiate_capabilities(
+                capabilities: opentun_proto::negotiate_capabilities(
                     reg.capabilities,
-                    tunneld_proto::EDGE_CAPABILITIES,
+                    opentun_proto::EDGE_CAPABILITIES,
                 ),
-                min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+                min_protocol_version: opentun_proto::PROTOCOL_VERSION,
             };
-            let resp_payload = tunneld_proto::encode(&resp)?;
+            let resp_payload = opentun_proto::encode(&resp)?;
             let resp_env = Envelope::new(MessageKind::RegisterConnectionResponse, resp_payload);
-            let bytes = tunneld_proto::encode(&resp_env)?;
+            let bytes = opentun_proto::encode(&resp_env)?;
             send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
             send.write_all(&bytes).await?;
             send.flush().await?;
@@ -813,20 +813,20 @@ async fn handle_stream(
                     break;
                 }
                 let len = u32::from_be_bytes(buf4) as usize;
-                if len > tunneld_proto::MAX_FRAME_SIZE {
+                if len > opentun_proto::MAX_FRAME_SIZE {
                     break;
                 }
                 let mut payload = vec![0u8; len];
                 if recv.read_exact(&mut payload).await.is_err() {
                     break;
                 }
-                let env: Envelope = match tunneld_proto::decode(&payload) {
+                let env: Envelope = match opentun_proto::decode(&payload) {
                     Ok(e) => e,
                     Err(_) => break,
                 };
                 match env.kind {
                     MessageKind::SendLocalConfiguration => {
-                        match tunneld_proto::decode::<SendLocalConfiguration>(&env.payload) {
+                        match opentun_proto::decode::<SendLocalConfiguration>(&env.payload) {
                             Ok(slc) => {
                                 admin_registry.store_local_configuration(reg.tunnel_id, slc);
                             }
@@ -837,7 +837,7 @@ async fn handle_stream(
                     }
                     MessageKind::Heartbeat => {
                         let ack = Envelope::new(MessageKind::HeartbeatAck, vec![]);
-                        if let Ok(bytes) = tunneld_proto::encode(&ack) {
+                        if let Ok(bytes) = opentun_proto::encode(&ack) {
                             let _ = send.write_all(&(bytes.len() as u32).to_be_bytes()).await;
                             let _ = send.write_all(&bytes).await;
                             let _ = send.flush().await;
@@ -849,7 +849,7 @@ async fn handle_stream(
         }
         MessageKind::Heartbeat => {
             let ack = Envelope::new(MessageKind::HeartbeatAck, vec![]);
-            if let Ok(bytes) = tunneld_proto::encode(&ack) {
+            if let Ok(bytes) = opentun_proto::encode(&ack) {
                 let _ = send.write_all(&(bytes.len() as u32).to_be_bytes()).await;
                 let _ = send.write_all(&bytes).await;
                 let _ = send.flush().await;
@@ -858,7 +858,7 @@ async fn handle_stream(
             return Ok(());
         }
         MessageKind::SendLocalConfiguration => {
-            match tunneld_proto::decode::<SendLocalConfiguration>(&env.payload) {
+            match opentun_proto::decode::<SendLocalConfiguration>(&env.payload) {
                 Ok(slc) => {
                     if let Some(entry) = tunnel_ids.get(&conn.stable_id()) {
                         admin_registry.store_local_configuration(*entry, slc);
@@ -877,9 +877,9 @@ async fn handle_stream(
         }
         MessageKind::ClientOpen => {
             tracing::info!("client open received");
-            tunneld_core::metrics::streams_inc();
+            opentun_core::metrics::streams_inc();
             let _stream_start = std::time::Instant::now();
-            let co: ClientOpen = match tunneld_proto::decode(&env.payload) {
+            let co: ClientOpen = match opentun_proto::decode(&env.payload) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!(%e, "decode client open");
@@ -891,13 +891,13 @@ async fn handle_stream(
             // validate token
             let token_ok = match &expected {
                 Some(exp) => {
-                    tunneld_core::auth::verify_secret_auto(co.service_token.as_bytes(), exp)
+                    opentun_core::auth::verify_secret_auto(co.service_token.as_bytes(), exp)
                 }
                 None => dev_mode,
             };
             if !token_ok {
                 tracing::warn!("invalid service token");
-                tunneld_core::metrics::errors_inc("auth");
+                opentun_core::metrics::errors_inc("auth");
                 send_ack(&mut send, false, Some("invalid service token")).await?;
                 return Ok(());
             }
@@ -955,11 +955,11 @@ async fn handle_stream(
             send_ack(&mut send, true, None).await?;
 
             let mut client_qs = QuinnBiStream { send, recv };
-            let _stream_guard = tunneld_core::metrics::streams_active_guard();
+            let _stream_guard = opentun_core::metrics::streams_active_guard();
             let r = tokio::io::copy_bidirectional(&mut client_qs, &mut origin_qs).await;
-            tunneld_core::metrics::stream_duration_seconds(_stream_start.elapsed().as_secs_f64());
+            opentun_core::metrics::stream_duration_seconds(_stream_start.elapsed().as_secs_f64());
             if r.is_err() {
-                tunneld_core::metrics::errors_inc("proxy");
+                opentun_core::metrics::errors_inc("proxy");
             }
             match &r {
                 Ok(_) => tracing::info!(?r, "edge proxy ended"),
@@ -978,9 +978,9 @@ async fn send_ack(send: &mut quinn::SendStream, ok: bool, err: Option<&str>) -> 
         ok,
         error: err.map(|s| s.to_string()),
     };
-    let ack_payload = tunneld_proto::encode(&ack)?;
+    let ack_payload = opentun_proto::encode(&ack)?;
     let ack_env = Envelope::new(MessageKind::ClientOpenAck, ack_payload);
-    let bytes = tunneld_proto::encode(&ack_env)?;
+    let bytes = opentun_proto::encode(&ack_env)?;
     send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     send.write_all(&bytes).await?;
     send.flush().await?;
@@ -1041,7 +1041,7 @@ async fn handle_transport(
                     tracing::debug!("stream closed before full payload");
                     continue;
                 }
-                let env: Envelope = match tunneld_proto::decode(&payload) {
+                let env: Envelope = match opentun_proto::decode(&payload) {
                     Ok(e) => e,
                     Err(e) => {
                         tracing::error!(%e, "decode envelope");
@@ -1052,7 +1052,7 @@ async fn handle_transport(
                     tracing::warn!(?env.kind, "unexpected first message");
                     continue;
                 }
-                let reg: RegisterConnection = match tunneld_proto::decode(&env.payload) {
+                let reg: RegisterConnection = match opentun_proto::decode(&env.payload) {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::error!(%e, "decode register");
@@ -1060,21 +1060,21 @@ async fn handle_transport(
                     }
                 };
                 // Enforce protocol version compatibility (no silent downgrades).
-                if env.version < tunneld_proto::PROTOCOL_VERSION {
+                if env.version < opentun_proto::PROTOCOL_VERSION {
                     tracing::warn!(
                         version = env.version,
                         "origin protocol version below edge minimum"
                     );
                     continue;
                 }
-                if tunneld_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+                if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
                     tracing::warn!(
                         min = reg.min_protocol_version,
                         "origin requires newer protocol than edge supports"
                     );
                     continue;
                 }
-                if tunneld_proto::validation::Validate::validate(&reg).is_err() {
+                if opentun_proto::validation::Validate::validate(&reg).is_err() {
                     tracing::warn!("origin registration rejected: invalid registration");
                     continue;
                 }
@@ -1089,16 +1089,16 @@ async fn handle_transport(
                 // Authenticate origin (consistent with QUIC path).
                 let origin_ok = match &expected {
                     Some(exp) => {
-                        tunneld_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp)
+                        opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp)
                     }
                     None => dev_mode,
                 };
                 if !origin_ok {
                     tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
-                    tunneld_core::metrics::errors_inc("auth");
+                    opentun_core::metrics::errors_inc("auth");
                     // Send an explicit failure response so the origin doesn't block on read_exact.
                     let err_payload =
-                        match tunneld_proto::encode(&tunneld_proto::ProtoErrorPayload {
+                        match opentun_proto::encode(&opentun_proto::ProtoErrorPayload {
                             code: 401,
                             message: "invalid origin credentials".into(),
                             retryable: false,
@@ -1111,7 +1111,7 @@ async fn handle_transport(
                             }
                         };
                     let err_env = Envelope::new(MessageKind::Error, err_payload);
-                    if let Ok(bytes) = tunneld_proto::encode(&err_env) {
+                    if let Ok(bytes) = opentun_proto::encode(&err_env) {
                         if send
                             .write_all(&(bytes.len() as u32).to_be_bytes())
                             .await
@@ -1150,13 +1150,13 @@ async fn handle_transport(
                     location: "local".into(),
                     remotely_managed: false,
                     sync_config: true,
-                    capabilities: tunneld_proto::negotiate_capabilities(
+                    capabilities: opentun_proto::negotiate_capabilities(
                         reg.capabilities,
-                        tunneld_proto::EDGE_CAPABILITIES,
+                        opentun_proto::EDGE_CAPABILITIES,
                     ),
-                    min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+                    min_protocol_version: opentun_proto::PROTOCOL_VERSION,
                 };
-                let resp_payload = match tunneld_proto::encode(&resp) {
+                let resp_payload = match opentun_proto::encode(&resp) {
                     Ok(b) => b,
                     Err(e) => {
                         tracing::error!(%e, "encode register response");
@@ -1164,7 +1164,7 @@ async fn handle_transport(
                     }
                 };
                 let resp_env = Envelope::new(MessageKind::RegisterConnectionResponse, resp_payload);
-                let bytes = match tunneld_proto::encode(&resp_env) {
+                let bytes = match opentun_proto::encode(&resp_env) {
                     Ok(b) => b,
                     Err(e) => {
                         tracing::error!(%e, "encode envelope");

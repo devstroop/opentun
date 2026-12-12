@@ -23,8 +23,8 @@ stateDiagram-v2
 
 ```mermaid
 sequenceDiagram
-  participant E as tunneld-edge
-  participant O as tunneld-origin
+  participant E as opentun-edge
+  participant O as opentun-origin
 
   O->>E: Envelope(RegisterConnection: auth, tunnel_id, conn_index, config_hash)
   E-->>O: Envelope(RegisterConnectionResponse: conn_uuid, location, remotely_managed)
@@ -36,13 +36,13 @@ sequenceDiagram
 
 ## 3. Tokio Concurrency & Shutdown Tree
 - Root `CancellationToken` propagates to `OriginSupervisor` / `Edge` listeners, management/admin HTTP servers, config watcher (`watch_config`), and per-connection child tokens.
-- Both `tunneld-edge.rs` and `tunneld-origin.rs` track spawned `JoinHandle`s via `Option` in `tokio::select!` to avoid polling completed handles during shutdown.
+- Both `opentun-edge.rs` and `opentun-origin.rs` track spawned `JoinHandle`s via `Option` in `tokio::select!` to avoid polling completed handles during shutdown.
 
 ## 4. Control Plane / Thin Edge Split (`crates/control` vs `crates/edge`)
-- **Current**: `crates/edge/src/admin.rs` and `crates/edge/src/k8s.rs` (plus `kube` / `k8s-openapi`) are compiled into `tunneld-edge`, coupling public data-plane PoPs with control-plane mutations and causing multi-edge admin state drift.
+- **Current**: `crates/edge/src/admin.rs` and `crates/edge/src/k8s.rs` (plus `kube` / `k8s-openapi`) are compiled into `opentun-edge`, coupling public data-plane PoPs with control-plane mutations and causing multi-edge admin state drift.
 - **Target Split**:
-  - **`tunneld-control` (`crates/control`)**: Isolated single source of truth owning `/admin/*` REST/WS, tenant & Argon2id token management, OIDC/RBAC/ACME, centralized `AuditLog`, multi-PoP cordon/drain, and `tunneld-k8s` Ingress ingestion.
-  - **Thin `tunneld-edge` (`crates/edge`)**: Pure data-plane forwarder (suited for lightweight edge deployments) keeping only local connection state, `ArcSwap` compiled route/JWT caches, and `/healthz`, `/readyz`, `/metrics`. Thin edges dial outbound mTLS `ControlSync` to `tunneld-control` and maintain independent operation (existing/cached routes continue forwarding if `tunneld-control` is offline).
+  - **`opentun-control` (`crates/control`)**: Isolated single source of truth owning `/admin/*` REST/WS, tenant & Argon2id token management, OIDC/RBAC/ACME, centralized `AuditLog`, multi-PoP cordon/drain, and `opentun-k8s` Ingress ingestion.
+  - **Thin `opentun-edge` (`crates/edge`)**: Pure data-plane forwarder (suited for lightweight edge deployments) keeping only local connection state, `ArcSwap` compiled route/JWT caches, and `/healthz`, `/readyz`, `/metrics`. Thin edges dial outbound mTLS `ControlSync` to `opentun-control` and maintain independent operation (existing/cached routes continue forwarding if `opentun-control` is offline).
 
 ## 5. Wire Protocol Evolution & Hot-Path Framing (Proposal)
 
@@ -59,7 +59,7 @@ flowchart LR
 ```
 
 - **Current (`v1`)**: `Envelope { version, kind, payload }` wraps every `BodyChunk` slice.
-- **Proposed (`v2`)**: Negotiate `capabilities: u64` + `min_protocol_version` on registration ([#20](https://github.com/devstroop/tunneld/issues/20)), switch data streams after a 1-shot header + `traceparent` to raw zero-copy streaming ([#21](https://github.com/devstroop/tunneld/issues/21)), and use typed `ProtoErrorPayload`.
+- **Proposed (`v2`)**: Negotiate `capabilities: u64` + `min_protocol_version` on registration ([#20](https://github.com/devstroop/opentun/issues/20)), switch data streams after a 1-shot header + `traceparent` to raw zero-copy streaming ([#21](https://github.com/devstroop/opentun/issues/21)), and use typed `ProtoErrorPayload`.
 
 ## Related Open Issues
-- [#2](https://github.com/devstroop/tunneld/issues/2), [#15](https://github.com/devstroop/tunneld/issues/15), [#20](https://github.com/devstroop/tunneld/issues/20), [#21](https://github.com/devstroop/tunneld/issues/21)
+- [#2](https://github.com/devstroop/opentun/issues/2), [#15](https://github.com/devstroop/opentun/issues/15), [#20](https://github.com/devstroop/opentun/issues/20), [#21](https://github.com/devstroop/opentun/issues/21)

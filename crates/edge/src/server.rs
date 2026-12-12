@@ -1,11 +1,11 @@
 use crate::registry::{ActiveConn, EdgeRegistry};
-use std::net::SocketAddr;
-use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
-use tunneld_proto::{
+use opentun_proto::{
     self, Envelope, MessageKind, RegisterConnection, RegisterConnectionResponse,
     SendLocalConfiguration, UnregisterConnection, UpdateConfiguration, UpdateConfigurationResponse,
 };
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 pub struct EdgeServer {
     pub listen: SocketAddr,
@@ -29,7 +29,7 @@ impl EdgeServer {
         }
         #[cfg(feature = "dev-tls")]
         {
-            let server_config = tunneld_core::tls::dev_server_config();
+            let server_config = opentun_core::tls::dev_server_config();
             let quic_server_config =
                 quinn::crypto::rustls::QuicServerConfig::try_from(server_config.as_ref().clone())?;
             let server_config =
@@ -60,12 +60,12 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
-    let env: Envelope = tunneld_proto::decode(&payload)?;
+    let env: Envelope = opentun_proto::decode(&payload)?;
     Ok(env)
 }
 
 async fn write_frame(send: &mut quinn::SendStream, env: &Envelope) -> anyhow::Result<()> {
-    let bytes = tunneld_proto::encode(env)?;
+    let bytes = opentun_proto::encode(env)?;
     send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     send.write_all(&bytes).await?;
     send.flush().await?;
@@ -91,7 +91,7 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
         tracing::warn!("unexpected first message");
         return;
     }
-    let reg: RegisterConnection = match tunneld_proto::decode(&env.payload) {
+    let reg: RegisterConnection = match opentun_proto::decode(&env.payload) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(%e, "decode reg");
@@ -107,21 +107,21 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
         tracing::warn!("origin registration rejected: tunnel draining");
         return;
     }
-    if env.version < tunneld_proto::PROTOCOL_VERSION {
+    if env.version < opentun_proto::PROTOCOL_VERSION {
         tracing::warn!(
             version = env.version,
             "origin protocol version below edge minimum"
         );
         return;
     }
-    if tunneld_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+    if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
         tracing::warn!(
             min = reg.min_protocol_version,
             "origin requires newer protocol than edge supports"
         );
         return;
     }
-    if tunneld_proto::validation::Validate::validate(&reg).is_err() {
+    if opentun_proto::validation::Validate::validate(&reg).is_err() {
         tracing::warn!("origin registration rejected: invalid registration");
         return;
     }
@@ -136,13 +136,13 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
         location: "local".into(),
         remotely_managed: true,
         sync_config: true,
-        capabilities: tunneld_proto::negotiate_capabilities(
+        capabilities: opentun_proto::negotiate_capabilities(
             reg.capabilities,
-            tunneld_proto::EDGE_CAPABILITIES,
+            opentun_proto::EDGE_CAPABILITIES,
         ),
-        min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
-    if let Ok(bytes) = tunneld_proto::encode(&resp) {
+    if let Ok(bytes) = opentun_proto::encode(&resp) {
         let resp_env = Envelope::new(MessageKind::RegisterConnectionResponse, bytes);
         let _ = write_frame(&mut send, &resp_env).await;
     }
@@ -161,7 +161,7 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
                 match env.kind {
                     MessageKind::UnregisterConnection => {
                         let uuid = if let Ok(u) =
-                            tunneld_proto::decode::<UnregisterConnection>(&env.payload)
+                            opentun_proto::decode::<UnregisterConnection>(&env.payload)
                         {
                             u.conn_uuid
                         } else {
@@ -183,7 +183,7 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
                         // keyed admin registry is the source of truth. This simple
                         // server path has no tunnel id in scope, so it does not
                         // store config.
-                        let _ = tunneld_proto::decode::<SendLocalConfiguration>(&env.payload);
+                        let _ = opentun_proto::decode::<SendLocalConfiguration>(&env.payload);
                         let _ = s.finish();
                     }
                     _ => {
@@ -207,13 +207,13 @@ pub async fn push_config(
     let (mut send, mut recv) = conn.open_bi().await?;
     let env = Envelope::new(
         MessageKind::UpdateConfiguration,
-        tunneld_proto::encode(cfg)?,
+        opentun_proto::encode(cfg)?,
     );
     write_frame(&mut send, &env).await?;
     // read response
     let resp_env = read_frame_quinn_recv(&mut recv).await?;
     if resp_env.kind == MessageKind::UpdateConfigurationResponse {
-        let r: UpdateConfigurationResponse = tunneld_proto::decode(&resp_env.payload)?;
+        let r: UpdateConfigurationResponse = opentun_proto::decode(&resp_env.payload)?;
         Ok(r)
     } else {
         Ok(UpdateConfigurationResponse {
@@ -231,9 +231,9 @@ async fn read_frame_quinn_recv(recv: &mut quinn::RecvStream) -> anyhow::Result<E
 
 use crate::registry::{transport_from_conn, EdgeState};
 use futures::{SinkExt, StreamExt};
+use opentun_proto::framing::FrameCodec;
 use quinn::crypto::rustls::QuicServerConfig;
 use tokio_util::codec::Framed;
-use tunneld_proto::framing::FrameCodec;
 
 #[derive(Clone)]
 pub struct EdgeConfig {
@@ -258,9 +258,9 @@ impl Default for EdgeConfig {
 }
 
 pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Result<()> {
-    if let Ok(secret) = std::env::var("TUNNELD_TUNNEL_SECRET") {
+    if let Ok(secret) = std::env::var("OPENTUN_TUNNEL_SECRET") {
         if let Ok(mut guard) = state.tunnel_secret_hash_str.lock() {
-            match tunneld_core::auth::hash_secret_argon2(secret.as_bytes()) {
+            match opentun_core::auth::hash_secret_argon2(secret.as_bytes()) {
                 Ok(h) => *guard = Some(h),
                 Err(e) => tracing::error!(%e, "failed to hash tunnel secret"),
             }
@@ -274,7 +274,7 @@ pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Resu
     let explicit_config = config.access_token.is_some() || config.access_token_hash.is_some();
     let mut access_hash: Option<String> = None;
     if let Some(token) = &config.access_token {
-        match tunneld_core::auth::hash_secret_argon2(token.as_bytes()) {
+        match opentun_core::auth::hash_secret_argon2(token.as_bytes()) {
             Ok(h) => access_hash = Some(h),
             Err(e) => {
                 tracing::error!(%e, "failed to hash access token");
@@ -288,15 +288,15 @@ pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Resu
     }
     if access_hash.is_none() && !explicit_config {
         // Prefer a pre-hashed value (e.g. resolved by the CLI) over a plain
-        // token so a stale TUNNELD_ACCESS_TOKEN cannot shadow it.
-        if let Ok(hash) = std::env::var("TUNNELD_ACCESS_TOKEN_HASH") {
+        // token so a stale OPENTUN_ACCESS_TOKEN cannot shadow it.
+        if let Ok(hash) = std::env::var("OPENTUN_ACCESS_TOKEN_HASH") {
             access_hash = Some(hash);
-        } else if let Ok(secret) = std::env::var("TUNNELD_ACCESS_TOKEN") {
-            match tunneld_core::auth::hash_secret_argon2(secret.as_bytes()) {
+        } else if let Ok(secret) = std::env::var("OPENTUN_ACCESS_TOKEN") {
+            match opentun_core::auth::hash_secret_argon2(secret.as_bytes()) {
                 Ok(h) => access_hash = Some(h),
                 Err(e) => {
                     tracing::error!(%e, "failed to hash access token");
-                    return Err(anyhow::anyhow!("failed to hash TUNNELD_ACCESS_TOKEN: {e}"));
+                    return Err(anyhow::anyhow!("failed to hash OPENTUN_ACCESS_TOKEN: {e}"));
                 }
             }
         }
@@ -348,16 +348,16 @@ pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Resu
 /// Run the http-proxy edge with an in-process Kubernetes ingress controller
 /// sharing the same `EdgeState`, so reconciled hostname mappings affect routing.
 ///
-/// Deprecated: the Kubernetes controller now lives in `tunneld-control`. Prefer
-/// constructing a `tunneld_control::k8s::K8sController` and running it
+/// Deprecated: the Kubernetes controller now lives in `opentun-control`. Prefer
+/// constructing a `opentun_control::k8s::K8sController` and running it
 /// alongside `run_edge`.
 pub async fn run_edge_with_k8s(
     config: EdgeConfig,
     state: Arc<EdgeState>,
-    k8s_config: tunneld_control::k8s::K8sConfig,
+    k8s_config: opentun_control::k8s::K8sConfig,
 ) -> anyhow::Result<()> {
     let control_state = state.to_control_state();
-    let controller = tunneld_control::k8s::K8sController::new(k8s_config, control_state);
+    let controller = opentun_control::k8s::K8sController::new(k8s_config, control_state);
     let ctrl_handle = tokio::spawn(async move {
         if let Err(e) = controller.run().await {
             tracing::warn!(%e, "k8s ingress controller stopped");
@@ -379,7 +379,7 @@ async fn run_quic_listener(listen: SocketAddr, state: Arc<EdgeState>) -> anyhow:
     }
     #[cfg(feature = "dev-tls")]
     {
-        let server_config = tunneld_core::tls::dev_server_config();
+        let server_config = opentun_core::tls::dev_server_config();
         let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone())
             .map_err(|e| anyhow::anyhow!("build quic server config: {e}"))?;
         let server_config =
@@ -407,7 +407,7 @@ async fn run_quic_listener(listen: SocketAddr, state: Arc<EdgeState>) -> anyhow:
 struct OriginCleanupGuard {
     state: Arc<EdgeState>,
     tunnel_id: [u8; 16],
-    transport: Arc<dyn tunneld_core::TunnelTransport + Send + Sync>,
+    transport: Arc<dyn opentun_core::TunnelTransport + Send + Sync>,
     conn_stable_id: usize,
 }
 
@@ -460,7 +460,7 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
     let mut framed = Framed::new(stream, FrameCodec::new());
     // read one envelope
     let env: Envelope = match framed.next().await {
-        Some(Ok(b)) => match tunneld_proto::decode(&b) {
+        Some(Ok(b)) => match opentun_proto::decode(&b) {
             Ok(e) => e,
             Err(_) => return,
         },
@@ -469,7 +469,7 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
     if env.kind != MessageKind::RegisterConnection {
         return;
     }
-    let reg: RegisterConnection = match tunneld_proto::decode(&env.payload) {
+    let reg: RegisterConnection = match opentun_proto::decode(&env.payload) {
         Ok(r) => r,
         Err(_) => return,
     };
@@ -481,21 +481,21 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         tracing::warn!("origin registration rejected: tunnel draining");
         return;
     }
-    if env.version < tunneld_proto::PROTOCOL_VERSION {
+    if env.version < opentun_proto::PROTOCOL_VERSION {
         tracing::warn!(
             version = env.version,
             "origin protocol version below edge minimum"
         );
         return;
     }
-    if tunneld_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+    if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
         tracing::warn!(
             min = reg.min_protocol_version,
             "origin requires newer protocol than edge supports"
         );
         return;
     }
-    if tunneld_proto::validation::Validate::validate(&reg).is_err() {
+    if opentun_proto::validation::Validate::validate(&reg).is_err() {
         tracing::warn!("origin registration rejected: invalid registration");
         return;
     }
@@ -541,7 +541,7 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         .ok()
         .and_then(|g| g.clone());
     if let Some(expected) = expected_str {
-        if !tunneld_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, &expected) {
+        if !opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, &expected) {
             tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: bad secret");
             return;
         }
@@ -558,7 +558,7 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
     // cannot exceed the configured limit.
     // Unified origin connection registry (ActiveConn).
     let negotiated_caps =
-        tunneld_proto::negotiate_capabilities(reg.capabilities, tunneld_proto::EDGE_CAPABILITIES);
+        opentun_proto::negotiate_capabilities(reg.capabilities, opentun_proto::EDGE_CAPABILITIES);
     let active = ActiveConn::new_with_tenant(reg.tunnel_id, reg.conn_index, tenant.clone())
         .with_connection(conn.clone())
         .with_capabilities(negotiated_caps);
@@ -602,9 +602,9 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         remotely_managed: false,
         sync_config: true,
         capabilities: negotiated_caps,
-        min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
-    let resp_payload = match tunneld_proto::encode(&resp) {
+    let resp_payload = match opentun_proto::encode(&resp) {
         Ok(p) => p,
         Err(e) => {
             tracing::error!(%e, "encode register response");
@@ -613,7 +613,7 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         }
     };
     let env = Envelope::new(MessageKind::RegisterConnectionResponse, resp_payload);
-    let bytes = match tunneld_proto::encode(&env) {
+    let bytes = match opentun_proto::encode(&env) {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(%e, "encode register response envelope");
@@ -629,10 +629,10 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
     // Keep the connection alive; handle follow-up control messages on the
     // registration stream until it closes.
     while let Some(Ok(bytes)) = framed.next().await {
-        if let Ok(env) = tunneld_proto::decode::<Envelope>(&bytes) {
+        if let Ok(env) = opentun_proto::decode::<Envelope>(&bytes) {
             match env.kind {
                 MessageKind::SendLocalConfiguration => {
-                    if let Ok(slc) = tunneld_proto::decode::<SendLocalConfiguration>(&env.payload) {
+                    if let Ok(slc) = opentun_proto::decode::<SendLocalConfiguration>(&env.payload) {
                         // Key by tunnel id via the admin registry so per-tunnel data
                         // is retained; the single-slot EdgeRegistry is not used to
                         // avoid clobbering across origins/tunnels.
@@ -643,13 +643,13 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
                 }
                 MessageKind::Heartbeat => {
                     let ack = Envelope::new(MessageKind::HeartbeatAck, vec![]);
-                    if let Ok(b) = tunneld_proto::encode(&ack) {
+                    if let Ok(b) = opentun_proto::encode(&ack) {
                         let _ = framed.send(bytes::Bytes::from(b)).await;
                         let _ = framed.flush().await;
                     }
                 }
                 MessageKind::UnregisterConnection => {
-                    if let Ok(u) = tunneld_proto::decode::<UnregisterConnection>(&env.payload) {
+                    if let Ok(u) = opentun_proto::decode::<UnregisterConnection>(&env.payload) {
                         state.unregister_connection_tenant(u.conn_uuid);
                     }
                     break;

@@ -1,5 +1,5 @@
+use opentun_core::transport::TunnelTransport;
 use std::sync::Arc;
-use tunneld_core::transport::TunnelTransport;
 
 use crate::registry::{ActiveConn, EdgeRegistry, EdgeState};
 
@@ -11,7 +11,7 @@ pub fn crate_name() -> &'static str {
 /// Normalize a Host header / authority by stripping an optional `:port` and
 /// lowercasing ASCII characters.
 pub fn normalize_host(host: &str) -> String {
-    tunneld_core::strip_port(host.trim()).to_ascii_lowercase()
+    opentun_core::strip_port(host.trim()).to_ascii_lowercase()
 }
 
 /// Match a normalized hostname against a pattern (supports exact match and
@@ -107,7 +107,7 @@ pub fn is_passthrough_mode(state: &EdgeState) -> bool {
         || state.tls_routing_mode.is_passthrough()
 }
 
-pub fn tls_routing_mode(state: &EdgeState) -> tunneld_core::config::TlsRoutingMode {
+pub fn tls_routing_mode(state: &EdgeState) -> opentun_core::config::TlsRoutingMode {
     state.tls_routing_mode
 }
 
@@ -133,14 +133,14 @@ pub fn set_passthrough_mode(state: &EdgeState, enabled: bool) {
 }
 
 pub fn sni_passthrough_route(state: &EdgeState, bytes: &[u8]) -> Option<ResolvedTransport> {
-    let sni = tunneld_core::tls::parse_sni_from_client_hello(bytes)?;
+    let sni = opentun_core::tls::parse_sni_from_client_hello(bytes)?;
     if !is_passthrough_mode(state) && !is_sni_passthrough_host(state, &sni) {
         return None;
     }
     resolve_transport_for_host(state, &sni)
 }
 
-// parse_sni is re-exported from tunneld_core::tls below.
+// parse_sni is re-exported from opentun_core::tls below.
 
 // ---------------------------------------------------------------------------
 // SNI TLS passthrough routing mode (backends terminate TLS themselves)
@@ -245,10 +245,10 @@ pub fn resolve_sni_passthrough_transport(
 }
 
 /// Extract SNI (re-export from core).
-pub use tunneld_core::tls::extract_sni;
-pub use tunneld_core::tls::parse_sni;
-pub use tunneld_core::tls::peek_sni;
-pub use tunneld_core::tls::sni_from_bytes;
+pub use opentun_core::tls::extract_sni;
+pub use opentun_core::tls::parse_sni;
+pub use opentun_core::tls::peek_sni;
+pub use opentun_core::tls::sni_from_bytes;
 
 #[cfg(test)]
 mod tests {

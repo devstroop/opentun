@@ -6,9 +6,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use opentun_core::config::{watch_config_with_notify, OriginConfig, SharedConfig};
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
-use tunneld_core::config::{watch_config_with_notify, OriginConfig, SharedConfig};
 
 use crate::connection::OriginConnection;
 use crate::ingress::SharedIngress;
@@ -113,7 +113,7 @@ pub struct OriginSupervisor {
     pub reload_status: Option<Arc<Mutex<ReloadStatus>>>,
     /// PoP candidates discovered via DNS SRV (issue #22). When non-empty these
     /// take precedence over the static `edge_addr` for connection establishment.
-    pub pop_candidates: Vec<tunneld_core::edgediscovery::PopCandidate>,
+    pub pop_candidates: Vec<opentun_core::edgediscovery::PopCandidate>,
 }
 
 impl OriginSupervisor {
@@ -178,7 +178,7 @@ impl OriginSupervisor {
             self.edge_addr.clone()
         } else {
             // Prefer healthy candidates that actually resolved to addresses.
-            let healthy: Vec<tunneld_core::edgediscovery::PopCandidate> = self
+            let healthy: Vec<opentun_core::edgediscovery::PopCandidate> = self
                 .pop_candidates
                 .iter()
                 .filter(|c| c.effective_health() && !c.addresses.is_empty())
@@ -186,7 +186,7 @@ impl OriginSupervisor {
                 .collect();
             if healthy.is_empty() {
                 self.edge_addr.clone()
-            } else if let Some(c) = tunneld_core::edgediscovery::best_candidate(&healthy) {
+            } else if let Some(c) = opentun_core::edgediscovery::best_candidate(&healthy) {
                 let url = c.edge_url();
                 info!(candidate = %url, "selected discovered PoP candidate");
                 url
@@ -343,7 +343,7 @@ impl OriginSupervisor {
 impl Default for OriginSupervisor {
     fn default() -> Self {
         Self {
-            config: tunneld_core::config::shared_config(OriginConfig::default()),
+            config: opentun_core::config::shared_config(OriginConfig::default()),
             config_path: None,
             edge_addr: String::new(),
             server_name: "localhost".to_string(),

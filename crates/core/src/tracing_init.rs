@@ -266,7 +266,7 @@ pub fn init_with_options_and_otlp(
                 opentelemetry::global::set_text_map_propagator(
                     opentelemetry_sdk::propagation::TraceContextPropagator::new(),
                 );
-                let tracer = provider.tracer("tunneld");
+                let tracer = provider.tracer("opentun");
                 let layer = tracing_opentelemetry::layer().with_tracer(tracer);
                 otlp_layer = Some(layer);
             }
@@ -352,19 +352,19 @@ pub fn current_traceparent() -> Option<String> {
     }
 }
 
-/// Sampling rate from env var TUNNELD_LOG_SAMPLE (0.0..=1.0).
+/// Sampling rate from env var OPENTUN_LOG_SAMPLE (0.0..=1.0).
 pub fn sample_rate_from_env() -> Option<f64> {
-    std::env::var("TUNNELD_LOG_SAMPLE")
+    std::env::var("OPENTUN_LOG_SAMPLE")
         .ok()
         .and_then(|s| s.parse().ok())
 }
 
-/// JSON mode from env var TUNNELD_LOG_FORMAT=json.
+/// JSON mode from env var OPENTUN_LOG_FORMAT=json.
 pub fn json_from_env() -> bool {
-    std::env::var("TUNNELD_LOG_FORMAT")
+    std::env::var("OPENTUN_LOG_FORMAT")
         .map(|v| v.eq_ignore_ascii_case("json"))
         .unwrap_or(false)
-        || std::env::var("TUNNELD_LOG_JSON")
+        || std::env::var("OPENTUN_LOG_JSON")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
 }

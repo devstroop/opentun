@@ -1,10 +1,10 @@
 use clap::Parser;
+use opentun_control::admin::{self as admin, AdminConfig, Registry};
+use opentun_control::ControlState;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tunneld_control::admin::{self as admin, AdminConfig, Registry};
-use tunneld_control::ControlState;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -39,7 +39,7 @@ struct Args {
     poll_seconds: u64,
     #[arg(long, aliases = ["ingress-class", "ingress_class"])]
     ingress_class: Option<String>,
-    #[arg(long, default_value = "tunneld.io/tunnel-id", aliases = ["annotation", "tunnel-id-annotation"])]
+    #[arg(long, default_value = "opentun.io/tunnel-id", aliases = ["annotation", "tunnel-id-annotation"])]
     annotation: String,
     #[arg(long, aliases = ["edge-admin-url", "edge-url", "edge-admin-endpoint", "admin-url", "control-admin-url"])]
     edge_admin_url: Option<String>,
@@ -58,11 +58,11 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let json_logs = args.log_json || args.log_format.eq_ignore_ascii_case("json");
-    tunneld_core::tracing_init::init_with_otlp(json_logs, None, None, None);
-    tunneld_core::tls::install_crypto();
+    opentun_core::tracing_init::init_with_otlp(json_logs, None, None, None);
+    opentun_core::tls::install_crypto();
 
     // metrics
-    let _ = tunneld_core::metrics::install_prometheus().await;
+    let _ = opentun_core::metrics::install_prometheus().await;
 
     let admin_addr: SocketAddr = args.admin_listen.parse()?;
 
@@ -71,12 +71,12 @@ async fn main() -> anyhow::Result<()> {
 
     let audit_log = if let Some(path) = &args.audit_store_path {
         if !path.trim().is_empty() {
-            Arc::new(tunneld_core::audit::AuditLog::from_path(path.trim()))
+            Arc::new(opentun_core::audit::AuditLog::from_path(path.trim()))
         } else {
-            Arc::new(tunneld_core::audit::AuditLog::default())
+            Arc::new(opentun_core::audit::AuditLog::default())
         }
     } else {
-        Arc::new(tunneld_core::audit::AuditLog::default())
+        Arc::new(opentun_core::audit::AuditLog::default())
     };
 
     let admin_cfg = AdminConfig {
@@ -91,9 +91,9 @@ async fn main() -> anyhow::Result<()> {
     let admin_state = Arc::new(admin::AdminState {
         admin_token: admin_cfg.admin_token.clone().filter(|t| !t.is_empty()),
         registry: registry.clone(),
-        metrics_handle: tunneld_core::metrics::get_prometheus(),
+        metrics_handle: opentun_core::metrics::get_prometheus(),
         loopback: admin_addr.ip().is_loopback(),
-        rate_limiter: Arc::new(tunneld_core::auth::RateLimiter::new(
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
             1000,
             std::time::Duration::from_secs(60),
         )),
@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
 
     let router = admin::build_admin_router(admin_state.clone());
 
-    let shutdown = tunneld_core::shutdown::signal_token();
+    let shutdown = opentun_core::shutdown::signal_token();
 
     // Admin server task
     let listener = TcpListener::bind(admin_addr).await?;
@@ -142,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
         || args.namespace.is_some()
         || args.edge_admin_url.is_some();
     if run_k8s {
-        let config = tunneld_control::k8s::K8sConfig {
+        let config = opentun_control::k8s::K8sConfig {
             kubeconfig: args.kubeconfig.clone(),
             namespace: args.namespace.clone(),
             poll_interval: std::time::Duration::from_secs(args.poll_seconds.max(1)),
@@ -152,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
             edge_admin_token: args.edge_admin_token.clone(),
             ..Default::default()
         };
-        let controller = tunneld_control::k8s::K8sController::new(config, edge_state.clone());
+        let controller = opentun_control::k8s::K8sController::new(config, edge_state.clone());
         let shutdown_k8s = shutdown.clone();
         let handle = tokio::spawn(async move {
             tokio::select! {
@@ -277,7 +277,7 @@ async fn run_sync_listener(
     if ca.trim().is_empty() || cert.trim().is_empty() || key.trim().is_empty() {
         anyhow::bail!("sync listen requires --sync-ca/--sync-cert/--sync-key");
     }
-    let tls_cfg = tunneld_core::tls::control_sync_mtls_server_config(ca, cert, key)?;
+    let tls_cfg = opentun_core::tls::control_sync_mtls_server_config(ca, cert, key)?;
     let acceptor = TlsAcceptor::from(tls_cfg);
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(%addr, "control sync (mTLS) listener listening");

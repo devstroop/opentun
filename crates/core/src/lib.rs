@@ -1,4 +1,4 @@
-//! Shared primitives for tunneld: transport trait, TLS, config, shutdown, metrics.
+//! Shared primitives for opentun: transport trait, TLS, config, shutdown, metrics.
 
 pub mod audit;
 pub mod auth;
@@ -21,7 +21,7 @@ pub use edgediscovery as discovery;
 pub use edgediscovery::*;
 pub mod quick_tunnel;
 pub mod validation;
-pub use tunneld_proto::packet;
+pub use opentun_proto::packet;
 #[cfg(feature = "acme")]
 pub mod acme;
 pub mod anycast;

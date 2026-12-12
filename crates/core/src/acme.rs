@@ -166,7 +166,7 @@ impl AcmeProvisioner {
 
     /// Generate a random token for an HTTP-01 challenge.
     pub fn http01_token(&self, domain: &str) -> String {
-        let t = format!("tunneld-{}-{}", domain.replace('.', "-"), rand_token());
+        let t = format!("opentun-{}-{}", domain.replace('.', "-"), rand_token());
         t
     }
 

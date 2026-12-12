@@ -1,6 +1,6 @@
 //! Multi-PoP mesh helpers for the edge.
 
-pub use tunneld_core::mesh::*;
+pub use opentun_core::mesh::*;
 
 use std::sync::Arc;
 

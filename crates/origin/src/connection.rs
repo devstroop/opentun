@@ -1,6 +1,14 @@
 use crate::ingress::SharedIngress;
 use crate::supervisor::ReloadStatus;
 use bytes::Bytes;
+use opentun_core::config::{OriginConfig, SharedConfig};
+use opentun_proto::{
+    self, decode_datagram, encode_datagram, BodyChunk, BodyEnd, ConnectionOptions, Envelope,
+    HttpRequestHead, HttpResponseHead, MessageKind, RegisterConnection, RegisterConnectionResponse,
+    RegisterDatagramSession, RegisterDatagramSessionResponse, SendLocalConfiguration, TcpAck,
+    TcpOpen, TunnelAuth, UnregisterConnection, UnregisterDatagramSession,
+    UnregisterDatagramSessionResponse, UpdateConfiguration, UpdateConfigurationResponse,
+};
 use quinn::Connection as QuinnConnection;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -9,14 +17,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tunneld_core::config::{OriginConfig, SharedConfig};
-use tunneld_proto::{
-    self, decode_datagram, encode_datagram, BodyChunk, BodyEnd, ConnectionOptions, Envelope,
-    HttpRequestHead, HttpResponseHead, MessageKind, RegisterConnection, RegisterConnectionResponse,
-    RegisterDatagramSession, RegisterDatagramSessionResponse, SendLocalConfiguration, TcpAck,
-    TcpOpen, TunnelAuth, UnregisterConnection, UnregisterDatagramSession,
-    UnregisterDatagramSessionResponse, UpdateConfiguration, UpdateConfigurationResponse,
-};
 
 // (endpoint lifetime is managed by keeping a live handle until connect_once returns)
 
@@ -38,12 +38,12 @@ impl OriginConnection {
     }
 
     pub async fn run_with_tracker(&self, tracker: Option<crate::supervisor::ConnTracker>) {
-        let mut backoff = tunneld_core::reconnect::Backoff::new(
+        let mut backoff = opentun_core::reconnect::Backoff::new(
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(30),
         )
         .with_jitter(0.3);
-        let circuit = tunneld_core::circuit_breaker::CircuitBreaker::new(
+        let circuit = opentun_core::circuit_breaker::CircuitBreaker::new(
             5,
             std::time::Duration::from_secs(30),
         );
@@ -144,17 +144,17 @@ impl OriginConnection {
         let client_config = if cfg.dev_mode {
             #[cfg(feature = "dev-tls")]
             {
-                tunneld_core::tls::dev_client_config()
+                opentun_core::tls::dev_client_config()
             }
             #[cfg(not(feature = "dev-tls"))]
             {
-                tunneld_core::tls::client_config_with_ca(
+                opentun_core::tls::client_config_with_ca(
                     cfg.ca_path.as_deref().map(std::path::Path::new),
                     cfg.tls_min_version.as_deref(),
                 )?
             }
         } else {
-            tunneld_core::tls::client_config_with_ca_or_pinned(
+            opentun_core::tls::client_config_with_ca_or_pinned(
                 cfg.ca_path.as_deref().map(std::path::Path::new),
                 cfg.pinned_cert.as_deref().map(std::path::Path::new),
                 cfg.tls_min_version.as_deref(),
@@ -196,19 +196,19 @@ impl OriginConnection {
                 compression_quality: 0,
                 num_previous_attempts: 0,
             },
-            capabilities: tunneld_proto::ORIGIN_CAPABILITIES,
-            min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+            capabilities: opentun_proto::ORIGIN_CAPABILITIES,
+            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
         };
         let conn_uuid = reg.tunnel_id;
         let env = Envelope::new(
             MessageKind::RegisterConnection,
-            tunneld_proto::encode(&reg)?,
+            opentun_proto::encode(&reg)?,
         );
         write_frame(&mut send, &env).await?;
         // read response
         let resp_env = read_frame(&mut recv).await?;
         if resp_env.kind == MessageKind::Error {
-            let msg = match tunneld_proto::decode::<tunneld_proto::ProtoErrorPayload>(
+            let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(
                 &resp_env.payload,
             ) {
                 Ok(p) => p.message,
@@ -219,17 +219,17 @@ impl OriginConnection {
         if resp_env.kind != MessageKind::RegisterConnectionResponse {
             anyhow::bail!("unexpected response kind");
         }
-        if resp_env.version < tunneld_proto::PROTOCOL_VERSION {
+        if resp_env.version < opentun_proto::PROTOCOL_VERSION {
             anyhow::bail!("edge protocol version below origin minimum");
         }
-        let resp: RegisterConnectionResponse = tunneld_proto::decode(&resp_env.payload)?;
-        if tunneld_proto::PROTOCOL_VERSION < resp.min_protocol_version {
+        let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)?;
+        if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
             anyhow::bail!("edge requires newer protocol than origin supports");
         }
-        if tunneld_proto::validation::Validate::validate(&resp).is_err() {
+        if opentun_proto::validation::Validate::validate(&resp).is_err() {
             anyhow::bail!("invalid registration response");
         }
-        let zero_copy = resp.capabilities & tunneld_proto::ZERO_COPY != 0;
+        let zero_copy = resp.capabilities & opentun_proto::ZERO_COPY != 0;
 
         // Honor the edge's remote-management intent from registration.
         if resp.remotely_managed {
@@ -322,7 +322,7 @@ impl OriginConnection {
                 // unregister
                 if let Ok((mut s, _r)) = conn.open_bi().await {
                     let unreg = UnregisterConnection { conn_uuid, reason: "shutdown".into() };
-                    if let Ok(bytes) = tunneld_proto::encode(&unreg) {
+                    if let Ok(bytes) = opentun_proto::encode(&unreg) {
                         let env = Envelope::new(MessageKind::UnregisterConnection, bytes);
                         let _ = write_frame(&mut s, &env).await;
                     }
@@ -382,14 +382,14 @@ async fn control_loop(
                         };
                         match env.kind {
                             MessageKind::UpdateConfiguration => {
-                                match tunneld_proto::decode::<UpdateConfiguration>(&env.payload) {
+                                match opentun_proto::decode::<UpdateConfiguration>(&env.payload) {
                                     Ok(uc) => {
                                         let res = apply_remote_config(&config, &uc, ingress.as_ref(), reload_status.as_ref(), config_notify.as_ref());
                                         let resp = UpdateConfigurationResponse {
                                             latest_applied_version: config.load().applied_version,
                                             err: res.err().map(|e| e.to_string()),
                                         };
-                                        if let Ok(bytes) = tunneld_proto::encode(&resp) {
+                                        if let Ok(bytes) = opentun_proto::encode(&resp) {
                                             let renv = Envelope::new(MessageKind::UpdateConfigurationResponse, bytes);
                                             let _ = write_frame(&mut send, &renv).await;
                                         }
@@ -400,7 +400,7 @@ async fn control_loop(
                                             latest_applied_version: config.load().applied_version,
                                             err: Some(e.to_string()),
                                         };
-                                        if let Ok(bytes) = tunneld_proto::encode(&resp) {
+                                        if let Ok(bytes) = opentun_proto::encode(&resp) {
                                             let renv = Envelope::new(MessageKind::UpdateConfigurationResponse, bytes);
                                             let _ = write_frame(&mut send, &renv).await;
                                         }
@@ -409,7 +409,7 @@ async fn control_loop(
                                 }
                             }
                             MessageKind::TcpOpen => {
-                                let open: TcpOpen = match tunneld_proto::decode(&env.payload) {
+                                let open: TcpOpen = match opentun_proto::decode(&env.payload) {
                                     Ok(o) => o,
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
@@ -422,7 +422,7 @@ async fn control_loop(
                                 match connect_result {
                                     Ok(Ok(mut tcp)) => {
                                         let ack = TcpAck { ok: true, error: None };
-                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, tunneld_proto::encode(&ack).unwrap())).await;
+                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
                                         let (mut tr, mut tw) = tcp.split();
                                         let c1 = tokio::io::copy(&mut recv, &mut tw);
                                         let c2 = tokio::io::copy(&mut tr, &mut send);
@@ -431,7 +431,7 @@ async fn control_loop(
                                     }
                                     Ok(Err(e)) => {
                                         let ack = TcpAck { ok: false, error: Some(e.to_string()) };
-                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, tunneld_proto::encode(&ack).unwrap())).await;
+                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
                                         let _ = send.finish();
                                     }
                                     Err(_) => {
@@ -439,13 +439,13 @@ async fn control_loop(
                                             ok: false,
                                             error: Some("connect timeout".into()),
                                         };
-                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, tunneld_proto::encode(&ack).unwrap())).await;
+                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
                                         let _ = send.finish();
                                     }
                                 }
                             }
                             MessageKind::HttpRequestHead => {
-                                let head: HttpRequestHead = match tunneld_proto::decode(&env.payload) {
+                                let head: HttpRequestHead = match opentun_proto::decode(&env.payload) {
                                     Ok(h) => h,
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
@@ -461,11 +461,11 @@ async fn control_loop(
                             }
                             MessageKind::SendLocalConfiguration => {
                                 // Accept and acknowledge by finishing stream.
-                                let _ = tunneld_proto::decode::<SendLocalConfiguration>(&env.payload);
+                                let _ = opentun_proto::decode::<SendLocalConfiguration>(&env.payload);
                                 let _ = send.finish();
                             }
                             MessageKind::RegisterDatagramSession => {
-                                let req: RegisterDatagramSession = match tunneld_proto::decode(&env.payload) {
+                                let req: RegisterDatagramSession = match opentun_proto::decode(&env.payload) {
                                     Ok(r) => r,
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
@@ -480,9 +480,9 @@ async fn control_loop(
                                     ok,
                                     error: if ok { None } else { Some("failed".into()) },
                                 };
-                                if let Ok(payload) = tunneld_proto::encode(&resp) {
+                                if let Ok(payload) = opentun_proto::encode(&resp) {
                                     let resp_env = Envelope::new(MessageKind::RegisterDatagramSessionResponse, payload);
-                                    if let Ok(bytes) = tunneld_proto::encode(&resp_env) {
+                                    if let Ok(bytes) = opentun_proto::encode(&resp_env) {
                                         let _ = send.write_all(&(bytes.len() as u32).to_be_bytes()).await;
                                         let _ = send.write_all(&bytes).await;
                                         let _ = send.flush().await;
@@ -491,7 +491,7 @@ async fn control_loop(
                                 let _ = send.finish();
                             }
                             MessageKind::UnregisterDatagramSession => {
-                                let req: UnregisterDatagramSession = match tunneld_proto::decode(&env.payload) {
+                                let req: UnregisterDatagramSession = match opentun_proto::decode(&env.payload) {
                                     Ok(r) => r,
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
@@ -503,9 +503,9 @@ async fn control_loop(
                                     ok: true,
                                     error: None,
                                 };
-                                if let Ok(payload) = tunneld_proto::encode(&resp) {
+                                if let Ok(payload) = opentun_proto::encode(&resp) {
                                     let resp_env = Envelope::new(MessageKind::UnregisterDatagramSessionResponse, payload);
-                                    if let Ok(bytes) = tunneld_proto::encode(&resp_env) {
+                                    if let Ok(bytes) = opentun_proto::encode(&resp_env) {
                                         let _ = send.write_all(&(bytes.len() as u32).to_be_bytes()).await;
                                         let _ = send.write_all(&bytes).await;
                                         let _ = send.flush().await;
@@ -647,7 +647,7 @@ pub async fn resolve_edge_addr(s: &str) -> anyhow::Result<std::net::SocketAddr> 
 }
 
 fn parse_tunnel_id(s: &str) -> [u8; 16] {
-    let hash = tunneld_core::auth::hash_secret(s.as_bytes());
+    let hash = opentun_core::auth::hash_secret(s.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&hash[..16]);
     out
@@ -659,11 +659,11 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
-    Ok(tunneld_proto::decode(&payload)?)
+    Ok(opentun_proto::decode(&payload)?)
 }
 
 async fn write_frame(send: &mut quinn::SendStream, env: &Envelope) -> anyhow::Result<()> {
-    let bytes = tunneld_proto::encode(env)?;
+    let bytes = opentun_proto::encode(env)?;
     send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     send.write_all(&bytes).await?;
     send.flush().await?;
@@ -695,7 +695,7 @@ async fn handle_http_proxy(
             &mut send,
             &Envelope::new(
                 MessageKind::HttpResponseHead,
-                tunneld_proto::encode(&resp).unwrap(),
+                opentun_proto::encode(&resp).unwrap(),
             ),
         )
         .await;
@@ -703,7 +703,7 @@ async fn handle_http_proxy(
             let end = BodyEnd { trailers: vec![] };
             let _ = write_frame(
                 &mut send,
-                &Envelope::new(MessageKind::BodyEnd, tunneld_proto::encode(&end).unwrap()),
+                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
             )
             .await;
         }
@@ -728,7 +728,7 @@ async fn handle_http_proxy(
                 &mut send,
                 &Envelope::new(
                     MessageKind::HttpResponseHead,
-                    tunneld_proto::encode(&resp).unwrap(),
+                    opentun_proto::encode(&resp).unwrap(),
                 ),
             )
             .await;
@@ -736,7 +736,7 @@ async fn handle_http_proxy(
                 let end = BodyEnd { trailers: vec![] };
                 let _ = write_frame(
                     &mut send,
-                    &Envelope::new(MessageKind::BodyEnd, tunneld_proto::encode(&end).unwrap()),
+                    &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
                 )
                 .await;
             }
@@ -797,7 +797,7 @@ async fn handle_http_proxy(
                     match read_frame(r).await {
                         Ok(env) => match env.kind {
                             MessageKind::BodyChunk => {
-                                if let Ok(chunk) = tunneld_proto::decode::<BodyChunk>(&env.payload)
+                                if let Ok(chunk) = opentun_proto::decode::<BodyChunk>(&env.payload)
                                 {
                                     let _ = tw.write_all(&chunk.bytes).await;
                                 } else {
@@ -819,7 +819,7 @@ async fn handle_http_proxy(
                     match read_frame(&mut r).await {
                         Ok(env) => match env.kind {
                             MessageKind::BodyChunk => {
-                                if let Ok(chunk) = tunneld_proto::decode::<BodyChunk>(&env.payload)
+                                if let Ok(chunk) = opentun_proto::decode::<BodyChunk>(&env.payload)
                                 {
                                     let _ = tw.write_all(&chunk.bytes).await;
                                 } else {
@@ -900,7 +900,7 @@ async fn handle_http_proxy(
         &mut send,
         &Envelope::new(
             MessageKind::HttpResponseHead,
-            tunneld_proto::encode(&resp).unwrap(),
+            opentun_proto::encode(&resp).unwrap(),
         ),
     )
     .await;
@@ -980,7 +980,7 @@ async fn handle_http_proxy(
                         &mut send,
                         &Envelope::new(
                             MessageKind::BodyChunk,
-                            tunneld_proto::encode(&chunk).unwrap(),
+                            opentun_proto::encode(&chunk).unwrap(),
                         ),
                     )
                     .await
@@ -1015,7 +1015,7 @@ async fn handle_http_proxy(
                     &mut send,
                     &Envelope::new(
                         MessageKind::BodyChunk,
-                        tunneld_proto::encode(&chunk).unwrap(),
+                        opentun_proto::encode(&chunk).unwrap(),
                     ),
                 )
                 .await
@@ -1045,7 +1045,7 @@ async fn handle_http_proxy(
                     &mut send,
                     &Envelope::new(
                         MessageKind::BodyChunk,
-                        tunneld_proto::encode(&chunk).unwrap(),
+                        opentun_proto::encode(&chunk).unwrap(),
                     ),
                 )
                 .await
@@ -1060,7 +1060,7 @@ async fn handle_http_proxy(
         let end = BodyEnd { trailers: vec![] };
         let _ = write_frame(
             &mut send,
-            &Envelope::new(MessageKind::BodyEnd, tunneld_proto::encode(&end).unwrap()),
+            &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
         )
         .await;
     }

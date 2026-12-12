@@ -1,6 +1,6 @@
 //! Thin-edge outbound control-sync client.
 //!
-//! Dials `tunneld-control` over mTLS, receives signed `EdgeSnapshot`s, verifies
+//! Dials `opentun-control` over mTLS, receives signed `EdgeSnapshot`s, verifies
 //! and applies them into the local `EdgeState`, and retries with backoff on
 //! failure. Applying a snapshot never blocks the data plane: errors are logged
 //! and the last good snapshot remains in place (independent operation).
@@ -15,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::registry::EdgeState;
-use tunneld_core::tls;
-use tunneld_proto::EdgeSnapshot;
+use opentun_core::tls;
+use opentun_proto::EdgeSnapshot;
 
 #[derive(Clone)]
 pub struct ControlSyncClient {
@@ -81,8 +81,8 @@ impl ControlSyncClient {
     fn unsigned_allowed(&self) -> bool {
         self.allow_unsigned
             || cfg!(debug_assertions)
-            || std::env::var("TUNNELD_DEV_MODE").ok().as_deref() == Some("1")
-            || std::env::var("TUNNELD_ALLOW_UNSIGNED_SNAPSHOTS")
+            || std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1")
+            || std::env::var("OPENTUN_ALLOW_UNSIGNED_SNAPSHOTS")
                 .ok()
                 .as_deref()
                 == Some("1")
@@ -186,7 +186,7 @@ impl ControlSyncClient {
             let mut buf = vec![0u8; len];
             reader.read_exact(&mut buf).await?;
             let snap: EdgeSnapshot =
-                tunneld_proto::decode(&buf).map_err(|e| anyhow::anyhow!("decode snapshot: {e}"))?;
+                opentun_proto::decode(&buf).map_err(|e| anyhow::anyhow!("decode snapshot: {e}"))?;
 
             // Verify + apply when a signing key is configured; otherwise store
             // directly (development / unsigned mode).

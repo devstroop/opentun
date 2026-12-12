@@ -55,7 +55,7 @@ impl TunnelKey {
     }
     pub fn to_hex(&self) -> String {
         match self {
-            Self::Bytes(b) => tunneld_core::auth::hex_encode(b),
+            Self::Bytes(b) => opentun_core::auth::hex_encode(b),
             Self::Hex(s) => s.trim().to_string(),
         }
     }
@@ -582,7 +582,7 @@ impl EdgeRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|c| tunneld_core::auth::hex_encode(&c.conn_uuid).to_ascii_lowercase() == key);
+            .any(|c| opentun_core::auth::hex_encode(&c.conn_uuid).to_ascii_lowercase() == key);
         if !exists {
             return false;
         }
@@ -671,7 +671,7 @@ mod tests {
 // Implement the control crate's unified-registry abstraction so the admin
 // `Registry` can enrich/snapshot/count/locate tunnels via the shared
 // `EdgeRegistry`.
-impl tunneld_control::admin::UnifiedEdgeRegistry for EdgeRegistry {
+impl opentun_control::admin::UnifiedEdgeRegistry for EdgeRegistry {
     fn lookup_connection(&self, tunnel_id: [u8; 16]) -> Option<(String, String, String)> {
         let guard = self.connections.read().unwrap_or_else(|e| e.into_inner());
         guard.iter().find(|c| c.conn_uuid == tunnel_id).map(|c| {
@@ -692,7 +692,7 @@ impl tunneld_control::admin::UnifiedEdgeRegistry for EdgeRegistry {
         let guard = self.connections.read().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .any(|c| tunneld_core::auth::hex_encode(&c.conn_uuid).to_ascii_lowercase() == key)
+            .any(|c| opentun_core::auth::hex_encode(&c.conn_uuid).to_ascii_lowercase() == key)
     }
 
     fn drain_tunnel(&self, tunnel_id: &str) -> bool {
@@ -707,8 +707,8 @@ impl tunneld_control::admin::UnifiedEdgeRegistry for EdgeRegistry {
 // --- http-proxy edge state (tunnel transport map) ---
 
 use dashmap::DashMap;
+use opentun_core::TunnelTransport;
 use quinn::Connection;
-use tunneld_core::TunnelTransport;
 
 pub type TenantHostMap = Arc<DashMap<String, [u8; 16]>>;
 
@@ -751,31 +751,31 @@ pub struct EdgeState {
     /// Expected access token hash for Zero Trust eyeball access (Argon2id/legacy).
     pub access_token_hash_str: Arc<std::sync::Mutex<Option<String>>>,
     /// Zero-Trust IdP/JWT policy engine.
-    pub policy_engine: Arc<tunneld_control::policy::PolicyEngine>,
+    pub policy_engine: Arc<opentun_control::policy::PolicyEngine>,
     /// Optional JWT policy (IdP).
-    pub jwt_policy: Arc<std::sync::Mutex<Option<tunneld_core::jwt::JwtPolicy>>>,
+    pub jwt_policy: Arc<std::sync::Mutex<Option<opentun_core::jwt::JwtPolicy>>>,
     /// OIDC configuration (interactive login).
-    pub oidc_config: Arc<std::sync::Mutex<Option<tunneld_control::policy::OidcConfig>>>,
-    pub oidc: Arc<std::sync::Mutex<Option<tunneld_control::policy::OidcConfig>>>,
+    pub oidc_config: Arc<std::sync::Mutex<Option<opentun_control::policy::OidcConfig>>>,
+    pub oidc: Arc<std::sync::Mutex<Option<opentun_control::policy::OidcConfig>>>,
     pub session_secret: Arc<std::sync::Mutex<Option<String>>>,
     pub session_signing_secret: Arc<std::sync::Mutex<Option<String>>>,
     pub cookie_secret: Arc<std::sync::Mutex<Option<String>>>,
-    pub rbac_rules: Arc<std::sync::Mutex<Vec<tunneld_control::policy::RbacRule>>>,
-    pub resource_policies: Arc<std::sync::Mutex<Vec<tunneld_control::policy::RbacRule>>>,
+    pub rbac_rules: Arc<std::sync::Mutex<Vec<opentun_control::policy::RbacRule>>>,
+    pub resource_policies: Arc<std::sync::Mutex<Vec<opentun_control::policy::RbacRule>>>,
     pub oidc_auth_states: Arc<
         std::sync::Mutex<
-            std::collections::HashMap<String, tunneld_control::policy::OidcAuthRequest>,
+            std::collections::HashMap<String, opentun_control::policy::OidcAuthRequest>,
         >,
     >,
     /// Audit log for policy decisions.
-    pub audit_log: Arc<tunneld_control::admin::AuditLog>,
+    pub audit_log: Arc<opentun_control::admin::AuditLog>,
     /// Per-app host:port target ACL allowlist (empty = allow all).
     pub allowed_targets: Vec<String>,
     /// Concurrent stream/request limiter for eyeball backpressure.
-    pub stream_limiter: Arc<tunneld_core::backpressure::StreamLimiter>,
+    pub stream_limiter: Arc<opentun_core::backpressure::StreamLimiter>,
     // TLS routing mode (terminate vs passthrough).
-    pub tls_routing_mode: tunneld_core::config::TlsRoutingMode,
-    pub routing_mode: tunneld_core::config::TlsRoutingMode,
+    pub tls_routing_mode: opentun_core::config::TlsRoutingMode,
+    pub routing_mode: opentun_core::config::TlsRoutingMode,
     // TCP/SOCKS/Bastion (tcp_edge) specific.
     pub tcp_target: Option<(String, u16)>,
     pub expected_account_tag: Option<String>,
@@ -785,13 +785,13 @@ pub struct EdgeState {
     /// Tunnel ids currently draining.
     pub draining_tunnels: Arc<Mutex<HashSet<String>>>,
     /// Read-only policy snapshot consumed by the policy enforcer.
-    pub policy_snapshot: Arc<arc_swap::ArcSwap<tunneld_proto::CompiledPolicy>>,
+    pub policy_snapshot: Arc<arc_swap::ArcSwap<opentun_proto::CompiledPolicy>>,
     /// Unified origin connection registry (ActiveConn).
     pub registry: Arc<EdgeRegistry>,
     /// Alias for `registry`.
     pub edge_registry: Arc<EdgeRegistry>,
     /// Unified admin connection registry.
-    pub admin_registry: tunneld_control::admin::Registry,
+    pub admin_registry: opentun_control::admin::Registry,
     /// Multi-PoP mesh state.
     pub mesh: Arc<crate::mesh::Mesh>,
     /// Peer list (PoP endpoints).
@@ -806,14 +806,14 @@ pub struct EdgeState {
     /// storage; `edge_snapshot` and `control_snapshot` are clones of the SAME
     /// underlying ArcSwap, so a store through any alias is visible through all
     /// of them. Do not replace one alias independently.
-    pub snapshot: Arc<arc_swap::ArcSwap<tunneld_proto::EdgeSnapshot>>,
+    pub snapshot: Arc<arc_swap::ArcSwap<opentun_proto::EdgeSnapshot>>,
     /// Alias for `snapshot` (same underlying ArcSwap).
-    pub edge_snapshot: Arc<arc_swap::ArcSwap<tunneld_proto::EdgeSnapshot>>,
+    pub edge_snapshot: Arc<arc_swap::ArcSwap<opentun_proto::EdgeSnapshot>>,
     /// Alias for `snapshot` (same underlying ArcSwap).
-    pub control_snapshot: Arc<arc_swap::ArcSwap<tunneld_proto::EdgeSnapshot>>,
+    pub control_snapshot: Arc<arc_swap::ArcSwap<opentun_proto::EdgeSnapshot>>,
     /// Shared guard consolidating monotonic version gating with core.
     /// Authoritative source of truth for the last applied snapshot version.
-    pub snapshot_guard: std::sync::Arc<tunneld_core::SnapshotVersionGuard>,
+    pub snapshot_guard: std::sync::Arc<opentun_core::SnapshotVersionGuard>,
 }
 
 static TENANT_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -822,7 +822,7 @@ impl EdgeState {
         let cordoned = Arc::new(AtomicBool::new(false));
         let draining_tunnels: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let policy_snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(
-            tunneld_proto::CompiledPolicy::default(),
+            opentun_proto::CompiledPolicy::default(),
         ));
         let connections: Arc<DashMap<[u8; 16], Arc<dyn TunnelTransport + Send + Sync>>> =
             Arc::new(DashMap::new());
@@ -835,7 +835,7 @@ impl EdgeState {
         shared_edge_registry.draining = draining_tunnels.clone();
         let shared_edge_registry = Arc::new(shared_edge_registry);
         let admin_registry = {
-            let mut r = tunneld_control::admin::Registry::new();
+            let mut r = opentun_control::admin::Registry::new();
             r.draining_tunnels = draining_tunnels.clone();
             r.cordoned = cordoned.clone();
             r.edge_connections = Some(connections.clone());
@@ -847,7 +847,7 @@ impl EdgeState {
         let peers = mesh.peers_handle();
         let peer_list = peers.clone();
         let shared_snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(
-            tunneld_proto::EdgeSnapshot::default(),
+            opentun_proto::EdgeSnapshot::default(),
         ));
         let anycast_address = mesh.anycast_handle();
         let anycast_addr = anycast_address.clone();
@@ -877,7 +877,7 @@ impl EdgeState {
             default_tenant_max_connections: None,
             tunnel_secret_hash_str: Arc::new(std::sync::Mutex::new(None)),
             access_token_hash_str: Arc::new(std::sync::Mutex::new(None)),
-            policy_engine: Arc::new(tunneld_control::policy::PolicyEngine::new()),
+            policy_engine: Arc::new(opentun_control::policy::PolicyEngine::new()),
             jwt_policy: Arc::new(std::sync::Mutex::new(None)),
             oidc_config: Arc::new(std::sync::Mutex::new(None)),
             oidc: Arc::new(std::sync::Mutex::new(None)),
@@ -887,11 +887,11 @@ impl EdgeState {
             rbac_rules: Arc::new(std::sync::Mutex::new(Vec::new())),
             resource_policies: Arc::new(std::sync::Mutex::new(Vec::new())),
             oidc_auth_states: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            audit_log: Arc::new(tunneld_control::admin::AuditLog::default()),
+            audit_log: Arc::new(opentun_control::admin::AuditLog::default()),
             allowed_targets: Vec::new(),
-            stream_limiter: Arc::new(tunneld_core::backpressure::StreamLimiter::new(4096)),
-            tls_routing_mode: tunneld_core::config::TlsRoutingMode::Terminate,
-            routing_mode: tunneld_core::config::TlsRoutingMode::Terminate,
+            stream_limiter: Arc::new(opentun_core::backpressure::StreamLimiter::new(4096)),
+            tls_routing_mode: opentun_core::config::TlsRoutingMode::Terminate,
+            routing_mode: opentun_core::config::TlsRoutingMode::Terminate,
             tcp_target: None,
             expected_account_tag: None,
             expected_tunnel_secret: None,
@@ -909,13 +909,13 @@ impl EdgeState {
             snapshot: shared_snapshot.clone(),
             edge_snapshot: shared_snapshot.clone(),
             control_snapshot: shared_snapshot,
-            snapshot_guard: std::sync::Arc::new(tunneld_core::SnapshotVersionGuard::default()),
+            snapshot_guard: std::sync::Arc::new(opentun_core::SnapshotVersionGuard::default()),
         }
     }
 
     /// Build an `EdgeState` from a core `EdgeConfig`, applying tenant
     /// quotas/limits at runtime.
-    pub fn from_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn from_config(config: &opentun_core::config::EdgeConfig) -> Self {
         let mut state = Self::new();
         state.max_connections_per_tenant = config.max_connections_per_tenant;
         state.default_tenant_max_connections =
@@ -957,7 +957,7 @@ impl EdgeState {
         }
         let stream_limit = config.stream_limit();
         state.stream_limiter =
-            Arc::new(tunneld_core::backpressure::StreamLimiter::new(stream_limit));
+            Arc::new(opentun_core::backpressure::StreamLimiter::new(stream_limit));
 
         // TLS routing / SNI passthrough from config.
         state.tls_routing_mode = config.tls_routing_mode;
@@ -989,8 +989,8 @@ impl EdgeState {
             .sni_passthrough_enabled
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
         if enabled {
-            state.tls_routing_mode = tunneld_core::config::TlsRoutingMode::Passthrough;
-            state.routing_mode = tunneld_core::config::TlsRoutingMode::Passthrough;
+            state.tls_routing_mode = opentun_core::config::TlsRoutingMode::Passthrough;
+            state.routing_mode = opentun_core::config::TlsRoutingMode::Passthrough;
         }
         // SNI passthrough config.
         if config.sni_passthrough
@@ -1038,7 +1038,7 @@ impl EdgeState {
         }
         // Target ACLs from config (plus env overrides).
         let mut allowed = config.effective_allowed_targets();
-        for t in tunneld_core::allowed_targets_from_env() {
+        for t in opentun_core::allowed_targets_from_env() {
             if !allowed.contains(&t) {
                 allowed.push(t);
             }
@@ -1071,27 +1071,27 @@ impl EdgeState {
         state
     }
 
-    pub fn new_with_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn new_with_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn with_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn with_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn from_edge_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn from_edge_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn from_core_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn from_core_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn load_config(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn load_config(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
-    pub fn load(config: &tunneld_core::config::EdgeConfig) -> Self {
+    pub fn load(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 
@@ -1410,8 +1410,8 @@ impl EdgeState {
     /// Build a `ControlState` that shares the underlying state maps with this
     /// edge state, so a `K8sController` reconciles into the same hostname
     /// mappings used for routing.
-    pub fn to_control_state(&self) -> std::sync::Arc<tunneld_control::ControlState> {
-        std::sync::Arc::new(tunneld_control::ControlState {
+    pub fn to_control_state(&self) -> std::sync::Arc<opentun_control::ControlState> {
+        std::sync::Arc::new(opentun_control::ControlState {
             connections: self.connections.clone(),
             hostname_to_tunnel: self.hostname_to_tunnel.clone(),
             hostname_tenants: self.hostname_tenants.clone(),
@@ -1427,20 +1427,20 @@ impl Default for EdgeState {
     }
 }
 
-impl From<&tunneld_core::config::EdgeConfig> for EdgeState {
-    fn from(config: &tunneld_core::config::EdgeConfig) -> Self {
+impl From<&opentun_core::config::EdgeConfig> for EdgeState {
+    fn from(config: &opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(config)
     }
 }
 
-impl From<tunneld_core::config::EdgeConfig> for EdgeState {
-    fn from(config: tunneld_core::config::EdgeConfig) -> Self {
+impl From<opentun_core::config::EdgeConfig> for EdgeState {
+    fn from(config: opentun_core::config::EdgeConfig) -> Self {
         Self::from_config(&config)
     }
 }
 
 pub fn transport_from_conn(conn: Connection) -> Arc<dyn TunnelTransport + Send + Sync> {
-    Arc::new(tunneld_core::QuinnTransport { conn })
+    Arc::new(opentun_core::QuinnTransport { conn })
 }
 
 #[cfg(test)]
@@ -1538,32 +1538,32 @@ impl EdgeState {
         self.allowed_targets.clone()
     }
     pub fn target_allowed(&self, target: &str) -> bool {
-        tunneld_core::target_allowed(target, &self.effective_allowed_targets())
+        opentun_core::target_allowed(target, &self.effective_allowed_targets())
     }
 }
 
 impl EdgeState {
-    pub fn control_snapshot_load(&self) -> Arc<tunneld_proto::EdgeSnapshot> {
+    pub fn control_snapshot_load(&self) -> Arc<opentun_proto::EdgeSnapshot> {
         self.snapshot.load_full()
     }
 
     pub fn apply_control_snapshot(
         &self,
-        incoming: tunneld_proto::EdgeSnapshot,
+        incoming: opentun_proto::EdgeSnapshot,
         key: &[u8],
-    ) -> Result<(), tunneld_core::ControlSyncError> {
+    ) -> Result<(), opentun_core::ControlSyncError> {
         // Delegate signature verification + monotonic gating + store to core.
         // The guard's atomic accept() is the synchronization point; no global
         // lock is needed.
-        tunneld_core::apply_edge_snapshot(&self.snapshot, incoming, key, &self.snapshot_guard)?;
+        opentun_core::apply_edge_snapshot(&self.snapshot, incoming, key, &self.snapshot_guard)?;
         Ok(())
     }
 
     pub fn apply_snapshot(
         &self,
-        incoming: tunneld_proto::EdgeSnapshot,
+        incoming: opentun_proto::EdgeSnapshot,
         key: &[u8],
-    ) -> Result<(), tunneld_core::ControlSyncError> {
+    ) -> Result<(), opentun_core::ControlSyncError> {
         self.apply_control_snapshot(incoming, key)
     }
 }

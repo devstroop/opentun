@@ -1,4 +1,4 @@
-use tunneld_proto::{decode, encode, Envelope, MessageKind};
+use opentun_proto::{decode, encode, Envelope, MessageKind};
 
 #[test]
 fn traceparent_propagates_through_envelope() {

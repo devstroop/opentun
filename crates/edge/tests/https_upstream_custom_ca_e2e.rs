@@ -1,13 +1,13 @@
 use arc_swap::ArcSwap;
+use opentun_edge::registry::EdgeState;
+use opentun_edge::server::{run_edge, EdgeConfig};
+use opentun_origin::ingress::{IngressRule, IngressTable};
+use opentun_origin::{run_origin, SharedIngress};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tunneld_edge::registry::EdgeState;
-use tunneld_edge::server::{run_edge, EdgeConfig};
-use tunneld_origin::ingress::{IngressRule, IngressTable};
-use tunneld_origin::{run_origin, SharedIngress};
 
 fn run(cmd: &mut Command) {
     let status = cmd.status().expect("spawn command");
@@ -16,9 +16,9 @@ fn run(cmd: &mut Command) {
 
 #[tokio::test]
 async fn https_upstream_custom_ca_e2e() {
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
     // Generate a CA and a server cert signed by it.
-    let dir = std::env::temp_dir().join(format!("tunneld-ca-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("opentun-ca-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let ca_key = dir.join("ca.key");
@@ -169,7 +169,7 @@ async fn https_upstream_custom_ca_e2e() {
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));
     tokio::spawn(run_origin(quic_addr, tunnel_id, shared, "dev".into()));
 
-    let connector = tokio_rustls::TlsConnector::from(tunneld_core::tls::dev_client_config());
+    let connector = tokio_rustls::TlsConnector::from(opentun_core::tls::dev_client_config());
     let req = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
     let mut last = String::new();
     for _ in 0..100 {

@@ -1,4 +1,4 @@
-//! Localhost-only HTTP + WebSocket management server for tunneld-origin.
+//! Localhost-only HTTP + WebSocket management server for opentun-origin.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Query};
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::ingress::SharedIngress;
 use crate::supervisor::{ConnState, ConnTracker, ReloadStatus};
-use tunneld_core::config::{OriginConfig, SharedConfig};
+use opentun_core::config::{OriginConfig, SharedConfig};
 #[derive(Clone)]
 pub struct ManagementState {
     pub connector_id: Uuid,
@@ -27,7 +27,7 @@ pub struct ManagementState {
     pub service_ip: String,
     pub enable_diagnostics: bool,
     pub admin_token: Option<String>,
-    pub rate_limiter: Arc<tunneld_core::auth::RateLimiter>,
+    pub rate_limiter: Arc<opentun_core::auth::RateLimiter>,
     pub metrics_handle: Option<PrometheusHandle>,
     pub loopback: bool,
     pub cached_ip: Option<String>,
@@ -76,7 +76,7 @@ impl Default for ManagementState {
             service_ip: String::new(),
             enable_diagnostics: false,
             admin_token: None,
-            rate_limiter: Arc::new(tunneld_core::auth::RateLimiter::new(
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
                 1000,
                 std::time::Duration::from_secs(60),
             )),
@@ -113,10 +113,10 @@ async fn serve_management_inner(
         format!("custom:{}", config.label)
     };
 
-    let metrics_handle = if let Some(h) = tunneld_core::metrics::get_prometheus() {
+    let metrics_handle = if let Some(h) = opentun_core::metrics::get_prometheus() {
         Some(h)
     } else {
-        tunneld_core::metrics::install_prometheus().await
+        opentun_core::metrics::install_prometheus().await
     };
 
     let loopback = config.listen.ip().is_loopback();
@@ -139,7 +139,7 @@ async fn serve_management_inner(
         service_ip: config.service_ip,
         enable_diagnostics: config.enable_diagnostics,
         admin_token: config.admin_token,
-        rate_limiter: Arc::new(tunneld_core::auth::RateLimiter::new(
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
             1000,
             std::time::Duration::from_secs(60),
         )),
@@ -219,7 +219,7 @@ async fn origin_health(
     if !authorized(&state, &headers, &q.access_token, &q.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    tunneld_core::metrics::admin_status();
+    opentun_core::metrics::admin_status();
     // Build ingress snapshot.
     let ingress_rules = if let Some(ing) = &state.ingress {
         let table = ing.load();
@@ -337,7 +337,7 @@ async fn metrics_handler(
     let h = state
         .metrics_handle
         .clone()
-        .or_else(tunneld_core::metrics::get_prometheus);
+        .or_else(opentun_core::metrics::get_prometheus);
     if let Some(h) = h {
         (StatusCode::OK, h.render()).into_response()
     } else {
@@ -425,7 +425,7 @@ async fn logs_ws(
 
 async fn handle_logs_socket(mut socket: WebSocket, initial: LogFilters) {
     let filters = Arc::new(tokio::sync::Mutex::new(initial));
-    let rx_opt = tunneld_core::tracing_init::log_sender();
+    let rx_opt = opentun_core::tracing_init::log_sender();
     let mut rx = match rx_opt {
         Some(tx) => tx.subscribe(),
         None => {
@@ -713,7 +713,7 @@ pub fn build_diagnostic_bundle(state: &ManagementState) -> serde_json::Value {
         .map(|c| c.load().clone().as_ref().clone());
     let mut config_value = cfg_snap.as_ref().and_then(|c| serde_json::to_value(c).ok());
     if let Some(v) = &mut config_value {
-        tunneld_core::diagnostic::redact_secrets(v);
+        opentun_core::diagnostic::redact_secrets(v);
     }
     let conn_tracker = if let Some(t) = &state.conn_tracker {
         t.snapshot()
@@ -727,7 +727,7 @@ pub fn build_diagnostic_bundle(state: &ManagementState) -> serde_json::Value {
     let metrics_value = state
         .metrics_handle
         .clone()
-        .or_else(tunneld_core::metrics::get_prometheus)
+        .or_else(opentun_core::metrics::get_prometheus)
         .map(|h| h.render());
     let reload_status = if let Some(rs) = &state.reload_status {
         if let Ok(g) = rs.lock() {
@@ -789,7 +789,7 @@ pub fn build_diagnostic_bundle(state: &ManagementState) -> serde_json::Value {
         "ingress": { "rules": ingress_rules.clone() },
         "ingress_rules": ingress_rules,
     });
-    tunneld_core::diagnostic::redact_secrets(&mut bundle);
+    opentun_core::diagnostic::redact_secrets(&mut bundle);
     bundle
 }
 
@@ -928,9 +928,9 @@ mod tests {
     use super::*;
     use crate::IngressRule;
     use crate::IngressTable;
+    use opentun_core::config::{shared_config, OriginConfig};
     use serde_json::Value;
     use std::sync::Arc;
-    use tunneld_core::config::{shared_config, OriginConfig};
 
     fn make_state() -> Arc<ManagementState> {
         let ing = Arc::new(arc_swap::ArcSwap::from_pointee(IngressTable {

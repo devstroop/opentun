@@ -4,7 +4,7 @@
 
 ## 1. Edge Ingress Modes & Routing (`crates/edge`)
 
-`tunneld-edge` exposes **6** data-plane proxy/ingress modes:
+`opentun-edge` exposes **6** data-plane proxy/ingress modes:
 
 | Mode | Entrypoint | Routing / Selection |
 | :--- | :--- | :--- |
@@ -37,8 +37,8 @@ flowchart LR
 - **Target Schemes**:
   - `http://host:port` — supported via `shared_http_client()` (30s timeout).
   - `tcp://host:port` & `udp://host:port` — supported via `TcpOpen` and `RegisterDatagramSession`.
-  - `https://host:port` — currently returns `502` (`"https upstream not supported"`, tracked in [#27](https://github.com/devstroop/tunneld/issues/27)).
-  - `unix://`, `ws://`/`wss://` in `proxy.rs`, `http_status:<code>`, `hello_world` — tracked in [#28](https://github.com/devstroop/tunneld/issues/28).
+  - `https://host:port` — currently returns `502` (`"https upstream not supported"`, tracked in [#27](https://github.com/devstroop/opentun/issues/27)).
+  - `unix://`, `ws://`/`wss://` in `proxy.rs`, `http_status:<code>`, `hello_world` — tracked in [#28](https://github.com/devstroop/opentun/issues/28).
 
 ## Related Open Issues
-- [#1](https://github.com/devstroop/tunneld/issues/1), [#27](https://github.com/devstroop/tunneld/issues/27), [#28](https://github.com/devstroop/tunneld/issues/28)
+- [#1](https://github.com/devstroop/opentun/issues/1), [#27](https://github.com/devstroop/opentun/issues/27), [#28](https://github.com/devstroop/opentun/issues/28)

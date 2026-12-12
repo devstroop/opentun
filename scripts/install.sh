@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PREFIX="${PREFIX:-/usr/local}"
-CONFIG_DIR="${CONFIG_DIR:-/etc/tunneld}"
+CONFIG_DIR="${CONFIG_DIR:-/etc/opentun}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -13,16 +13,16 @@ fi
 echo "Building release binaries..."
 cargo build --release
 
-echo "Creating tunneld user..."
-if ! id -u tunneld >/dev/null 2>&1; then
-  useradd --system --home /var/lib/tunneld --create-home --shell /usr/sbin/nologin tunneld
+echo "Creating opentun user..."
+if ! id -u opentun >/dev/null 2>&1; then
+  useradd --system --home /var/lib/opentun --create-home --shell /usr/sbin/nologin opentun
 fi
 
 echo "Installing binaries..."
-install -m 0755 target/release/tunneld-control "${PREFIX}/bin/tunneld-control"
-install -m 0755 target/release/tunneld-edge    "${PREFIX}/bin/tunneld-edge"
-install -m 0755 target/release/tunneld-origin "${PREFIX}/bin/tunneld-origin"
-install -m 0755 target/release/tunneld-client "${PREFIX}/bin/tunneld-client"
+install -m 0755 target/release/opentun-control "${PREFIX}/bin/opentun-control"
+install -m 0755 target/release/opentun-edge    "${PREFIX}/bin/opentun-edge"
+install -m 0755 target/release/opentun-origin "${PREFIX}/bin/opentun-origin"
+install -m 0755 target/release/opentun-client "${PREFIX}/bin/opentun-client"
 
 echo "Installing config directory..."
 mkdir -p "${CONFIG_DIR}"
@@ -35,16 +35,16 @@ fi
 if [ ! -f "${CONFIG_DIR}/client.toml" ]; then
   install -m 0640 examples/client.toml "${CONFIG_DIR}/client.toml"
 fi
-chown -R tunneld:tunneld "${CONFIG_DIR}"
+chown -R opentun:opentun "${CONFIG_DIR}"
 
 echo "Installing systemd units..."
-install -m 0644 systemd/tunneld-control.service "${SYSTEMD_DIR}/tunneld-control.service"
-install -m 0644 systemd/tunneld-edge.service    "${SYSTEMD_DIR}/tunneld-edge.service"
-install -m 0644 systemd/tunneld-origin.service   "${SYSTEMD_DIR}/tunneld-origin.service"
-install -m 0644 systemd/tunneld-client.service   "${SYSTEMD_DIR}/tunneld-client.service"
+install -m 0644 systemd/opentun-control.service "${SYSTEMD_DIR}/opentun-control.service"
+install -m 0644 systemd/opentun-edge.service    "${SYSTEMD_DIR}/opentun-edge.service"
+install -m 0644 systemd/opentun-origin.service   "${SYSTEMD_DIR}/opentun-origin.service"
+install -m 0644 systemd/opentun-client.service   "${SYSTEMD_DIR}/opentun-client.service"
 systemctl daemon-reload
 
 echo "Done. Enable services with:"
-echo "  systemctl enable --now tunneld-edge"
-echo "  systemctl enable --now tunneld-origin"
-echo "  systemctl enable --now tunneld-client"
+echo "  systemctl enable --now opentun-edge"
+echo "  systemctl enable --now opentun-origin"
+echo "  systemctl enable --now opentun-client"

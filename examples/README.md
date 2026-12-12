@@ -8,19 +8,19 @@ real secrets are required; dev mode is loopback-only.
 Terminal 1 (edge):
 
 ```
-cargo run -p tunneld-edge -- --config examples/edge.toml
+cargo run -p opentun-edge -- --config examples/edge.toml
 ```
 
 Terminal 2 (origin):
 
 ```
-cargo run -p tunneld-origin -- --config examples/origin.toml
+cargo run -p opentun-origin -- --config examples/origin.toml
 ```
 
 Terminal 3 (client):
 
 ```
-cargo run -p tunneld-client -- --config examples/client.toml
+cargo run -p opentun-client -- --config examples/client.toml
 ```
 
 Then send UDP packets to `127.0.0.1:8080`; they are forwarded through the

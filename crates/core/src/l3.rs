@@ -124,41 +124,41 @@ pub fn split_tunnel_allowed(ip: IpAddr, includes: &[String], excludes: &[String]
 
 /// Handle ICMP for an IP packet, delegating to the proto packet helpers.
 pub fn handle_icmp(
-    packet: &tunneld_proto::packet::IpPacket,
+    packet: &opentun_proto::packet::IpPacket,
     router_ip: IpAddr,
-) -> Option<tunneld_proto::packet::IpPacket> {
-    tunneld_proto::packet::handle_icmp(packet, router_ip)
+) -> Option<opentun_proto::packet::IpPacket> {
+    opentun_proto::packet::handle_icmp(packet, router_ip)
 }
 
 /// Alias for [`handle_icmp`].
 pub fn handle_icmp_packet(
-    packet: &tunneld_proto::packet::IpPacket,
+    packet: &opentun_proto::packet::IpPacket,
     router_ip: IpAddr,
-) -> Option<tunneld_proto::packet::IpPacket> {
+) -> Option<opentun_proto::packet::IpPacket> {
     handle_icmp(packet, router_ip)
 }
 
 /// Alias for [`handle_icmp`].
 pub fn process_icmp(
-    packet: &tunneld_proto::packet::IpPacket,
+    packet: &opentun_proto::packet::IpPacket,
     router_ip: IpAddr,
-) -> Option<tunneld_proto::packet::IpPacket> {
+) -> Option<opentun_proto::packet::IpPacket> {
     handle_icmp(packet, router_ip)
 }
 
 /// Alias for [`handle_icmp`].
 pub fn icmp_handle(
-    packet: &tunneld_proto::packet::IpPacket,
+    packet: &opentun_proto::packet::IpPacket,
     router_ip: IpAddr,
-) -> Option<tunneld_proto::packet::IpPacket> {
+) -> Option<opentun_proto::packet::IpPacket> {
     handle_icmp(packet, router_ip)
 }
 
 /// Alias for [`handle_icmp`].
 pub fn handle_packet(
-    packet: &tunneld_proto::packet::IpPacket,
+    packet: &opentun_proto::packet::IpPacket,
     router_ip: IpAddr,
-) -> Option<tunneld_proto::packet::IpPacket> {
+) -> Option<opentun_proto::packet::IpPacket> {
     handle_icmp(packet, router_ip)
 }
 

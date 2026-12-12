@@ -1,5 +1,5 @@
 [package]
-name = "tunneld-core"
+name = "opentun-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,7 +22,7 @@ tracing-otlp = ["otlp"]
 opentelemetry = ["otlp"]
 
 [dependencies]
-tunneld-proto = { path = "../proto" }
+opentun-proto = { path = "../proto" }
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["compat"] }
 bytes.workspace = true

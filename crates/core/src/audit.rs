@@ -194,7 +194,7 @@ impl FileAuditStore {
 
 impl Default for FileAuditStore {
     fn default() -> Self {
-        Self::open(std::env::temp_dir().join("tunneld-audit.jsonl"))
+        Self::open(std::env::temp_dir().join("opentun-audit.jsonl"))
     }
 }
 

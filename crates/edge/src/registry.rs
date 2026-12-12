@@ -751,19 +751,22 @@ pub struct EdgeState {
     /// Expected access token hash for Zero Trust eyeball access (Argon2id/legacy).
     pub access_token_hash_str: Arc<std::sync::Mutex<Option<String>>>,
     /// Zero-Trust IdP/JWT policy engine.
-    pub policy_engine: Arc<crate::policy::PolicyEngine>,
+    pub policy_engine: Arc<tunneld_control::policy::PolicyEngine>,
     /// Optional JWT policy (IdP).
     pub jwt_policy: Arc<std::sync::Mutex<Option<tunneld_core::jwt::JwtPolicy>>>,
     /// OIDC configuration (interactive login).
-    pub oidc_config: Arc<std::sync::Mutex<Option<crate::policy::OidcConfig>>>,
-    pub oidc: Arc<std::sync::Mutex<Option<crate::policy::OidcConfig>>>,
+    pub oidc_config: Arc<std::sync::Mutex<Option<tunneld_control::policy::OidcConfig>>>,
+    pub oidc: Arc<std::sync::Mutex<Option<tunneld_control::policy::OidcConfig>>>,
     pub session_secret: Arc<std::sync::Mutex<Option<String>>>,
     pub session_signing_secret: Arc<std::sync::Mutex<Option<String>>>,
     pub cookie_secret: Arc<std::sync::Mutex<Option<String>>>,
-    pub rbac_rules: Arc<std::sync::Mutex<Vec<crate::policy::RbacRule>>>,
-    pub resource_policies: Arc<std::sync::Mutex<Vec<crate::policy::RbacRule>>>,
-    pub oidc_auth_states:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, crate::policy::OidcAuthRequest>>>,
+    pub rbac_rules: Arc<std::sync::Mutex<Vec<tunneld_control::policy::RbacRule>>>,
+    pub resource_policies: Arc<std::sync::Mutex<Vec<tunneld_control::policy::RbacRule>>>,
+    pub oidc_auth_states: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, tunneld_control::policy::OidcAuthRequest>,
+        >,
+    >,
     /// Audit log for policy decisions.
     pub audit_log: Arc<tunneld_control::admin::AuditLog>,
     /// Per-app host:port target ACL allowlist (empty = allow all).
@@ -874,7 +877,7 @@ impl EdgeState {
             default_tenant_max_connections: None,
             tunnel_secret_hash_str: Arc::new(std::sync::Mutex::new(None)),
             access_token_hash_str: Arc::new(std::sync::Mutex::new(None)),
-            policy_engine: Arc::new(crate::policy::PolicyEngine::new()),
+            policy_engine: Arc::new(tunneld_control::policy::PolicyEngine::new()),
             jwt_policy: Arc::new(std::sync::Mutex::new(None)),
             oidc_config: Arc::new(std::sync::Mutex::new(None)),
             oidc: Arc::new(std::sync::Mutex::new(None)),

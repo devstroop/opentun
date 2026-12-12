@@ -117,6 +117,7 @@ async fn http_status_404_target() {
     assert!(resp.contains("404"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn unix_socket_target() {
     let _ = std::fs::create_dir_all("/tmp/opencode");

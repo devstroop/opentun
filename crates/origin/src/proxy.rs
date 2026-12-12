@@ -569,6 +569,7 @@ pub async fn handle_data_stream_inner(
                 let _ = send_end(&mut framed).await;
                 return;
             }
+            #[cfg(unix)]
             if service_url.starts_with("unix:") {
                 let sock_path = service_url
                     .trim_start_matches("unix://")
@@ -589,6 +590,16 @@ pub async fn handle_data_stream_inner(
                     &headers_cfgs,
                     &cors_cfgs,
                     &head.headers,
+                )
+                .await;
+                return;
+            }
+            #[cfg(not(unix))]
+            if service_url.starts_with("unix:") {
+                send_simple_error(
+                    &mut framed,
+                    502,
+                    b"unix sockets are not supported on this platform",
                 )
                 .await;
                 return;
@@ -1460,6 +1471,7 @@ fn apply_response_headers(
     }
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn forward_unix(
     framed: &mut Framed<

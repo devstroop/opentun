@@ -18,7 +18,6 @@ tokio::task_local! {
     static ZERO_COPY: bool;
 }
 
-
 /// Extract a `host:port` target string from an origin service URL, if it
 /// refers to a network endpoint. Returns `None` for built-in/unix targets.
 fn service_url_target(service_url: &str) -> Option<String> {

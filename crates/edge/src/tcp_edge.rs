@@ -828,6 +828,7 @@ async fn handle_http_proxy_inner(
             loop {
                 let mut line = Vec::new();
                 let mut tmp = [0u8; 1];
+                let mut line_overflow = false;
                 loop {
                     let n = match client.read(&mut tmp).await {
                         Ok(n) => n,
@@ -836,10 +837,23 @@ async fn handle_http_proxy_inner(
                     if n == 0 {
                         return Ok(());
                     }
+                    if line.len() >= 8192 {
+                        line_overflow = true;
+                        break;
+                    }
                     line.push(tmp[0]);
                     if line.ends_with(b"\r\n") {
                         break;
                     }
+                }
+                if line_overflow {
+                    let _ = send.finish();
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return Ok(());
                 }
                 let line_str = String::from_utf8_lossy(&line);
                 let size_hex = line_str.split(';').next().unwrap_or("").trim();
@@ -866,6 +880,7 @@ async fn handle_http_proxy_inner(
                     loop {
                         let mut tline = Vec::new();
                         let mut tmp = [0u8; 1];
+                        let mut tline_overflow = false;
                         loop {
                             let n = match client.read(&mut tmp).await {
                                 Ok(n) => n,
@@ -874,10 +889,23 @@ async fn handle_http_proxy_inner(
                             if n == 0 {
                                 return Ok(());
                             }
+                            if tline.len() >= 8192 {
+                                tline_overflow = true;
+                                break;
+                            }
                             tline.push(tmp[0]);
                             if tline.ends_with(b"\r\n") {
                                 break;
                             }
+                        }
+                        if tline_overflow {
+                            let _ = send.finish();
+                            let _ = client
+                                .write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return Ok(());
                         }
                         let c = BodyChunk {
                             bytes: tline.clone(),

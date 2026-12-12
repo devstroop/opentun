@@ -1,0 +1,19 @@
+coverage:
+  status:
+    project:
+      default:
+        target: 70%
+        threshold: 2%
+    patch:
+      default:
+        target: 80%
+
+ignore:
+  - "fuzz/**"
+  - "examples/**"
+  - "target/**"
+  - "**/tests/**"
+
+comment:
+  layout: "reach,diff,flags,tree"
+  behavior: default

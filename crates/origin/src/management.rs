@@ -506,7 +506,11 @@ async fn pprof_heap(
     if !authorized(&state, &headers, &q.access_token, &q.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    (StatusCode::NOT_IMPLEMENTED, "pprof heap profile unavailable on this platform").into_response()
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "pprof heap profile unavailable on this platform",
+    )
+        .into_response()
 }
 
 async fn pprof_goroutine(
@@ -517,7 +521,11 @@ async fn pprof_goroutine(
     if !authorized(&state, &headers, &q.access_token, &q.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    (StatusCode::NOT_IMPLEMENTED, "pprof goroutine profile unavailable on this platform").into_response()
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "pprof goroutine profile unavailable on this platform",
+    )
+        .into_response()
 }
 
 async fn ingress_handler(

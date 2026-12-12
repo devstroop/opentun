@@ -23,6 +23,9 @@ install -m 0755 target/release/opentun-control "${PREFIX}/bin/opentun-control"
 install -m 0755 target/release/opentun-edge    "${PREFIX}/bin/opentun-edge"
 install -m 0755 target/release/opentun-origin "${PREFIX}/bin/opentun-origin"
 install -m 0755 target/release/opentun-client "${PREFIX}/bin/opentun-client"
+if [ -f target/release/opentun-k8s ]; then
+  install -m 0755 target/release/opentun-k8s "${PREFIX}/bin/opentun-k8s"
+fi
 
 echo "Installing config directory..."
 mkdir -p "${CONFIG_DIR}"
@@ -42,9 +45,16 @@ install -m 0644 systemd/opentun-control.service "${SYSTEMD_DIR}/opentun-control.
 install -m 0644 systemd/opentun-edge.service    "${SYSTEMD_DIR}/opentun-edge.service"
 install -m 0644 systemd/opentun-origin.service   "${SYSTEMD_DIR}/opentun-origin.service"
 install -m 0644 systemd/opentun-client.service   "${SYSTEMD_DIR}/opentun-client.service"
+if [ -f target/release/opentun-k8s ]; then
+  install -m 0644 systemd/opentun-k8s.service "${SYSTEMD_DIR}/opentun-k8s.service"
+fi
 systemctl daemon-reload
 
 echo "Done. Enable services with:"
+echo "  systemctl enable --now opentun-control"
 echo "  systemctl enable --now opentun-edge"
 echo "  systemctl enable --now opentun-origin"
 echo "  systemctl enable --now opentun-client"
+if [ -f "${PREFIX}/bin/opentun-k8s" ]; then
+  echo "  systemctl enable --now opentun-k8s"
+fi

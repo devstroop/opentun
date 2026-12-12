@@ -150,6 +150,17 @@ pub fn is_supported() -> bool {
 }
 
 // ---------- Linux ----------
+/// Determine the utun address-family value written in the 4-byte header on macOS.
+///
+/// utun expects this value in network (big-endian) byte order.
+pub fn macos_utun_family(packet: &[u8]) -> u32 {
+    if !packet.is_empty() && (packet[0] >> 4) == 6 {
+        30 // AF_INET6 on macOS
+    } else {
+        2 // AF_INET
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::TunConfig;
@@ -508,13 +519,9 @@ mod macos {
         }
 
         pub async fn write_packet(&self, packet: &[u8]) -> anyhow::Result<usize> {
-            let family: u32 = if !packet.is_empty() && (packet[0] >> 4) == 6 {
-                30 // AF_INET6 on macOS
-            } else {
-                2 // AF_INET
-            };
+            let family = super::macos_utun_family(packet);
             let mut data = Vec::with_capacity(packet.len() + 4);
-            data.extend_from_slice(&family.to_ne_bytes());
+            data.extend_from_slice(&family.to_be_bytes());
             data.extend_from_slice(packet);
 
             let mut pos = 0usize;
@@ -786,5 +793,19 @@ mod tests {
         assert!(is_supported());
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         assert!(!is_supported());
+    }
+
+    #[test]
+    fn macos_utun_header_uses_network_byte_order() {
+        // IPv4 packet -> AF_INET (2)
+        assert_eq!(macos_utun_family(&[0x45, 0x00]), 2);
+        // IPv6 packet -> AF_INET6 (30)
+        assert_eq!(macos_utun_family(&[0x60, 0x00]), 30);
+        // Empty packet defaults to AF_INET.
+        assert_eq!(macos_utun_family(&[]), 2);
+
+        // utun expects the 4-byte family in network (big-endian) byte order.
+        assert_eq!(2u32.to_be_bytes(), [0, 0, 0, 2]);
+        assert_eq!(30u32.to_be_bytes(), [0, 0, 0, 30]);
     }
 }

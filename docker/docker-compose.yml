@@ -22,8 +22,8 @@ services:
       # Edge admin listens on 20242 in-container; published as 20243 on the host to avoid clashing with control.
       - "20243:20242/tcp"
     volumes:
-      - ./edge.toml:/etc/opentun/edge.toml:ro
-    command: ["--config", "/etc/opentun/edge.toml", "--admin-listen", "0.0.0.0:20242"]
+      - ../examples/edge.toml:/etc/opentun/edge.toml:ro
+    command: ["--config", "/etc/opentun/edge.toml"]
 
   origin:
     build:
@@ -31,7 +31,7 @@ services:
       dockerfile: docker/Dockerfile.origin
     depends_on: [edge]
     volumes:
-      - ./origin.toml:/etc/opentun/origin.toml:ro
+      - ../examples/origin.toml:/etc/opentun/origin.toml:ro
     command: ["--config", "/etc/opentun/origin.toml"]
 
   client:
@@ -42,4 +42,4 @@ services:
     ports:
       - "8080:8080/tcp"
     volumes:
-      - ./client.toml:/etc/opentun/client.toml:ro
+      - ../examples/client.toml:/etc/opentun/client.toml:ro

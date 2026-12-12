@@ -22,6 +22,8 @@ spec:
             - "0.0.0.0:4433"
             - "--config"
             - "/etc/opentun/edge.toml"
+            - "--control-sync-endpoint"
+            - "opentun-control:20243"
           env:
             - name: OPENTUN_TUNNEL_SECRET
               valueFrom:
@@ -45,3 +47,48 @@ spec:
         - name: config
           configMap:
             name: opentun-edge-config
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opentun-control
+  namespace: opentun
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opentun-control
+  template:
+    metadata:
+      labels:
+        app: opentun-control
+    spec:
+      containers:
+        - name: control
+          image: opentun-control:latest
+          args:
+            - "--admin-listen"
+            - "0.0.0.0:20242"
+            - "--sync-listen"
+            - "0.0.0.0:20243"
+          ports:
+            - containerPort: 20242
+              protocol: TCP
+            - containerPort: 20243
+              protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opentun-control
+  namespace: opentun
+spec:
+  selector:
+    app: opentun-control
+  ports:
+    - name: admin
+      port: 20242
+      targetPort: 20242
+    - name: sync
+      port: 20243
+      targetPort: 20243

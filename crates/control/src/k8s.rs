@@ -1,12 +1,12 @@
 //! Minimal Kubernetes Ingress controller slice for tunneld.
 //!
 //! Watches (polls) `Ingress` resources in a namespace/all namespaces and syncs
-//! their hostnames to tunnel-id mappings into an [`crate::registry::EdgeState`].
+//! their hostnames to tunnel-id mappings into an [`crate::registry::ControlState`].
 //!
 //! Tunnel id is resolved from an Ingress annotation (default
 //! `tunneld.io/tunnel-id`, value is a 32-char hex string encoding 16 bytes).
 
-use crate::EdgeState;
+use crate::ControlState;
 use k8s_openapi::api::networking::v1::Ingress;
 use kube::api::{Api, ListParams};
 use kube::config::{Config as KubeConfig, KubeConfigOptions, Kubeconfig};
@@ -359,13 +359,13 @@ pub type KubernetesConfig = K8sConfig;
 /// Controller handle.
 pub struct K8sController {
     config: K8sConfig,
-    state: Arc<EdgeState>,
+    state: Arc<ControlState>,
     managed: Arc<Mutex<HashSet<String>>>,
     edge_client: Option<Arc<EdgePushClient>>,
 }
 
 impl K8sController {
-    pub fn new(config: K8sConfig, state: Arc<EdgeState>) -> Self {
+    pub fn new(config: K8sConfig, state: Arc<ControlState>) -> Self {
         let edge_client = EdgePushClient::from_config(&config).map(Arc::new);
         Self {
             config,
@@ -376,13 +376,13 @@ impl K8sController {
     }
 
     /// Alias constructors.
-    pub fn with_config(config: K8sConfig, state: Arc<EdgeState>) -> Self {
+    pub fn with_config(config: K8sConfig, state: Arc<ControlState>) -> Self {
         Self::new(config, state)
     }
 
     pub fn with_edge_client(
         config: K8sConfig,
-        state: Arc<EdgeState>,
+        state: Arc<ControlState>,
         client: Arc<EdgePushClient>,
     ) -> Self {
         let mut c = Self::new(config, state);
@@ -392,7 +392,7 @@ impl K8sController {
 
     pub fn with_push_client(
         config: K8sConfig,
-        state: Arc<EdgeState>,
+        state: Arc<ControlState>,
         client: Arc<EdgePushClient>,
     ) -> Self {
         Self::with_edge_client(config, state, client)
@@ -400,17 +400,21 @@ impl K8sController {
 
     pub fn with_edge(
         config: K8sConfig,
-        state: Arc<EdgeState>,
+        state: Arc<ControlState>,
         client: Arc<EdgePushClient>,
     ) -> Self {
         Self::with_edge_client(config, state, client)
     }
 
-    pub fn with_state(state: Arc<EdgeState>) -> Self {
+    pub fn with_state(state: Arc<ControlState>) -> Self {
         Self::new(K8sConfig::default(), state)
     }
 
-    pub fn with_client(config: K8sConfig, state: Arc<EdgeState>, client: EdgePushClient) -> Self {
+    pub fn with_client(
+        config: K8sConfig,
+        state: Arc<ControlState>,
+        client: EdgePushClient,
+    ) -> Self {
         Self::with_edge_client(config, state, Arc::new(client))
     }
 
@@ -418,7 +422,7 @@ impl K8sController {
         &self.config
     }
 
-    pub fn state(&self) -> Arc<EdgeState> {
+    pub fn state(&self) -> Arc<ControlState> {
         self.state.clone()
     }
 
@@ -691,14 +695,14 @@ pub fn ingress_class_matches(ing: &Ingress, config: &K8sConfig) -> bool {
     false
 }
 
-/// Apply a list of ingresses into EdgeState. Returns number of mappings.
+/// Apply a list of ingresses into ControlState. Returns number of mappings.
 ///
 /// The `managed` set must be the same instance across sync passes: it is cleared
 /// and rebuilt from `desired` on every call, and stale-host removal only
 /// considers hosts recorded in it. Callers that construct a fresh `HashSet` per
 /// pass will not remove previously-managed hosts.
 pub fn apply_ingresses(
-    state: &EdgeState,
+    state: &ControlState,
     ingresses: &[Ingress],
     managed: &mut HashSet<String>,
     annotation: &str,
@@ -733,7 +737,7 @@ pub fn apply_ingresses(
 
 /// Convenience alias.
 pub fn sync_ingresses(
-    state: &EdgeState,
+    state: &ControlState,
     ingresses: &[Ingress],
     managed: &mut HashSet<String>,
     annotation: &str,
@@ -769,7 +773,7 @@ pub fn mappings_from_ingresses(ingresses: &[Ingress], annotation: &str) -> Vec<(
 
 /// Alias for compatibility with possible expected names.
 pub fn sync_ingress_resources(
-    state: &EdgeState,
+    state: &ControlState,
     ingresses: &[Ingress],
     managed: &mut HashSet<String>,
     annotation: &str,
@@ -781,7 +785,7 @@ pub fn sync_ingress_resources(
 pub async fn sync_once_with_client(
     client: &Client,
     config: &K8sConfig,
-    state: &EdgeState,
+    state: &ControlState,
     managed: &mut HashSet<String>,
 ) -> anyhow::Result<usize> {
     let ingresses = list_ingresses(client, config).await?;
@@ -853,7 +857,7 @@ mod tests {
 
     #[test]
     fn apply_syncs_mappings() {
-        let state = EdgeState::new();
+        let state = ControlState::new();
         let managed = &mut HashSet::new();
         let ing = mk_ingress(&["a.example.com"], Some("0123456789abcdef0123456789abcdef"));
         let n = apply_ingresses(&state, &[ing], managed, DEFAULT_TUNNEL_ID_ANNOTATION);
@@ -863,7 +867,7 @@ mod tests {
 
     #[test]
     fn apply_removes_stale() {
-        let state = EdgeState::new();
+        let state = ControlState::new();
         state
             .hostname_to_tunnel
             .insert("old.example.com".into(), [9u8; 16]);

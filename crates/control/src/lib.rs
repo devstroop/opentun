@@ -92,9 +92,6 @@ impl Default for ControlState {
     }
 }
 
-// Backwards-compatible alias expected by callers moving from edge.
-pub type EdgeState = ControlState;
-
 pub use k8s::*;
 
 pub fn crate_name() -> &'static str {

@@ -1,4 +1,3 @@
-#![cfg(feature = "compat")]
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::time::{sleep, Duration};

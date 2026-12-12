@@ -225,10 +225,10 @@ async fn handle_request_inner(
         if let Some(sec) = secret {
             let cookie_name = read_cookie_name(&state);
             let hdrs = headers_from_req(&req);
-            if let Some(tok) = crate::policy::parse_session_cookie(&hdrs, &cookie_name)
-                .or_else(|| crate::policy::extract_session_cookie(&hdrs))
+            if let Some(tok) = tunneld_control::policy::parse_session_cookie(&hdrs, &cookie_name)
+                .or_else(|| tunneld_control::policy::extract_session_cookie(&hdrs))
             {
-                if let Ok(c) = crate::policy::verify_session_cookie(&tok, &sec) {
+                if let Ok(c) = tunneld_control::policy::verify_session_cookie(&tok, &sec) {
                     jwt_claims = Some(c);
                 }
             }
@@ -288,7 +288,7 @@ async fn handle_request_inner(
             .iter()
             .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
             .collect();
-        let ctx = crate::policy::PolicyContext {
+        let ctx = tunneld_control::policy::PolicyContext {
             method: req.method().to_string(),
             host: host.clone(),
             path: req.uri().path().to_string(),
@@ -367,18 +367,18 @@ async fn handle_request_inner(
         if let Some(sub) = &c.sub {
             headers.push(("X-Tunneld-User".into(), sub.as_bytes().to_vec()));
         }
-        let email = crate::policy::RbacRule::claim_strings(c, "email");
+        let email = tunneld_control::policy::RbacRule::claim_strings(c, "email");
         if let Some(e) = email.first() {
             headers.push(("X-Tunneld-Email".into(), e.as_bytes().to_vec()));
         }
-        let roles = crate::policy::RbacRule::claim_strings(c, "roles");
+        let roles = tunneld_control::policy::RbacRule::claim_strings(c, "roles");
         if !roles.is_empty() {
             headers.push((
                 "X-Tunneld-Roles".into(),
                 roles.join(",").as_bytes().to_vec(),
             ));
         }
-        let groups = crate::policy::RbacRule::claim_strings(c, "groups");
+        let groups = tunneld_control::policy::RbacRule::claim_strings(c, "groups");
         if !groups.is_empty() {
             headers.push((
                 "X-Tunneld-Groups".into(),
@@ -698,12 +698,12 @@ async fn handle_oidc_login(
     let disc = if let Some(d) = state.policy_engine.discovery.clone() {
         d
     } else if let Some(url) = cfg.discovery_endpoint() {
-        match crate::policy::OidcDiscovery::discover_url(&url).await {
+        match tunneld_control::policy::OidcDiscovery::discover_url(&url).await {
             Ok(d) => d,
             Err(_) => {
                 // try issuer
                 if let Some(iss) = &cfg.issuer {
-                    match crate::policy::OidcDiscovery::discover(iss).await {
+                    match tunneld_control::policy::OidcDiscovery::discover(iss).await {
                         Ok(d) => d,
                         Err(_) => return error_response(StatusCode::BAD_GATEWAY),
                     }
@@ -736,7 +736,7 @@ async fn handle_oidc_login(
         });
         g.insert(
             state_val.clone(),
-            crate::policy::OidcAuthRequest {
+            tunneld_control::policy::OidcAuthRequest {
                 state: state_val.clone(),
                 nonce: nonce.clone(),
                 code_verifier: code_verifier.clone(),
@@ -823,11 +823,11 @@ async fn handle_oidc_callback(
 
     // discovery
     let disc = if let Some(url) = cfg.discovery_endpoint() {
-        match crate::policy::OidcDiscovery::discover_url(&url).await {
+        match tunneld_control::policy::OidcDiscovery::discover_url(&url).await {
             Ok(d) => d,
             Err(_) => {
                 if let Some(iss) = &cfg.issuer {
-                    match crate::policy::OidcDiscovery::discover(iss).await {
+                    match tunneld_control::policy::OidcDiscovery::discover(iss).await {
                         Ok(d) => d,
                         Err(_) => return error_response(StatusCode::BAD_GATEWAY),
                     }
@@ -982,7 +982,7 @@ async fn handle_oidc_callback(
     }
 
     let secret = read_secret(state).unwrap_or_default();
-    let cookie_val = crate::policy::sign_session_cookie(&claims, &secret);
+    let cookie_val = tunneld_control::policy::sign_session_cookie(&claims, &secret);
     if cookie_val.is_empty() {
         tracing::error!("session token encoding failed");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1145,7 +1145,7 @@ fn error_response(
 }
 
 // Re-exports for convenience.
-pub use crate::policy::*;
+pub use tunneld_control::policy::*;
 pub use tunneld_core::jwt::*;
 
 async fn read_upgraded(

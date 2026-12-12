@@ -11,7 +11,6 @@ pub mod multi_pop_mesh;
 pub mod peer;
 pub mod peer_selection;
 pub mod peers;
-pub use tunneld_control::policy;
 pub mod pop;
 pub mod registry;
 pub mod router;
@@ -37,7 +36,6 @@ pub use tcp_edge::handle_tls_passthrough;
 pub use tcp_edge::spawn_edge;
 pub use tcp_edge::spawn_edge_with_config;
 pub use tcp_edge::EdgeHandle;
-pub use tunneld_control::policy::*;
 #[cfg(feature = "acme")]
 pub use tunneld_core::acme;
 pub use tunneld_core::config::AcmeConfig;
@@ -125,9 +123,7 @@ fn _install_crypto() {
 }
 
 use std::sync::OnceLock;
-#[cfg(feature = "compat")]
 static EDGE_AUDIT_LOG: OnceLock<Arc<tunneld_control::admin::AuditLog>> = OnceLock::new();
-#[cfg(feature = "compat")]
 pub fn edge_audit_log() -> Arc<tunneld_control::admin::AuditLog> {
     EDGE_AUDIT_LOG
         .get_or_init(|| Arc::new(tunneld_control::admin::AuditLog::default()))

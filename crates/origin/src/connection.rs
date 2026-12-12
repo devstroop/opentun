@@ -413,57 +413,78 @@ async fn control_loop(
                                     Ok(o) => o,
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
-                                let ip = open.target_host.clone();
-                                let target = format!("{}:{}", ip, open.target_port);
-                                if !config.load().target_allowed(&target) {
-                                    let ack = TcpAck {
-                                        ok: false,
-                                        error: Some("target denied by ACL".into()),
-                                    };
-                                    let _ = write_frame(
-                                        &mut send,
-                                        &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap()),
-                                    )
+                                let config = config.clone();
+                                tokio::spawn(async move {
+                                    let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
+                                        let mut send = send;
+                                        let mut recv = recv;
+                                        let ip = open.target_host.clone();
+                                        let target = format!("{}:{}", ip, open.target_port);
+                                        if !config.load().target_allowed(&target) {
+                                            let ack = TcpAck {
+                                                ok: false,
+                                                error: Some("target denied by ACL".into()),
+                                            };
+                                            let _ = write_frame(
+                                                &mut send,
+                                                &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap()),
+                                            )
+                                            .await;
+                                            let _ = send.finish();
+                                            return;
+                                        }
+                                        let connect_result = tokio::time::timeout(
+                                            std::time::Duration::from_secs(10),
+                                            tokio::net::TcpStream::connect((ip.as_str(), open.target_port)),
+                                        )
+                                        .await;
+                                        match connect_result {
+                                            Ok(Ok(mut tcp)) => {
+                                                let ack = TcpAck { ok: true, error: None };
+                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
+                                                let (mut tr, mut tw) = tcp.split();
+                                                let c1 = tokio::io::copy(&mut recv, &mut tw);
+                                                let c2 = tokio::io::copy(&mut tr, &mut send);
+                                                let _ = tokio::join!(c1, c2);
+                                                let _ = send.finish();
+                                            }
+                                            Ok(Err(e)) => {
+                                                let ack = TcpAck { ok: false, error: Some(e.to_string()) };
+                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
+                                                let _ = send.finish();
+                                            }
+                                            Err(_) => {
+                                                let ack = TcpAck {
+                                                    ok: false,
+                                                    error: Some("connect timeout".into()),
+                                                };
+                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
+                                                let _ = send.finish();
+                                            }
+                                        }
+                                    }))
                                     .await;
-                                    let _ = send.finish();
-                                    continue;
-                                }
-                                let connect_result = tokio::time::timeout(
-                                    std::time::Duration::from_secs(10),
-                                    tokio::net::TcpStream::connect((ip.as_str(), open.target_port)),
-                                )
-                                .await;
-                                match connect_result {
-                                    Ok(Ok(mut tcp)) => {
-                                        let ack = TcpAck { ok: true, error: None };
-                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
-                                        let (mut tr, mut tw) = tcp.split();
-                                        let c1 = tokio::io::copy(&mut recv, &mut tw);
-                                        let c2 = tokio::io::copy(&mut tr, &mut send);
-                                        let _ = tokio::join!(c1, c2);
-                                        let _ = send.finish();
+                                    if let Err(e) = result {
+                                        tracing::warn!(error = ?e, "spawned TCP proxy task failed");
                                     }
-                                    Ok(Err(e)) => {
-                                        let ack = TcpAck { ok: false, error: Some(e.to_string()) };
-                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
-                                        let _ = send.finish();
-                                    }
-                                    Err(_) => {
-                                        let ack = TcpAck {
-                                            ok: false,
-                                            error: Some("connect timeout".into()),
-                                        };
-                                        let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
-                                        let _ = send.finish();
-                                    }
-                                }
+                                });
                             }
                             MessageKind::HttpRequestHead => {
                                 let head: HttpRequestHead = match opentun_proto::decode(&env.payload) {
                                     Ok(h) => h,
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
-                                handle_http_proxy(send, recv, head, http_upstream, &config, zero_copy).await;
+                                let config = config.clone();
+                                let http_upstream = http_upstream;
+                                tokio::spawn(async move {
+                                    let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
+                                        handle_http_proxy(send, recv, head, http_upstream, &config, zero_copy).await;
+                                    }))
+                                    .await;
+                                    if let Err(e) = result {
+                                        tracing::warn!(error = ?e, "spawned HTTP proxy task failed");
+                                    }
+                                });
                             }
                             MessageKind::Heartbeat => {
                                 let ack = Envelope::new(MessageKind::HeartbeatAck, vec![]);
@@ -704,6 +725,9 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
     let mut buf = vec![0u8; 4];
     recv.read_exact(&mut buf).await?;
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len > opentun_proto::MAX_FRAME_SIZE {
+        anyhow::bail!("frame too large: {len}");
+    }
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
     Ok(opentun_proto::decode(&payload)?)
@@ -970,12 +994,17 @@ async fn handle_http_proxy(
         loop {
             // read chunk size line
             let mut size_line = String::new();
+            let mut size_overflow = false;
             loop {
                 let mut c = [0u8; 1];
                 match tr.read(&mut c).await {
                     Ok(0) => break,
                     Ok(_) => {
                         size_line.push(c[0] as char);
+                        if size_line.len() > 8192 {
+                            size_overflow = true;
+                            break;
+                        }
                         if size_line.ends_with('\n') {
                             break;
                         }
@@ -983,24 +1012,37 @@ async fn handle_http_proxy(
                     Err(_) => break,
                 }
             }
+            if size_overflow {
+                let _ = send.finish();
+                return;
+            }
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
             if size == 0 {
                 // consume trailers until blank line
                 loop {
                     let mut tline = String::new();
+                    let mut tline_overflow = false;
                     loop {
                         let mut c = [0u8; 1];
                         match tr.read(&mut c).await {
                             Ok(0) => break,
                             Ok(_) => {
                                 tline.push(c[0] as char);
+                                if tline.len() > 8192 {
+                                    tline_overflow = true;
+                                    break;
+                                }
                                 if tline.ends_with('\n') {
                                     break;
                                 }
                             }
                             Err(_) => break,
                         }
+                    }
+                    if tline_overflow {
+                        let _ = send.finish();
+                        return;
                     }
                     if tline == "\r\n" || tline == "\n" || tline.is_empty() {
                         break;

@@ -77,6 +77,10 @@ cargo run --bin opentun-client -- --edge 127.0.0.1:4433 --target 127.0.0.1:8080
 - Install script: `scripts/install.sh`
 - Kubernetes: `k8s/`
 
+## Release Artifacts
+
+Tagged releases (`v*`) publish signed archives for Linux (x86_64, aarch64), macOS (x86_64, aarch64), and Windows (x86_64). Each archive contains `opentun-control`, `opentun-origin`, `opentun-edge`, `opentun-client`, and `opentun-k8s`, plus a `SHA256SUMS` file and a cosign-signed SBOM (`sbom.spdx.json`). Verify signatures with `cosign verify-blob`.
+
 ## License
 
 Apache-2.0

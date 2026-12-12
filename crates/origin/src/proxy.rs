@@ -425,11 +425,9 @@ pub async fn handle_data_stream_inner(
                     let cfg = cfg.clone();
                     let secret = secret.clone();
                     let token = token.clone();
-                    ok = tokio::task::spawn_blocking(move || {
-                        verify_jwt(&cfg, &secret, &token)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    ok = tokio::task::spawn_blocking(move || verify_jwt(&cfg, &secret, &token))
+                        .await
+                        .unwrap_or(false);
                 }
                 if !ok {
                     let resp_head = HttpResponseHead {
@@ -1421,9 +1419,8 @@ fn jwks_http_client() -> reqwest::blocking::Client {
         .clone()
 }
 
-fn jwks_cache() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, (String, std::time::Instant)>,
-> {
+fn jwks_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
     > = std::sync::OnceLock::new();
@@ -1490,9 +1487,7 @@ fn fetch_jwks_text(input: &str) -> Option<String> {
             .ok()
             .filter(|u| u.scheme() == "http")
             .and_then(|u| u.host_str().map(|h| h.to_string()))
-            .map(|host| {
-                host == "localhost" || host == "127.0.0.1" || host == "::1"
-            })
+            .map(|host| host == "localhost" || host == "127.0.0.1" || host == "::1")
             .unwrap_or(false);
         if !loopback {
             tracing::warn!(url = %trimmed, "rejecting non-https (remote) JWKS endpoint");

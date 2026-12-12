@@ -72,10 +72,10 @@ cargo run --bin tunneld-client -- --edge 127.0.0.1:4433 --target 127.0.0.1:8080
 
 ## Packaging
 
-- Docker: `deploy/docker/`
-- systemd: `deploy/systemd/`
+- Docker: `docker/` (includes `Dockerfile.control`, `Dockerfile.edge`, `Dockerfile.origin`, `Dockerfile.client`, and `docker-compose.yml` with an optional control dependency for edge)
+- systemd: `systemd/` (includes `tunneld-control.service`)
 - Install script: `scripts/install.sh`
-- Kubernetes: `deploy/k8s/`
+- Kubernetes: `k8s/`
 
 ## License
 

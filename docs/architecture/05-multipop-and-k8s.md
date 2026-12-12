@@ -22,6 +22,6 @@ flowchart LR
 - Extracts hostnames, reconciles mappings into `EdgeState` today (and into `tunneld-control` under the target split so `kube`/`k8s-openapi` dependencies are removed from thin `tunneld-edge`), and removes stale hostnames on `Ingress` deletion.
 
 ## 3. Production Deployment Topologies
-- **Control Plane (`tunneld-control`)**: Standalone management service runnable in a private VPC or internal network; edges dial outbound mTLS to pull snapshots and stream audit/telemetry batches.
-- **Thin Edge PoPs (`tunneld-edge`)**: Lightweight data-plane nodes behind Anycast / DNS / L4 load balancers.
+- **Control Plane (`tunneld-control`)**: Standalone management service runnable in an isolated control plane / internal network; edges dial outbound mTLS to pull snapshots and stream audit/telemetry batches. Deploy with `docker/Dockerfile.control`, `systemd/tunneld-control.service`, or the `control` service in `docker/docker-compose.yml`.
+- **Thin Edge PoPs (`tunneld-edge`)**: Lightweight data-plane nodes behind Anycast / DNS / L4 load balancers. Edge nodes can run standalone and optionally depend on `tunneld-control` for policy snapshots; cached routes keep forwarding when control is unavailable.
 - **Origin Connectors & Clients**: HA fleets of `tunneld-origin` (zero inbound ports) + `tunneld-client` CLI / L3 TUN daemon.

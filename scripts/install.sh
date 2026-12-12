@@ -19,7 +19,8 @@ if ! id -u tunneld >/dev/null 2>&1; then
 fi
 
 echo "Installing binaries..."
-install -m 0755 target/release/tunneld-edge  "${PREFIX}/bin/tunneld-edge"
+install -m 0755 target/release/tunneld-control "${PREFIX}/bin/tunneld-control"
+install -m 0755 target/release/tunneld-edge    "${PREFIX}/bin/tunneld-edge"
 install -m 0755 target/release/tunneld-origin "${PREFIX}/bin/tunneld-origin"
 install -m 0755 target/release/tunneld-client "${PREFIX}/bin/tunneld-client"
 
@@ -37,9 +38,10 @@ fi
 chown -R tunneld:tunneld "${CONFIG_DIR}"
 
 echo "Installing systemd units..."
-install -m 0644 deploy/systemd/tunneld-edge.service  "${SYSTEMD_DIR}/tunneld-edge.service"
-install -m 0644 deploy/systemd/tunneld-origin.service "${SYSTEMD_DIR}/tunneld-origin.service"
-install -m 0644 deploy/systemd/tunneld-client.service "${SYSTEMD_DIR}/tunneld-client.service"
+install -m 0644 systemd/tunneld-control.service "${SYSTEMD_DIR}/tunneld-control.service"
+install -m 0644 systemd/tunneld-edge.service    "${SYSTEMD_DIR}/tunneld-edge.service"
+install -m 0644 systemd/tunneld-origin.service   "${SYSTEMD_DIR}/tunneld-origin.service"
+install -m 0644 systemd/tunneld-client.service   "${SYSTEMD_DIR}/tunneld-client.service"
 systemctl daemon-reload
 
 echo "Done. Enable services with:"

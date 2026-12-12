@@ -30,6 +30,7 @@ jobs:
         run: |
           set -euo pipefail
           for f in \
+            target/release/tunneld-control \
             target/release/tunneld-origin \
             target/release/tunneld-edge \
             target/release/tunneld-client \
@@ -42,6 +43,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            target/release/tunneld-control
+            target/release/tunneld-control.sig
+            target/release/tunneld-control.pem
             target/release/tunneld-origin
             target/release/tunneld-origin.sig
             target/release/tunneld-origin.pem

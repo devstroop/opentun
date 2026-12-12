@@ -899,7 +899,11 @@ mod tests {
     }
 }
 
-// --- HTTP push client to edge admin API ---
+// --- HTTP push client to control admin API ---
+//
+// The push target is the *control plane* admin URL (`{base}/admin/hostname-mappings`):
+// the thin edge does not expose an admin router, so hostname mappings are pushed to
+// the control plane, which then propagates them to edges.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -909,6 +913,23 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use std::sync::OnceLock;
 
+/// Timeout for a single push request (connect + read).
+///
+/// This is an intentional end-to-end budget: it covers the TCP/TLS connect
+/// (which itself has a 3s connect timeout), the request, and full collection
+/// of the response body. A slow-but-successful response is aborted at this
+/// boundary rather than being allowed to stall indefinitely.
+pub const EDGE_PUSH_TIMEOUT: Duration = Duration::from_secs(10);
+pub const PUSH_TIMEOUT: Duration = EDGE_PUSH_TIMEOUT;
+pub const REQUEST_TIMEOUT: Duration = EDGE_PUSH_TIMEOUT;
+pub const HTTP_TIMEOUT: Duration = EDGE_PUSH_TIMEOUT;
+
+/// HTTP client that pushes hostname->tunnel mappings to a control plane admin
+/// endpoint (`{base_url}/admin/hostname-mappings`).
+///
+/// Despite the legacy "edge" naming, the push target is the *control admin URL*:
+/// the thin edge has no admin router, so mappings are pushed to the control
+/// plane, which propagates them to edges.
 #[derive(Clone)]
 pub struct EdgePushClient {
     base_url: String,
@@ -927,6 +948,8 @@ impl EdgePushClient {
         Self::new(base_url, token)
     }
 
+    /// Build a client from config. The resolved URL is the control admin URL
+    /// (thin edge has no admin router).
     pub fn from_config(config: &K8sConfig) -> Option<Self> {
         let url = config.edge_admin_url()?;
         Some(Self::new(url, config.edge_admin_token()))
@@ -973,20 +996,35 @@ impl EdgePushClient {
             req_builder = req_builder.header("x-admin-token", tok.clone());
         }
         let req = req_builder.body(Full::new(Bytes::from(body.to_string())))?;
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| anyhow::anyhow!("http request failed: {}", e))?;
-        let status = resp.status();
-        let body_bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
+        let timeout = EDGE_PUSH_TIMEOUT;
+        let result = tokio::time::timeout(timeout, async {
+            let resp = client
+                .request(req)
+                .await
+                .map_err(|e| anyhow::anyhow!("http request failed: {}", e))?;
+            let status = resp.status();
+            let body_bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            Ok((status, body_bytes))
+        })
+        .await;
+        let (status, body_bytes) = match result {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "request timeout after {}s",
+                    timeout.as_secs()
+                ))
+            }
+        };
         if !status.is_success() {
             return Err(anyhow::anyhow!(
-                "edge admin push failed: {} {}",
+                "control admin push failed: {} {}",
                 status,
                 String::from_utf8_lossy(&body_bytes)
             ));
@@ -1047,6 +1085,11 @@ pub type PushClient = EdgePushClient;
 pub type K8sEdgeClient = EdgePushClient;
 pub type EdgeAdminClient = EdgePushClient;
 pub type HttpClient = EdgePushClient;
+pub type ControlPushClient = EdgePushClient;
+pub type ControlAdminClient = EdgePushClient;
+pub type ControlClient = EdgePushClient;
+pub type ControlAdminPushClient = EdgePushClient;
+pub type AdminPushClient = EdgePushClient;
 
 fn http_client() -> HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>> {
     static CLIENT: OnceLock<HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>>> =
@@ -1065,11 +1108,14 @@ fn http_client() -> HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>> {
             let tls_config = rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
+            let mut http = HttpConnector::new();
+            http.set_connect_timeout(Some(Duration::from_secs(3)));
+            http.set_nodelay(true);
             let https = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(tls_config)
                 .https_or_http()
                 .enable_http1()
-                .build();
+                .wrap_connector(http);
             HyperClient::builder(hyper_util::rt::TokioExecutor::new()).build(https)
         })
         .clone()

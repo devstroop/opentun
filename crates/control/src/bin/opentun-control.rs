@@ -136,7 +136,8 @@ async fn main() -> anyhow::Result<()> {
             let ca = read_pem(args.sync_ca.clone().unwrap_or_default());
             let cert = read_pem(args.sync_cert.clone().unwrap_or_default());
             let key = read_pem(args.sync_key.clone().unwrap_or_default());
-            let signing_key = normalize_signing_key(args.sync_signing_key.clone().unwrap_or_default());
+            let signing_key =
+                normalize_signing_key(args.sync_signing_key.clone().unwrap_or_default());
             let shutdown_sync = shutdown.clone();
             let handle = tokio::spawn(async move {
                 run_sync_listener(sync_addr, &ca, &cert, &key, signing_key, shutdown_sync).await
@@ -390,9 +391,7 @@ fn normalize_signing_key(input: String) -> Vec<u8> {
             .map(|s| s.trim().to_string())
             .unwrap_or(trimmed.clone())
     };
-    if !source.is_empty()
-        && source.len() % 2 == 0
-        && source.chars().all(|c| c.is_ascii_hexdigit())
+    if !source.is_empty() && source.len() % 2 == 0 && source.chars().all(|c| c.is_ascii_hexdigit())
     {
         let mut out = Vec::with_capacity(source.len() / 2);
         for i in (0..source.len()).step_by(2) {

@@ -904,8 +904,11 @@ async fn handle_stream(
 
             tracing::info!(target=%co.target, "resolving origin");
             let candidates = registry.resolve_candidates(&co.target);
-            let fallback_transports: Vec<Arc<dyn TunnelTransport + Send + Sync>> =
-                state.fallback_connections.get(&co.target).map(|v| v.clone()).unwrap_or_default();
+            let fallback_transports: Vec<Arc<dyn TunnelTransport + Send + Sync>> = state
+                .fallback_connections
+                .get(&co.target)
+                .map(|v| v.clone())
+                .unwrap_or_default();
             if candidates.is_empty() && fallback_transports.is_empty() {
                 send_ack(&mut send, false, Some("no origin tunnel")).await?;
                 return Ok(());
@@ -914,9 +917,12 @@ async fn handle_stream(
             // Fallback (non-QUIC) origin path: proxy over the stored transport.
             if candidates.is_empty() {
                 let mut last_err: Option<String> = Some("no healthy origin".to_string());
-                let mut selected_stream: Option<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>> = None;
+                let mut selected_stream: Option<
+                    Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                > = None;
                 for t in fallback_transports {
-                    match tokio::time::timeout(std::time::Duration::from_secs(5), t.open_bi()).await {
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), t.open_bi()).await
+                    {
                         Ok(Ok((s, _))) => {
                             selected_stream = Some(s);
                             break;
@@ -932,7 +938,12 @@ async fn handle_stream(
                 let mut origin_stream = match selected_stream {
                     Some(s) => s,
                     None => {
-                        send_ack(&mut send, false, Some(last_err.as_deref().unwrap_or("no origin tunnel"))).await?;
+                        send_ack(
+                            &mut send,
+                            false,
+                            Some(last_err.as_deref().unwrap_or("no origin tunnel")),
+                        )
+                        .await?;
                         return Ok(());
                     }
                 };
@@ -942,7 +953,9 @@ async fn handle_stream(
                 let mut client_qs = QuinnBiStream { send, recv };
                 let _stream_guard = opentun_core::metrics::streams_active_guard();
                 let r = tokio::io::copy_bidirectional(&mut client_qs, &mut origin_stream).await;
-                opentun_core::metrics::stream_duration_seconds(_stream_start.elapsed().as_secs_f64());
+                opentun_core::metrics::stream_duration_seconds(
+                    _stream_start.elapsed().as_secs_f64(),
+                );
                 if r.is_err() {
                     opentun_core::metrics::errors_inc("proxy");
                 }
@@ -1044,7 +1057,8 @@ type FallbackEntries = std::sync::Arc<std::sync::Mutex<Vec<([u8; 16], String)>>>
 struct FallbackRegGuard {
     admin_registry: AdminRegistry,
     entries: FallbackEntries,
-    fallback_connections: Arc<dashmap::DashMap<String, Vec<Arc<dyn TunnelTransport + Send + Sync>>>>,
+    fallback_connections:
+        Arc<dashmap::DashMap<String, Vec<Arc<dyn TunnelTransport + Send + Sync>>>>,
     transport: Arc<dyn TunnelTransport + Send + Sync>,
 }
 

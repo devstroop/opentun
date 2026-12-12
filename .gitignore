@@ -18,4 +18,15 @@ Thumbs.db
 
 # Environment
 .env
-.env.*fuzz/corpus/
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.dist
+
+# Fuzz corpus
+fuzz/corpus/
+
+
+# Local deployment configs (contain secrets)
+docker/*.toml

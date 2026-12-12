@@ -19,6 +19,8 @@ services:
     ports:
       - "4433:4433/tcp"
       - "4433:4433/udp"
+      # Edge admin listens on 20242 in-container; published as 20243 on the host to avoid clashing with control.
+      - "20243:20242/tcp"
     volumes:
       - ../examples/edge.toml:/etc/opentun/edge.toml:ro
     command: ["--config", "/etc/opentun/edge.toml"]
@@ -38,6 +40,6 @@ services:
       dockerfile: docker/Dockerfile.client
     depends_on: [edge]
     ports:
-      - "8080:8080/udp"
+      - "8080:8080/tcp"
     volumes:
       - ../examples/client.toml:/etc/opentun/client.toml:ro

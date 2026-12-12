@@ -23,7 +23,7 @@ services:
       - "20243:20242/tcp"
     volumes:
       - ../examples/edge.toml:/etc/opentun/edge.toml:ro
-    command: ["--config", "/etc/opentun/edge.toml"]
+    command: ["--config", "/etc/opentun/edge.toml", "--admin-listen", "0.0.0.0:20242"]
 
   origin:
     build:

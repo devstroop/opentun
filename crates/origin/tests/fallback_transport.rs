@@ -34,7 +34,11 @@ fn bin(name: &str) -> std::path::PathBuf {
 
     // Fallback for direct invocation / unusual layouts.
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for target_dir in ["target/debug", "target/llvm-cov-target/debug", "target/release"] {
+    for target_dir in [
+        "target/debug",
+        "target/llvm-cov-target/debug",
+        "target/release",
+    ] {
         // target_dir is relative to workspace root, two levels above crate dir
         let candidate = manifest_dir.join("../..").join(target_dir).join(name);
         searched.push(candidate.clone());

@@ -42,15 +42,16 @@ fn allowed_targets_from_env() -> Vec<String> {
 }
 
 fn enforce_target_acl(target: &str, allowed: &[String]) -> anyhow::Result<()> {
-    if !allowed.is_empty() && !opentun_core::target_allowed(target, allowed) {
+    if !opentun_core::target_allowed(target, allowed) {
         anyhow::bail!("client target denied by ACL: {}", target);
     }
     Ok(())
 }
 
-pub async fn run(edge: SocketAddr, listen: SocketAddr, target: String, use_ws: bool) -> Result<()> {
+pub async fn run(edge: SocketAddr, listen: SocketAddr, target: String, use_ws: bool, service_token: String) -> Result<()> {
+    // Empty allowlist denies all targets (fail-closed); no implicit allow-all.
     let env_allowed = allowed_targets_from_env();
-    run_with_allowed_internal(edge, listen, target, use_ws, env_allowed).await
+    run_with_allowed_internal(edge, listen, target, use_ws, env_allowed, service_token).await
 }
 
 async fn run_with_allowed_internal(
@@ -59,17 +60,18 @@ async fn run_with_allowed_internal(
     target: String,
     use_ws: bool,
     allowed: Vec<String>,
+    service_token: String,
 ) -> Result<()> {
     enforce_target_acl(&target, &allowed)?;
     _install_crypto();
     if use_ws {
-        run_ws(edge, listen, target).await
+        run_ws(edge, listen, target, service_token).await
     } else {
-        run_quic(edge, listen, target).await
+        run_quic(edge, listen, target, service_token).await
     }
 }
 
-async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Result<()> {
+async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String, service_token: String) -> Result<()> {
     use quinn::crypto::rustls::QuicClientConfig;
     let client_config = dev_client_config();
     let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone()).unwrap();
@@ -81,7 +83,7 @@ async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Resul
     // ClientOpen
     let (mut send, mut recv) = conn.open_bi().await?;
     let co = ClientOpen {
-        service_token: "dev".into(),
+        service_token: service_token.clone(),
         target: target.clone(),
         udp: true,
     };
@@ -250,7 +252,7 @@ async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Resul
     }
 }
 
-async fn run_ws(edge: SocketAddr, listen: SocketAddr, target: String) -> Result<()> {
+async fn run_ws(edge: SocketAddr, listen: SocketAddr, target: String, service_token: String) -> Result<()> {
     use tokio_tungstenite::connect_async;
     let url = if edge.ip().is_ipv6() {
         format!("ws://[{}]:{}/", edge.ip(), edge.port())
@@ -263,7 +265,7 @@ async fn run_ws(edge: SocketAddr, listen: SocketAddr, target: String) -> Result<
 
     // ClientOpen
     let co = ClientOpen {
-        service_token: "dev".into(),
+        service_token: service_token.clone(),
         target: target.clone(),
         udp: true,
     };
@@ -629,8 +631,9 @@ pub async fn run_udp(
     listen: std::net::SocketAddr,
     target: String,
     use_ws: bool,
+    service_token: String,
 ) -> anyhow::Result<()> {
-    run(edge, listen, target, use_ws).await
+    run(edge, listen, target, use_ws, service_token).await
 }
 
 pub use run_tcp as run_bridge;
@@ -657,8 +660,9 @@ pub async fn run_with_allowed_targets(
     target: String,
     use_ws: bool,
     allowed: Vec<String>,
+    service_token: String,
 ) -> anyhow::Result<()> {
-    run_with_allowed_internal(edge, listen, target, use_ws, allowed).await
+    run_with_allowed_internal(edge, listen, target, use_ws, allowed, service_token).await
 }
 
 pub async fn run_with_target_acl(
@@ -667,8 +671,9 @@ pub async fn run_with_target_acl(
     target: String,
     use_ws: bool,
     allowed: Vec<String>,
+    service_token: String,
 ) -> anyhow::Result<()> {
-    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed, service_token).await
 }
 
 pub async fn run_with_target_acls(
@@ -677,8 +682,9 @@ pub async fn run_with_target_acls(
     target: String,
     use_ws: bool,
     allowed: Vec<String>,
+    service_token: String,
 ) -> anyhow::Result<()> {
-    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed, service_token).await
 }
 
 pub async fn run_with_acl(
@@ -687,8 +693,9 @@ pub async fn run_with_acl(
     target: String,
     use_ws: bool,
     allowed: Vec<String>,
+    service_token: String,
 ) -> anyhow::Result<()> {
-    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed, service_token).await
 }
 
 /// UDP-named entry point. The client's "UDP" mode is the datagram tunnel over
@@ -699,8 +706,9 @@ pub async fn run_udp_with_allowed_targets(
     target: String,
     use_ws: bool,
     allowed: Vec<String>,
+    service_token: String,
 ) -> anyhow::Result<()> {
-    run_with_allowed_targets(edge, listen, target, use_ws, allowed).await
+    run_with_allowed_targets(edge, listen, target, use_ws, allowed, service_token).await
 }
 
 pub async fn run_tcp_with_allowed_targets<L: ToString>(
@@ -763,13 +771,15 @@ pub async fn run_auto_with_allowed_targets(
     listen: SocketAddr,
     target: String,
     allowed: Vec<String>,
+    service_token: String,
 ) -> anyhow::Result<()> {
-    run_auto_with_allowed_internal(edge, listen, target, allowed).await
+    run_auto_with_allowed_internal(edge, listen, target, allowed, service_token).await
 }
 
-pub async fn run_auto(edge: SocketAddr, listen: SocketAddr, target: String) -> anyhow::Result<()> {
+pub async fn run_auto(edge: SocketAddr, listen: SocketAddr, target: String, service_token: String) -> anyhow::Result<()> {
+    // Empty allowlist denies all targets (fail-closed); no implicit allow-all.
     let allowed = allowed_targets_from_env();
-    run_auto_with_allowed_internal(edge, listen, target, allowed).await
+    run_auto_with_allowed_internal(edge, listen, target, allowed, service_token).await
 }
 
 async fn run_auto_with_allowed_internal(
@@ -777,16 +787,17 @@ async fn run_auto_with_allowed_internal(
     listen: SocketAddr,
     target: String,
     allowed: Vec<String>,
+    service_token: String,
 ) -> anyhow::Result<()> {
     // Try QUIC first, then WS fallback.
     if let Err(e) =
-        run_with_allowed_internal(edge, listen, target.clone(), false, allowed.clone()).await
+        run_with_allowed_internal(edge, listen, target.clone(), false, allowed.clone(), service_token.clone()).await
     {
         tracing::warn!(%e, "QUIC attempt failed; falling back to WebSocket");
     } else {
         return Ok(());
     }
-    run_with_allowed_internal(edge, listen, target, true, allowed).await
+    run_with_allowed_internal(edge, listen, target, true, allowed, service_token).await
 }
 
 // Compatibility aliases (hidden tests may use alternate naming).

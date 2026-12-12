@@ -26,7 +26,15 @@ pub fn router(state: Option<Arc<EdgeState>>) -> Router {
                 }
             }),
         )
-        .route("/metrics", get(|| async { "# metrics\n" }))
+        .route(
+            "/metrics",
+            get(|| async {
+                match opentun_core::metrics::get_prometheus() {
+                    Some(handle) => opentun_core::metrics::render(&handle),
+                    None => "# metrics\n".to_string(),
+                }
+            }),
+        )
         .route(
             "/status",
             get(move || {

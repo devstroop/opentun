@@ -1,7 +1,7 @@
 use crate::admin::AuditLog;
+use opentun_core::jwt::{verify_jwt, JwtClaims, JwtConfig, JwtError, JwtPolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tunneld_core::jwt::{verify_jwt, JwtClaims, JwtConfig, JwtError, JwtPolicy};
 
 // ---------------------------------------------------------------------------
 // Policy decision / context (existing)
@@ -564,7 +564,7 @@ pub fn parse_session_cookie(headers: &[(String, String)], name: &str) -> Option<
 }
 
 pub fn extract_session_cookie(headers: &[(String, String)]) -> Option<String> {
-    parse_session_cookie(headers, "tunneld_session")
+    parse_session_cookie(headers, "opentun_session")
 }
 
 // ---------------------------------------------------------------------------
@@ -792,7 +792,7 @@ impl PolicyEngine {
                         .oidc
                         .as_ref()
                         .and_then(|c| c.cookie_name.clone())
-                        .unwrap_or_else(|| "tunneld_session".into());
+                        .unwrap_or_else(|| "opentun_session".into());
                     parse_session_cookie(&ctx.headers, &name)
                         .or_else(|| extract_session_cookie(&ctx.headers))
                 });
@@ -842,7 +842,7 @@ impl PolicyEngine {
                         .oidc
                         .as_ref()
                         .and_then(|c| c.cookie_name.clone())
-                        .unwrap_or_else(|| "tunneld_session".into());
+                        .unwrap_or_else(|| "opentun_session".into());
                     if let Some(tok) = parse_session_cookie(&ctx.headers, &name)
                         .or_else(|| extract_session_cookie(&ctx.headers))
                     {
@@ -1010,7 +1010,7 @@ impl PolicyEngine {
     /// are replaced wholesale from the snapshot rather than mutated incrementally.
     /// Returns `true` when the snapshot was applied (or cleared) successfully,
     /// and `false` when deserialization failed and previous rules were retained.
-    pub fn consume_snapshot(&mut self, snapshot: &tunneld_proto::CompiledPolicy) -> bool {
+    pub fn consume_snapshot(&mut self, snapshot: &opentun_proto::CompiledPolicy) -> bool {
         // Apply whenever deserialization succeeds. An empty `rules` payload
         // (including a legitimately empty policy that revokes all rules) clears
         // the existing rule sets instead of being ignored.
@@ -1034,7 +1034,7 @@ impl PolicyEngine {
         true
     }
 
-    pub fn consume_edge_snapshot(&mut self, snapshot: &tunneld_proto::EdgeSnapshot) -> bool {
+    pub fn consume_edge_snapshot(&mut self, snapshot: &opentun_proto::EdgeSnapshot) -> bool {
         // `policy` and `compiled_policy` are aliases for the same bundle; apply
         // at most one of them so a stale/empty alias cannot clobber the
         // authoritative one. Prefer `policy` (the canonical field) when it

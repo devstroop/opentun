@@ -1,6 +1,6 @@
+use opentun_core::CoreError;
+use opentun_proto::ProtoError;
 use thiserror::Error;
-use tunneld_core::CoreError;
-use tunneld_proto::ProtoError;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -48,7 +48,7 @@ impl ClientError {
     }
 }
 
-pub type TunneldClientError = ClientError;
+pub type OpentunClientError = ClientError;
 
 pub trait Context<T> {
     fn context<C: Into<String>>(self, ctx: C) -> Result<T, ClientError>;

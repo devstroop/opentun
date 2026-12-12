@@ -6,18 +6,18 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
+#[cfg(feature = "dev-tls")]
+use opentun_core::tls::dev_server_config;
+use opentun_proto::framing::FrameCodec;
+use opentun_proto::{
+    self, BodyChunk, BodyEnd, Envelope, HttpRequestHead, HttpResponseHead, MessageKind,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
-#[cfg(feature = "dev-tls")]
-use tunneld_core::tls::dev_server_config;
-use tunneld_proto::framing::FrameCodec;
-use tunneld_proto::{
-    self, BodyChunk, BodyEnd, Envelope, HttpRequestHead, HttpResponseHead, MessageKind,
-};
 
 #[cfg(feature = "dev-tls")]
 #[allow(unreachable_code)]
@@ -68,9 +68,9 @@ async fn handle_request(
     req: Request<hyper::body::Incoming>,
 ) -> Result<Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let start = std::time::Instant::now();
-    let _guard = tunneld_core::metrics::http_requests_active_guard();
+    let _guard = opentun_core::metrics::http_requests_active_guard();
     let res = handle_request_inner(state, req).await;
-    tunneld_core::metrics::request_duration_seconds(start.elapsed().as_secs_f64());
+    opentun_core::metrics::request_duration_seconds(start.elapsed().as_secs_f64());
     res
 }
 
@@ -79,7 +79,7 @@ async fn handle_request_inner(
     mut req: Request<hyper::body::Incoming>,
 ) -> Result<Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let _bp_guard =
-        tunneld_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
+        opentun_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
     if !_bp_guard.acquired() {
         return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE));
     }
@@ -89,8 +89,8 @@ async fn handle_request_inner(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let host = tunneld_core::strip_port(&host_header).to_string();
-    if tunneld_proto::validation::validate_hostname(&host).is_err() {
+    let host = opentun_core::strip_port(&host_header).to_string();
+    if opentun_proto::validation::validate_hostname(&host).is_err() {
         return Ok(error_response(StatusCode::BAD_REQUEST));
     }
     // Reject new work when the edge is cordoned.
@@ -127,7 +127,7 @@ async fn handle_request_inner(
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "));
         let ok = provided
-            .map(|t| tunneld_core::auth::verify_secret_auto(t.as_bytes(), &expected))
+            .map(|t| opentun_core::auth::verify_secret_auto(t.as_bytes(), &expected))
             .unwrap_or(false);
         if !ok {
             return Ok(error_response(StatusCode::UNAUTHORIZED));
@@ -144,7 +144,7 @@ async fn handle_request_inner(
         .map(|s| s.to_string());
 
     // IdP JWT policy (if configured).
-    let mut jwt_claims: Option<tunneld_core::jwt::JwtClaims> = None;
+    let mut jwt_claims: Option<opentun_core::jwt::JwtClaims> = None;
     let mut state_policy_present = false;
     match state.jwt_policy.lock() {
         Ok(guard) => {
@@ -225,10 +225,10 @@ async fn handle_request_inner(
         if let Some(sec) = secret {
             let cookie_name = read_cookie_name(&state);
             let hdrs = headers_from_req(&req);
-            if let Some(tok) = tunneld_control::policy::parse_session_cookie(&hdrs, &cookie_name)
-                .or_else(|| tunneld_control::policy::extract_session_cookie(&hdrs))
+            if let Some(tok) = opentun_control::policy::parse_session_cookie(&hdrs, &cookie_name)
+                .or_else(|| opentun_control::policy::extract_session_cookie(&hdrs))
             {
-                if let Ok(c) = tunneld_control::policy::verify_session_cookie(&tok, &sec) {
+                if let Ok(c) = opentun_control::policy::verify_session_cookie(&tok, &sec) {
                     jwt_claims = Some(c);
                 }
             }
@@ -288,7 +288,7 @@ async fn handle_request_inner(
             .iter()
             .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
             .collect();
-        let ctx = tunneld_control::policy::PolicyContext {
+        let ctx = opentun_control::policy::PolicyContext {
             method: req.method().to_string(),
             host: host.clone(),
             path: req.uri().path().to_string(),
@@ -344,7 +344,7 @@ async fn handle_request_inner(
     let zero_copy = state
         .conn_capabilities
         .get(&tunnel_id)
-        .map(|c| *c.value() & tunneld_proto::ZERO_COPY != 0)
+        .map(|c| *c.value() & opentun_proto::ZERO_COPY != 0)
         .unwrap_or(false);
 
     let (stream, _) = match conn.open_bi().await {
@@ -359,29 +359,29 @@ async fn handle_request_inner(
         .iter()
         .filter(|(k, _)| {
             let name = k.as_str().to_ascii_lowercase();
-            !name.starts_with("x-tunneld-")
+            !name.starts_with("x-opentun-")
         })
         .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
         .collect();
     if let Some(c) = &jwt_claims {
         if let Some(sub) = &c.sub {
-            headers.push(("X-Tunneld-User".into(), sub.as_bytes().to_vec()));
+            headers.push(("X-Opentun-User".into(), sub.as_bytes().to_vec()));
         }
-        let email = tunneld_control::policy::RbacRule::claim_strings(c, "email");
+        let email = opentun_control::policy::RbacRule::claim_strings(c, "email");
         if let Some(e) = email.first() {
-            headers.push(("X-Tunneld-Email".into(), e.as_bytes().to_vec()));
+            headers.push(("X-Opentun-Email".into(), e.as_bytes().to_vec()));
         }
-        let roles = tunneld_control::policy::RbacRule::claim_strings(c, "roles");
+        let roles = opentun_control::policy::RbacRule::claim_strings(c, "roles");
         if !roles.is_empty() {
             headers.push((
-                "X-Tunneld-Roles".into(),
+                "X-Opentun-Roles".into(),
                 roles.join(",").as_bytes().to_vec(),
             ));
         }
-        let groups = tunneld_control::policy::RbacRule::claim_strings(c, "groups");
+        let groups = opentun_control::policy::RbacRule::claim_strings(c, "groups");
         if !groups.is_empty() {
             headers.push((
-                "X-Tunneld-Groups".into(),
+                "X-Opentun-Groups".into(),
                 groups.join(",").as_bytes().to_vec(),
             ));
         }
@@ -451,9 +451,9 @@ async fn handle_request_inner(
         if let Ok(Some(Ok(b))) =
             tokio::time::timeout(std::time::Duration::from_secs(30), framed.next()).await
         {
-            if let Ok(env) = tunneld_proto::decode::<Envelope>(&b) {
+            if let Ok(env) = opentun_proto::decode::<Envelope>(&b) {
                 if env.kind == MessageKind::HttpResponseHead {
-                    if let Ok(h) = tunneld_proto::decode::<HttpResponseHead>(&env.payload) {
+                    if let Ok(h) = opentun_proto::decode::<HttpResponseHead>(&env.payload) {
                         status = h.status;
                         if status == 101 {
                             is_upgrade = true;
@@ -536,7 +536,7 @@ async fn handle_request_inner(
                         break;
                     }
                 };
-            let env: Envelope = match tunneld_proto::decode(&bytes) {
+            let env: Envelope = match opentun_proto::decode(&bytes) {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(%e, "decode edge response envelope");
@@ -545,7 +545,7 @@ async fn handle_request_inner(
             };
             match env.kind {
                 MessageKind::HttpResponseHead => {
-                    let h: HttpResponseHead = match tunneld_proto::decode(&env.payload) {
+                    let h: HttpResponseHead = match opentun_proto::decode(&env.payload) {
                         Ok(x) => x,
                         Err(e) => {
                             tracing::warn!(%e, "decode response head");
@@ -565,7 +565,7 @@ async fn handle_request_inner(
                     }
                 }
                 MessageKind::BodyChunk => {
-                    let c: BodyChunk = match tunneld_proto::decode(&env.payload) {
+                    let c: BodyChunk = match opentun_proto::decode(&env.payload) {
                         Ok(x) => x,
                         Err(e) => {
                             tracing::warn!(%e, "decode body chunk");
@@ -655,7 +655,7 @@ fn read_cookie_name(state: &Arc<EdgeState>) -> String {
             }
         }
     }
-    "tunneld_session".to_string()
+    "opentun_session".to_string()
 }
 
 fn percent_encode(s: &str) -> String {
@@ -698,12 +698,12 @@ async fn handle_oidc_login(
     let disc = if let Some(d) = state.policy_engine.discovery.clone() {
         d
     } else if let Some(url) = cfg.discovery_endpoint() {
-        match tunneld_control::policy::OidcDiscovery::discover_url(&url).await {
+        match opentun_control::policy::OidcDiscovery::discover_url(&url).await {
             Ok(d) => d,
             Err(_) => {
                 // try issuer
                 if let Some(iss) = &cfg.issuer {
-                    match tunneld_control::policy::OidcDiscovery::discover(iss).await {
+                    match opentun_control::policy::OidcDiscovery::discover(iss).await {
                         Ok(d) => d,
                         Err(_) => return error_response(StatusCode::BAD_GATEWAY),
                     }
@@ -736,7 +736,7 @@ async fn handle_oidc_login(
         });
         g.insert(
             state_val.clone(),
-            tunneld_control::policy::OidcAuthRequest {
+            opentun_control::policy::OidcAuthRequest {
                 state: state_val.clone(),
                 nonce: nonce.clone(),
                 code_verifier: code_verifier.clone(),
@@ -823,11 +823,11 @@ async fn handle_oidc_callback(
 
     // discovery
     let disc = if let Some(url) = cfg.discovery_endpoint() {
-        match tunneld_control::policy::OidcDiscovery::discover_url(&url).await {
+        match opentun_control::policy::OidcDiscovery::discover_url(&url).await {
             Ok(d) => d,
             Err(_) => {
                 if let Some(iss) = &cfg.issuer {
-                    match tunneld_control::policy::OidcDiscovery::discover(iss).await {
+                    match opentun_control::policy::OidcDiscovery::discover(iss).await {
                         Ok(d) => d,
                         Err(_) => return error_response(StatusCode::BAD_GATEWAY),
                     }
@@ -874,7 +874,7 @@ async fn handle_oidc_callback(
     let nonce = auth_req.nonce.clone();
 
     // Verify ID token against provider JWKS / configured policy before issuing session.
-    let mut claims = tunneld_core::jwt::JwtClaims::default();
+    let mut claims = opentun_core::jwt::JwtClaims::default();
     let mut verified = false;
 
     if let Some(idt) = token_json.get("id_token").and_then(|v| v.as_str()) {
@@ -887,7 +887,7 @@ async fn handle_oidc_callback(
             match reqwest::get(&url).await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(text) = resp.text().await {
-                        if let Ok(c) = tunneld_core::jwt::verify_oidc_id_token(
+                        if let Ok(c) = opentun_core::jwt::verify_oidc_id_token(
                             idt,
                             &text,
                             issuer.as_deref(),
@@ -918,7 +918,7 @@ async fn handle_oidc_callback(
                 .or_else(|| state.policy_engine.jwt.clone());
             if let Some(jp) = jp {
                 if let Ok(c) =
-                    tunneld_core::jwt::verify_oidc_token_with_policy(idt, &jp, Some(&nonce))
+                    opentun_core::jwt::verify_oidc_token_with_policy(idt, &jp, Some(&nonce))
                 {
                     claims = c;
                     verified = true;
@@ -938,7 +938,7 @@ async fn handle_oidc_callback(
                 match reqwest::get(&url).await {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(text) = resp.text().await {
-                            if let Ok(c) = tunneld_core::jwt::verify_oidc_id_token(
+                            if let Ok(c) = opentun_core::jwt::verify_oidc_id_token(
                                 at,
                                 &text,
                                 issuer.as_deref(),
@@ -966,7 +966,7 @@ async fn handle_oidc_callback(
                     .and_then(|g| g.clone())
                     .or_else(|| state.policy_engine.jwt.clone());
                 if let Some(jp) = jp {
-                    if let Ok(c) = tunneld_core::jwt::verify_oidc_token_with_policy(at, &jp, None) {
+                    if let Ok(c) = opentun_core::jwt::verify_oidc_token_with_policy(at, &jp, None) {
                         claims = c;
                         verified = true;
                     }
@@ -982,7 +982,7 @@ async fn handle_oidc_callback(
     }
 
     let secret = read_secret(state).unwrap_or_default();
-    let cookie_val = tunneld_control::policy::sign_session_cookie(&claims, &secret);
+    let cookie_val = opentun_control::policy::sign_session_cookie(&claims, &secret);
     if cookie_val.is_empty() {
         tracing::error!("session token encoding failed");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1107,13 +1107,13 @@ fn url_decode(s: &str) -> String {
 
 async fn send_proto<T: serde::Serialize>(
     framed: &mut Framed<
-        Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+        Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
         FrameCodec,
     >,
     kind: MessageKind,
     value: &T,
 ) -> Result<(), ()> {
-    let payload = match tunneld_proto::encode(value) {
+    let payload = match opentun_proto::encode(value) {
         Ok(p) => p,
         Err(e) => {
             tracing::error!(%e, "encode protocol message");
@@ -1121,7 +1121,7 @@ async fn send_proto<T: serde::Serialize>(
         }
     };
     let env = Envelope::new(kind, payload);
-    let frame = match tunneld_proto::encode(&env) {
+    let frame = match opentun_proto::encode(&env) {
         Ok(b) => b,
         Err(e) => {
             tracing::error!(%e, "encode envelope");
@@ -1145,8 +1145,8 @@ fn error_response(
 }
 
 // Re-exports for convenience.
-pub use tunneld_control::policy::*;
-pub use tunneld_core::jwt::*;
+pub use opentun_control::policy::*;
+pub use opentun_core::jwt::*;
 
 async fn read_upgraded(
     upgraded: &mut hyper::upgrade::Upgraded,
@@ -1202,10 +1202,10 @@ async fn shutdown_upgraded(upgraded: &mut hyper::upgrade::Upgraded) -> std::io::
 
 async fn bridge_ws_edge(
     mut upgraded: hyper::upgrade::Upgraded,
-    framed: Framed<Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+    framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
 ) {
     use futures::StreamExt;
-    use tunneld_proto::{BodyChunk, BodyEnd, Envelope, MessageKind};
+    use opentun_proto::{BodyChunk, BodyEnd, Envelope, MessageKind};
     let (mut sink, mut stream) = framed.split();
     let mut buf = [0u8; 8192];
     loop {
@@ -1213,24 +1213,24 @@ async fn bridge_ws_edge(
             r = read_upgraded(&mut upgraded, &mut buf) => {
                 match r {
                     Ok(0) => {
-                        let payload = match tunneld_proto::encode(&BodyEnd { trailers: vec![] }) {
+                        let payload = match opentun_proto::encode(&BodyEnd { trailers: vec![] }) {
                             Ok(p) => p,
                             Err(_) => break,
                         };
                         let env = Envelope::new(MessageKind::BodyEnd, payload);
-                        if let Ok(frame) = tunneld_proto::encode(&env) {
+                        if let Ok(frame) = opentun_proto::encode(&env) {
                             let _ = sink.send(Bytes::from(frame)).await;
                         }
                         break;
                     }
                     Ok(n) => {
                         let chunk = BodyChunk { bytes: buf[..n].to_vec() };
-                        let payload = match tunneld_proto::encode(&chunk) {
+                        let payload = match opentun_proto::encode(&chunk) {
                             Ok(p) => p,
                             Err(_) => break,
                         };
                         let env = Envelope::new(MessageKind::BodyChunk, payload);
-                        if let Ok(frame) = tunneld_proto::encode(&env) {
+                        if let Ok(frame) = opentun_proto::encode(&env) {
                             if sink.send(Bytes::from(frame)).await.is_err() {
                                 break;
                             }
@@ -1242,9 +1242,9 @@ async fn bridge_ws_edge(
             msg = stream.next() => {
                 match msg {
                     Some(Ok(b)) => {
-                        if let Ok(env) = tunneld_proto::decode::<Envelope>(&b) {
+                        if let Ok(env) = opentun_proto::decode::<Envelope>(&b) {
                             if env.kind == MessageKind::BodyChunk {
-                                if let Ok(c) = tunneld_proto::decode::<BodyChunk>(&env.payload) {
+                                if let Ok(c) = opentun_proto::decode::<BodyChunk>(&env.payload) {
                                     if write_all_upgraded(&mut upgraded, &c.bytes).await.is_err() {
                                         break;
                                     }

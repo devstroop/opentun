@@ -24,6 +24,12 @@ pub use control_sync::ControlSyncClient;
 pub use error::*;
 pub use health::router as health_router;
 pub use mesh::*;
+#[cfg(feature = "acme")]
+pub use opentun_core::acme;
+pub use opentun_core::config::AcmeConfig;
+pub use opentun_core::config::TlsRoutingMode;
+pub use opentun_core::tls::parse_sni_from_client_hello;
+pub use opentun_proto::EdgeSnapshot;
 pub use registry::*;
 pub use router::is_passthrough_mode;
 pub use router::parse_sni;
@@ -36,12 +42,6 @@ pub use tcp_edge::handle_tls_passthrough;
 pub use tcp_edge::spawn_edge;
 pub use tcp_edge::spawn_edge_with_config;
 pub use tcp_edge::EdgeHandle;
-#[cfg(feature = "acme")]
-pub use tunneld_core::acme;
-pub use tunneld_core::config::AcmeConfig;
-pub use tunneld_core::config::TlsRoutingMode;
-pub use tunneld_core::tls::parse_sni_from_client_hello;
-pub use tunneld_proto::EdgeSnapshot;
 
 pub fn crate_name() -> &'static str {
     "edge"
@@ -53,6 +53,14 @@ pub type ActiveConnection = crate::registry::ActiveConn;
 
 use anyhow::Result;
 use bytes::Bytes;
+#[cfg(feature = "dev-tls")]
+use opentun_core::tls::dev_server_config;
+use opentun_proto::{
+    self, decode, decode_datagram, encode, encode_datagram, ClientOpen, ClientOpenAck, Envelope,
+    L3Packet, L3Register, L3RegisterAck, MessageKind, RegisterConnection,
+    RegisterConnectionResponse, RegisterDatagramSession, RegisterDatagramSessionResponse,
+    UnregisterDatagramSession,
+};
 use quinn::Connection;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,14 +70,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
-#[cfg(feature = "dev-tls")]
-use tunneld_core::tls::dev_server_config;
-use tunneld_proto::{
-    self, decode, decode_datagram, encode, encode_datagram, ClientOpen, ClientOpenAck, Envelope,
-    L3Packet, L3Register, L3RegisterAck, MessageKind, RegisterConnection,
-    RegisterConnectionResponse, RegisterDatagramSession, RegisterDatagramSessionResponse,
-    UnregisterDatagramSession,
-};
 
 const MAX_DATAGRAM: usize = 1200;
 
@@ -119,14 +119,14 @@ struct SessionTable {
 }
 
 fn _install_crypto() {
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
 }
 
 use std::sync::OnceLock;
-static EDGE_AUDIT_LOG: OnceLock<Arc<tunneld_control::admin::AuditLog>> = OnceLock::new();
-pub fn edge_audit_log() -> Arc<tunneld_control::admin::AuditLog> {
+static EDGE_AUDIT_LOG: OnceLock<Arc<opentun_control::admin::AuditLog>> = OnceLock::new();
+pub fn edge_audit_log() -> Arc<opentun_control::admin::AuditLog> {
     EDGE_AUDIT_LOG
-        .get_or_init(|| Arc::new(tunneld_control::admin::AuditLog::default()))
+        .get_or_init(|| Arc::new(opentun_control::admin::AuditLog::default()))
         .clone()
 }
 
@@ -220,7 +220,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
 pub async fn run(listen: SocketAddr) -> Result<()> {
     let _ = listen;
     Err(anyhow::anyhow!(
-        "dev-tls feature is required for tunneld_edge::run without configured certificates"
+        "dev-tls feature is required for opentun_edge::run without configured certificates"
     ))
 }
 
@@ -242,32 +242,32 @@ async fn handle_quic_conn(
                     Ok(f) => f,
                     Err(_) => continue,
                 };
-                let env: Envelope = match tunneld_proto::decode(&frame) {
+                let env: Envelope = match opentun_proto::decode(&frame) {
                     Ok(e) => e,
                     Err(_) => continue,
                 };
                 match env.kind {
                     MessageKind::RegisterConnection => {
                         // origin registration
-                        let reg: RegisterConnection = match tunneld_proto::decode(&env.payload) {
+                        let reg: RegisterConnection = match opentun_proto::decode(&env.payload) {
                             Ok(r) => r,
                             Err(_) => continue,
                         };
-                        if env.version < tunneld_proto::PROTOCOL_VERSION {
+                        if env.version < opentun_proto::PROTOCOL_VERSION {
                             warn!(
                                 version = env.version,
                                 "origin protocol version below edge minimum"
                             );
                             continue;
                         }
-                        if tunneld_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+                        if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
                             warn!(
                                 min = reg.min_protocol_version,
                                 "origin requires newer protocol than edge supports"
                             );
                             continue;
                         }
-                        if tunneld_proto::validation::Validate::validate(&reg).is_err() {
+                        if opentun_proto::validation::Validate::validate(&reg).is_err() {
                             warn!("origin registration rejected: invalid registration");
                             continue;
                         }
@@ -276,11 +276,11 @@ async fn handle_quic_conn(
                             location: "local".into(),
                             remotely_managed: false,
                             sync_config: true,
-                            capabilities: tunneld_proto::negotiate_capabilities(
+                            capabilities: opentun_proto::negotiate_capabilities(
                                 reg.capabilities,
-                                tunneld_proto::EDGE_CAPABILITIES,
+                                opentun_proto::EDGE_CAPABILITIES,
                             ),
-                            min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+                            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
                         };
                         let Ok(payload) = encode(&resp) else {
                             continue;
@@ -344,8 +344,8 @@ async fn handle_quic_conn(
                         continue;
                     }
                     MessageKind::SendLocalConfiguration => {
-                        if let Ok(slc) = tunneld_proto::decode::<
-                            tunneld_proto::SendLocalConfiguration,
+                        if let Ok(slc) = opentun_proto::decode::<
+                            opentun_proto::SendLocalConfiguration,
                         >(&env.payload)
                         {
                             // no admin registry in this path; log only
@@ -358,7 +358,7 @@ async fn handle_quic_conn(
                         continue;
                     }
                     MessageKind::L3Register => {
-                        let reg: L3Register = match tunneld_proto::decode(&env.payload) {
+                        let reg: L3Register = match opentun_proto::decode(&env.payload) {
                             Ok(r) => r,
                             Err(_) => {
                                 let _ = send.finish();
@@ -403,7 +403,7 @@ async fn handle_quic_conn(
                             let cid = conn.stable_id();
                             let mut routes = origin_routes.lock().await;
                             routes.retain(|(_, _, c)| c.stable_id() != cid);
-                            let net = tunneld_core::route::mask_address(ip, reg.prefix_len);
+                            let net = opentun_core::route::mask_address(ip, reg.prefix_len);
                             routes.push((net, reg.prefix_len, conn.clone()));
                         }
                         let ack = L3RegisterAck {
@@ -423,7 +423,7 @@ async fn handle_quic_conn(
                         continue;
                     }
                     MessageKind::ClientOpen => {
-                        let co: ClientOpen = match tunneld_proto::decode(&env.payload) {
+                        let co: ClientOpen = match opentun_proto::decode(&env.payload) {
                             Ok(c) => c,
                             Err(_) => continue,
                         };
@@ -619,9 +619,9 @@ async fn client_recv_loop_quic(
                                 if write_frame(&mut s, &bytes).await.is_ok() {
                                     if let Ok(frame) = read_frame(&mut r).await {
                                         if let Ok(resp_env) =
-                                            tunneld_proto::decode::<Envelope>(&frame)
+                                            opentun_proto::decode::<Envelope>(&frame)
                                         {
-                                            if let Ok(resp) = tunneld_proto::decode::<
+                                            if let Ok(resp) = opentun_proto::decode::<
                                                 RegisterDatagramSessionResponse,
                                             >(
                                                 &resp_env.payload
@@ -743,9 +743,9 @@ async fn handle_ws_conn(
     let mut handshake_ok = false;
     let cid = client_counter.fetch_add(1, Ordering::Relaxed);
     if let Some(Ok(Message::Binary(bin))) = read.next().await {
-        if let Ok(env) = tunneld_proto::decode::<Envelope>(&bin) {
+        if let Ok(env) = opentun_proto::decode::<Envelope>(&bin) {
             if env.kind == MessageKind::ClientOpen {
-                if let Ok(co) = tunneld_proto::decode::<ClientOpen>(&env.payload) {
+                if let Ok(co) = opentun_proto::decode::<ClientOpen>(&env.payload) {
                     let t = co.target.clone();
                     let resolved =
                         match tokio::task::spawn_blocking(move || resolve_target(&t)).await {
@@ -844,9 +844,9 @@ async fn handle_ws_conn(
                                 if write_frame(&mut s, &bytes).await.is_ok() {
                                     if let Ok(frame) = read_frame(&mut r).await {
                                         if let Ok(resp_env) =
-                                            tunneld_proto::decode::<Envelope>(&frame)
+                                            opentun_proto::decode::<Envelope>(&frame)
                                         {
-                                            if let Ok(resp) = tunneld_proto::decode::<
+                                            if let Ok(resp) = opentun_proto::decode::<
                                                 RegisterDatagramSessionResponse,
                                             >(
                                                 &resp_env.payload
@@ -1005,7 +1005,7 @@ async fn cleanup_client(
 
 fn drop_oversized() {
     warn!("dropped oversized datagram");
-    tunneld_core::metrics::datagram_drop("oversized");
+    opentun_core::metrics::datagram_drop("oversized");
 }
 
 fn resolve_target(target: &str) -> (IpAddr, u16) {
@@ -1106,19 +1106,19 @@ async fn write_frame(send: &mut quinn::SendStream, bytes: &[u8]) -> anyhow::Resu
 pub use error as errors;
 
 // Re-export core hardening primitives for convenience.
-pub use tunneld_core::backpressure;
-pub use tunneld_core::circuit_breaker;
-pub use tunneld_core::drain;
-pub use tunneld_core::reconnect;
+pub use opentun_core::backpressure;
+pub use opentun_core::circuit_breaker;
+pub use opentun_core::drain;
+pub use opentun_core::reconnect;
 
 fn parse_l3_destination(payload: &[u8]) -> Option<IpAddr> {
     // payload may be an encoded L3Packet or a raw IP packet.
     if let Ok(lp) = decode::<L3Packet>(payload) {
-        if let Ok(pkt) = tunneld_proto::packet::IpPacket::parse(&lp.bytes) {
+        if let Ok(pkt) = opentun_proto::packet::IpPacket::parse(&lp.bytes) {
             return Some(pkt.dst());
         }
     }
-    if let Ok(pkt) = tunneld_proto::packet::IpPacket::parse(payload) {
+    if let Ok(pkt) = opentun_proto::packet::IpPacket::parse(payload) {
         return Some(pkt.dst());
     }
     None
@@ -1134,7 +1134,7 @@ async fn select_origin_connection(
         // longest prefix match
         let mut best: Option<(u8, Connection)> = None;
         for (net, prefix, conn) in routes.iter() {
-            if tunneld_core::route::contains(*net, *prefix, dst) {
+            if opentun_core::route::contains(*net, *prefix, dst) {
                 match best {
                     Some((best_p, _)) if *prefix > best_p => {
                         best = Some((*prefix, conn.clone()));

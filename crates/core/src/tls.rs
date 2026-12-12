@@ -9,7 +9,7 @@ pub fn dev_client_config() -> Arc<ClientConfig> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerifier))
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"tunneld/1".to_vec()];
+    cfg.alpn_protocols = vec![b"opentun/1".to_vec()];
     Arc::new(cfg)
 }
 
@@ -73,7 +73,7 @@ pub fn dev_server_config() -> Arc<ServerConfig> {
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der.into())
         .unwrap();
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"tunneld/1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"opentun/1".to_vec()];
     Arc::new(cfg)
 }
 
@@ -82,7 +82,7 @@ pub fn dev_server_config() -> Arc<ServerConfig> {
 // ---------------------------------------------------------------------------
 
 fn post_quantum_enabled() -> bool {
-    std::env::var("TUNNELD_POST_QUANTUM")
+    std::env::var("OPENTUN_POST_QUANTUM")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
@@ -96,7 +96,7 @@ pub fn install_crypto() {
         tracing::warn!(
             requested_pq = requested,
             installed_pq = pq,
-            "TUNNELD_POST_QUANTUM changed after crypto provider selection; using previously selected setting"
+            "OPENTUN_POST_QUANTUM changed after crypto provider selection; using previously selected setting"
         );
     }
     if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
@@ -111,7 +111,7 @@ pub fn install_crypto() {
             tracing::warn!(
                 requested_pq = pq,
                 installed_pq = installed_pq,
-                "crypto provider already installed with a different post-quantum setting; TUNNELD_POST_QUANTUM ignored"
+                "crypto provider already installed with a different post-quantum setting; OPENTUN_POST_QUANTUM ignored"
             );
         }
         return;
@@ -171,7 +171,7 @@ pub fn client_config_with_ca(
     let mut cfg = ClientConfig::builder_with_protocol_versions(&versions)
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"tunneld/1".to_vec()];
+    cfg.alpn_protocols = vec![b"opentun/1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -187,7 +187,7 @@ pub fn client_config_pinned(
     let mut cfg = ClientConfig::builder_with_protocol_versions(&versions)
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"tunneld/1".to_vec()];
+    cfg.alpn_protocols = vec![b"opentun/1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -532,7 +532,7 @@ pub fn server_config_with_resolver(
     let mut cfg = ServerConfig::builder_with_protocol_versions(&versions)
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"tunneld/1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"opentun/1".to_vec()];
     Arc::new(cfg)
 }
 
@@ -784,7 +784,7 @@ pub fn client_config_with_client_cert(
         .with_root_certificates(roots)
         .with_client_auth_cert(cert_chain, key)
         .map_err(|e| anyhow::anyhow!("client auth cert: {e}"))?;
-    cfg.alpn_protocols = vec![b"tunneld/1".to_vec()];
+    cfg.alpn_protocols = vec![b"opentun/1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -818,7 +818,7 @@ pub fn client_config_with_cert_resolver(
     let mut cfg = ClientConfig::builder_with_protocol_versions(&versions)
         .with_root_certificates(roots)
         .with_client_cert_resolver(resolver);
-    cfg.alpn_protocols = vec![b"tunneld/1".to_vec()];
+    cfg.alpn_protocols = vec![b"opentun/1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -1022,7 +1022,7 @@ mod cert_reload_tests {
 
     #[test]
     fn reload_from_dir_loads_certs() {
-        let dir = std::env::temp_dir().join("tunneld-cert-reload-test");
+        let dir = std::env::temp_dir().join("opentun-cert-reload-test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

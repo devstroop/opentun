@@ -8,21 +8,21 @@
 - **IP Allocation & Split-Tunnel ACLs**: `ClientIpAllocator` allocates virtual IPs from a CIDR range; `split_tunnel_allowed(ip, includes, excludes)` enforces include/exclude CIDRs.
 - **Longest-Prefix Routing**: `route.rs` performs IPv4/IPv6 longest-prefix CIDR matching with multi-origin mesh route support.
 - **ICMP Handling**: `proto/src/packet.rs` parses and builds ICMP echo replies and TTL-exceeded packets without requiring raw sockets on unprivileged origins.
-- **Platform TUN (`tun.rs`)**: Linux `TUN` and macOS `utun` are implemented (gated by privilege checks / `TUNNELD_L3_ENABLED=1`); Windows `Wintun` is tracked in [#9](https://github.com/devstroop/tunneld/issues/9).
+- **Platform TUN (`tun.rs`)**: Linux `TUN` and macOS `utun` are implemented (gated by privilege checks / `OPENTUN_L3_ENABLED=1`); Windows `Wintun` is tracked in [#9](https://github.com/devstroop/opentun/issues/9).
 
 ```mermaid
 flowchart LR
   App["Private IP Traffic (10.x / fc00::)"] --> Tun["TunDevice (Linux TUN / macOS utun)"]
-  Tun --> Client["tunneld-client (split_tunnel_allowed)"]
-  Client -->|"datagram sid=0"| Edge["tunneld-edge (RouteTable longest-prefix)"]
-  Edge -->|"datagram sid=0"| Origin["tunneld-origin"]
+  Tun --> Client["opentun-client (split_tunnel_allowed)"]
+  Client -->|"datagram sid=0"| Edge["opentun-edge (RouteTable longest-prefix)"]
+  Edge -->|"datagram sid=0"| Origin["opentun-origin"]
   Origin --> Target["Private CIDR / ICMP Echo"]
 ```
 
 ## 2. Split-DNS & Ephemeral Quick Tunnels (`crates/core/src/{dns,quick_tunnel}.rs`)
 - **Split-DNS (`dns.rs`)**: `run_dns_proxy` intercepts DNS queries matching configured private domain suffixes and forwards others upstream.
-- **Quick Tunnels (`quick_tunnel.rs`, `tunneld-origin --url`)**: Generates ephemeral 16-byte tunnel IDs and public URLs without pre-provisioned credentials.
+- **Quick Tunnels (`quick_tunnel.rs`, `opentun-origin --url`)**: Generates ephemeral 16-byte tunnel IDs and public URLs without pre-provisioned credentials.
 
 ## Related Open Issues
-- [#9](https://github.com/devstroop/tunneld/issues/9) — Windows `Wintun` TUN support
-- [#25](https://github.com/devstroop/tunneld/issues/25) — Granular per-app `tunneld-client` target ACLs
+- [#9](https://github.com/devstroop/opentun/issues/9) — Windows `Wintun` TUN support
+- [#25](https://github.com/devstroop/opentun/issues/25) — Granular per-app `opentun-client` target ACLs

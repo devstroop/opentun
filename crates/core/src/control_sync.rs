@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use hmac::{Hmac, KeyInit, Mac};
+use opentun_proto::EdgeSnapshot;
 use sha2::Sha256;
-use tunneld_proto::EdgeSnapshot;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -53,7 +53,7 @@ fn canonical_bytes(s: &EdgeSnapshot) -> Result<Vec<u8>, ControlSyncError> {
     let mut copy = s.clone();
     copy.signature = Vec::new();
     copy.sig = Vec::new();
-    tunneld_proto::encode(&copy).map_err(|e| ControlSyncError::Serde(e.to_string()))
+    opentun_proto::encode(&copy).map_err(|e| ControlSyncError::Serde(e.to_string()))
 }
 
 pub fn sign_snapshot(snapshot: &EdgeSnapshot, key: &[u8]) -> ControlSyncResult<Vec<u8>> {
@@ -328,7 +328,7 @@ pub fn apply_edge_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tunneld_proto::EdgeSnapshot;
+    use opentun_proto::EdgeSnapshot;
 
     #[test]
     fn sign_verify_roundtrip() {

@@ -10,25 +10,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use quinn::crypto::rustls::QuicClientConfig;
-use tunneld_core::tls::dev_client_config;
-use tunneld_core::transport::http2::Http2Transport;
-use tunneld_core::transport::quic::QuinnBiStream;
-use tunneld_core::transport::quic::QuinnTransport;
-use tunneld_core::transport::yamux::YamuxTransport;
-use tunneld_core::transport::Transport;
-use tunneld_core::TunnelTransport;
-use tunneld_proto::{
+use opentun_core::tls::dev_client_config;
+use opentun_core::transport::http2::Http2Transport;
+use opentun_core::transport::quic::QuinnBiStream;
+use opentun_core::transport::quic::QuinnTransport;
+use opentun_core::transport::yamux::YamuxTransport;
+use opentun_core::transport::Transport;
+use opentun_core::TunnelTransport;
+use opentun_proto::{
     self, ConnectionOptions, Envelope, MessageKind, RegisterConnection, RegisterConnectionResponse,
     TunnelAuth,
 };
+use quinn::crypto::rustls::QuicClientConfig;
 
 use crate::ingress::IngressTable;
 use crate::management::{serve_management_with_shutdown, ManagementConfig};
 use crate::supervisor::{ConnTracker, OriginSupervisor, ReloadStatus};
 use crate::SharedIngress;
-use tunneld_core::config::{load_toml, shared_config, OriginConfig};
-use tunneld_core::shutdown::signal_token;
+use opentun_core::config::{load_toml, shared_config, OriginConfig};
+use opentun_core::shutdown::signal_token;
 use uuid::Uuid;
 
 #[derive(Parser, Debug)]
@@ -80,20 +80,20 @@ pub struct Args {
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let json_logs = args.log_json
         || args.log_format.eq_ignore_ascii_case("json")
-        || tunneld_core::tracing_init::json_from_env();
+        || opentun_core::tracing_init::json_from_env();
     let sample_rate = args
         .log_sample_rate
-        .or_else(tunneld_core::tracing_init::sample_rate_from_env);
-    tunneld_core::tracing_init::init_with_otlp(
+        .or_else(opentun_core::tracing_init::sample_rate_from_env);
+    opentun_core::tracing_init::init_with_otlp(
         json_logs,
         sample_rate,
         None,
         args.otlp_endpoint.as_deref(),
     );
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
     // metrics
-    if tunneld_core::metrics::install_prometheus().await.is_some() {
-        tunneld_core::metrics::record_build_info();
+    if opentun_core::metrics::install_prometheus().await.is_some() {
+        opentun_core::metrics::record_build_info();
     }
 
     let client_access_mode = args.dev_mode || args.service_token.is_some() || args.url.is_some();
@@ -141,7 +141,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         let (_prefer_quic, addr, server_name) = parse_target(&args.edge)?;
         tracing::info!(%addr, %server_name, "origin starting (fallback)");
 
-        let candidates = tunneld_core::transport::transport_order(&args.edge);
+        let candidates = opentun_core::transport::transport_order(&args.edge);
         type TransportFuture = std::pin::Pin<
             Box<dyn std::future::Future<Output = anyhow::Result<Box<dyn TunnelTransport>>> + Send>,
         >;
@@ -170,7 +170,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 | Transport::HTTP2
                 | Transport::Http
                 | Transport::Https => {
-                    let cfg = tunneld_core::tls::dev_http2_client_config();
+                    let cfg = opentun_core::tls::dev_http2_client_config();
                     let addr_h = addr;
                     let sn = server_name.clone();
                     futs.push(Box::pin(async move {
@@ -363,11 +363,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             num_previous_attempts: 0,
         },
         capabilities: 0,
-        min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
-    let reg_bytes = tunneld_proto::encode(&reg)?;
+    let reg_bytes = opentun_proto::encode(&reg)?;
     let env = Envelope::new(MessageKind::RegisterConnection, reg_bytes);
-    let bytes = tunneld_proto::encode(&env)?;
+    let bytes = opentun_proto::encode(&env)?;
     send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     send.write_all(&bytes).await?;
     send.flush().await?;
@@ -375,28 +375,28 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let mut buf = [0u8; 4];
     recv.read_exact(&mut buf).await?;
     let len = u32::from_be_bytes(buf) as usize;
-    if len > tunneld_proto::MAX_FRAME_SIZE {
+    if len > opentun_proto::MAX_FRAME_SIZE {
         anyhow::bail!("frame too large: {len}");
     }
     let mut payload = vec![0u8; len];
     recv.read_exact(&mut payload).await?;
-    let resp_env: Envelope = tunneld_proto::decode(&payload)?;
+    let resp_env: Envelope = opentun_proto::decode(&payload)?;
     if resp_env.kind == MessageKind::Error {
-        let msg = match tunneld_proto::decode::<tunneld_proto::ProtoErrorPayload>(&resp_env.payload)
+        let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload)
         {
             Ok(p) => p.message,
             Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
         };
         anyhow::bail!("edge registration failed: {}", msg);
     }
-    if resp_env.version < tunneld_proto::PROTOCOL_VERSION {
+    if resp_env.version < opentun_proto::PROTOCOL_VERSION {
         anyhow::bail!("edge protocol version below origin minimum");
     }
-    let resp: RegisterConnectionResponse = tunneld_proto::decode(&resp_env.payload)?;
-    if tunneld_proto::PROTOCOL_VERSION < resp.min_protocol_version {
+    let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)?;
+    if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
         anyhow::bail!("edge requires newer protocol than origin supports");
     }
-    if tunneld_proto::validation::Validate::validate(&resp).is_err() {
+    if opentun_proto::validation::Validate::validate(&resp).is_err() {
         anyhow::bail!("invalid registration response");
     }
     tracing::info!(?resp, "registered");
@@ -562,13 +562,13 @@ async fn register_transport(transport: &dyn TunnelTransport) -> anyhow::Result<(
             num_previous_attempts: 0,
         },
         capabilities: 0,
-        min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
     let env = Envelope::new(
         MessageKind::RegisterConnection,
-        tunneld_proto::encode(&reg)?,
+        opentun_proto::encode(&reg)?,
     );
-    let bytes = tunneld_proto::encode(&env)?;
+    let bytes = opentun_proto::encode(&env)?;
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
         send.write_all(&bytes).await?;
@@ -591,24 +591,24 @@ async fn register_transport(transport: &dyn TunnelTransport) -> anyhow::Result<(
         recv.read_exact(&mut payload),
     )
     .await??;
-    let resp_env: Envelope = tunneld_proto::decode(&payload)?;
+    let resp_env: Envelope = opentun_proto::decode(&payload)?;
     // Surface auth/registration errors from older edges before version gating.
     if resp_env.kind == MessageKind::Error {
-        let msg = match tunneld_proto::decode::<tunneld_proto::ProtoErrorPayload>(&resp_env.payload)
+        let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload)
         {
             Ok(p) => p.message,
             Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
         };
         anyhow::bail!("edge registration failed: {}", msg);
     }
-    if resp_env.version < tunneld_proto::PROTOCOL_VERSION {
+    if resp_env.version < opentun_proto::PROTOCOL_VERSION {
         anyhow::bail!("edge protocol version below origin minimum");
     }
-    let resp: RegisterConnectionResponse = tunneld_proto::decode(&resp_env.payload)?;
-    if tunneld_proto::PROTOCOL_VERSION < resp.min_protocol_version {
+    let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)?;
+    if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
         anyhow::bail!("edge requires newer protocol than origin supports");
     }
-    if tunneld_proto::validation::Validate::validate(&resp).is_err() {
+    if opentun_proto::validation::Validate::validate(&resp).is_err() {
         anyhow::bail!("invalid registration response");
     }
     Ok(())
@@ -686,7 +686,7 @@ pub async fn run_binary(args: Args) -> anyhow::Result<()> {
 }
 
 fn is_fallback_scheme(s: &str) -> bool {
-    tunneld_core::is_fallback_scheme(s)
+    opentun_core::is_fallback_scheme(s)
 }
 
 #[cfg(test)]
@@ -706,9 +706,9 @@ mod tests {
 
     #[test]
     fn scheme_fallback_includes_http2() {
-        assert!(tunneld_core::is_fallback_scheme("http2://127.0.0.1:4433"));
-        assert!(tunneld_core::is_fallback_scheme("h2://127.0.0.1:4433"));
-        assert!(!tunneld_core::is_fallback_scheme("quic://127.0.0.1:4433"));
+        assert!(opentun_core::is_fallback_scheme("http2://127.0.0.1:4433"));
+        assert!(opentun_core::is_fallback_scheme("h2://127.0.0.1:4433"));
+        assert!(!opentun_core::is_fallback_scheme("quic://127.0.0.1:4433"));
         assert!(is_fallback_scheme("http2://127.0.0.1:4433"));
         assert!(is_fallback_scheme("h2://127.0.0.1:4433"));
         assert!(!is_fallback_scheme("quic://127.0.0.1:4433"));

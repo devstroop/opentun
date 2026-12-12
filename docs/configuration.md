@@ -1,9 +1,9 @@
 # Configuration reference
 
-tunneld uses TOML configuration files. Each binary also accepts CLI flags that
+opentun uses TOML configuration files. Each binary also accepts CLI flags that
 override or supplement the file (see each binary's `--help`).
 
-## Origin (`tunneld-origin`)
+## Origin (`opentun-origin`)
 
 File example: `examples/origin.toml`. Schema (`OriginConfig`):
 
@@ -19,7 +19,7 @@ File example: `examples/origin.toml`. Schema (`OriginConfig`):
 | `remotely_managed` | bool | `false` | Whether config is remotely managed. |
 | `local_target` | string | `null` | Local target for client-access bridge mode. |
 | `route` | string | `null` | Route label registered with the edge. |
-| `l3_enabled` | bool | `false` | Reserved for L3 activation. Runtime gate `TUNNELD_L3_ENABLED=1` still required. |
+| `l3_enabled` | bool | `false` | Reserved for L3 activation. Runtime gate `OPENTUN_L3_ENABLED=1` still required. |
 | `l3_cidr` | string | `null` | CIDR for the L3 interface. |
 | `l3_mtu` | integer (u16) | `null` | MTU for the L3 interface. |
 | `dev_mode` | bool | `false` | Disable auth (loopback only). |
@@ -37,7 +37,7 @@ CLI flags (origin): `--edge`, `--config`, `--account-tag`, `--tunnel-secret`,
 `--management-diagnostics`, `--management-token`,
 `--cert`, `--key`, `--certs-dir`, `--ca`, `--pinned-cert`, `--tls-min`.
 
-## Edge (`tunneld-edge`)
+## Edge (`opentun-edge`)
 
 File example: `examples/edge.toml`. Schema (`EdgeConfig`):
 
@@ -73,7 +73,7 @@ CLI flags (edge): `--listen`, `--config`, `--service-token`,
 `--max-connections`, `--dev-mode`, `--admin-listen`, `--admin-token`,
 `--cert`, `--key`, `--certs-dir`, `--ca`, `--pinned-cert`, `--tls-min`.
 
-## Client (`tunneld-client`)
+## Client (`opentun-client`)
 
 File example: `examples/client.toml`. Schema (`ClientConfig`):
 
@@ -105,15 +105,15 @@ CLI flags (client): `--config`, `--edge`, `--service-token`,
 
 | Variable | Effect |
 |---|---|
-| `TUNNELD_L3_ENABLED=1` | Activate L3/TUN forwarding at runtime. |
-| `TUNNELD_L3_IFACE` | TUN interface name (default `tun-tunneld`). |
-| `TUNNELD_L3_IP` | TUN IP address (origin default `10.0.0.1`, client default `10.0.0.2`). |
-| `TUNNELD_PRIVILEGED_E2E=1` | Enable privileged TUN integration tests. |
-| `TUNNELD_POST_QUANTUM=1` | Use post-quantum crypto provider. |
-| `TUNNELD_TUNNEL_SECRET` | Hashed into edge service token at startup. |
-| `TUNNELD_ACCESS_TOKEN` | Hashed into edge access token at startup. |
-| `TUNNELD_ACCESS_TOKEN_HASH` | Pre-hashed edge access token. |
-| `RUST_LOG` | Tracing filter (e.g. `info`, `tunneld_edge=debug`). |
+| `OPENTUN_L3_ENABLED=1` | Activate L3/TUN forwarding at runtime. |
+| `OPENTUN_L3_IFACE` | TUN interface name (default `tun-opentun`). |
+| `OPENTUN_L3_IP` | TUN IP address (origin default `10.0.0.1`, client default `10.0.0.2`). |
+| `OPENTUN_PRIVILEGED_E2E=1` | Enable privileged TUN integration tests. |
+| `OPENTUN_POST_QUANTUM=1` | Use post-quantum crypto provider. |
+| `OPENTUN_TUNNEL_SECRET` | Hashed into edge service token at startup. |
+| `OPENTUN_ACCESS_TOKEN` | Hashed into edge access token at startup. |
+| `OPENTUN_ACCESS_TOKEN_HASH` | Pre-hashed edge access token. |
+| `RUST_LOG` | Tracing filter (e.g. `info`, `opentun_edge=debug`). |
 
 ## Hot reload
 

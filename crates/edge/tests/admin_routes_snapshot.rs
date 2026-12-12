@@ -2,7 +2,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::time::{sleep, Duration};
 
-use tunneld_control::admin::{build_admin_router, AdminState, Registry};
+use opentun_control::admin::{build_admin_router, AdminState, Registry};
 
 fn make_state() -> Arc<AdminState> {
     Arc::new(AdminState {
@@ -10,11 +10,11 @@ fn make_state() -> Arc<AdminState> {
         registry: Registry::new(),
         metrics_handle: None,
         loopback: true,
-        rate_limiter: Arc::new(tunneld_core::auth::RateLimiter::new(
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
             1000,
             Duration::from_secs(60),
         )),
-        audit_log: Arc::new(tunneld_control::admin::AuditLog::default()),
+        audit_log: Arc::new(opentun_control::admin::AuditLog::default()),
         edge_state: None,
     })
 }

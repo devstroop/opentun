@@ -1,4 +1,4 @@
-//! Wire protocol types and framing for tunneld.
+//! Wire protocol types and framing for opentun.
 //!
 //! All messages are serialized with `postcard` and framed with a
 //! length-delimited codec (see [`framing`]).

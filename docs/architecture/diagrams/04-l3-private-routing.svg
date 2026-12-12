@@ -166,7 +166,7 @@
           <text font-family="Inter" font-size="28" font-weight="700" fill="#F8FAFC" xml:space="preserve"><tspan x="0" y="27.19">04. L3 Private Routing, ICMP &amp; Mesh Access</tspan></text>
         </g>
         <g transform="translate(0, 40)">
-          <text font-family="Inter" font-size="14" fill="#94A3B8" xml:space="preserve"><tspan x="0" y="13.59">Zero-trust private network access (tunneld v2 L3/TUN vs cloudflared WARP + packet_router + ipaccess + flow)</tspan></text>
+          <text font-family="Inter" font-size="14" fill="#94A3B8" xml:space="preserve"><tspan x="0" y="13.59">Zero-trust private network access (opentun v2 L3/TUN vs cloudflared WARP + packet_router + ipaccess + flow)</tspan></text>
         </g>
       </g>
       <g transform="translate(1860, 42.5)">
@@ -193,7 +193,7 @@
         <text font-family="Inter" font-size="16" font-weight="700" fill="#1E3A8A" xml:space="preserve"><tspan x="0" y="15.32">1. Client TUN &amp; L3 Encapsulation</tspan></text>
       </g>
       <g transform="translate(24, 44)">
-        <text font-family="Inter" font-size="12" fill="#3B82F6" xml:space="preserve"><tspan x="0" y="11.87">tunneld-client + tunneld-core (tun.rs, l3.rs)</tspan></text>
+        <text font-family="Inter" font-size="12" fill="#3B82F6" xml:space="preserve"><tspan x="0" y="11.87">opentun-client + opentun-core (tun.rs, l3.rs)</tspan></text>
       </g>
       <g transform="translate(24, 84)">
         <rect width="452" height="129" rx="12" ry="12" fill="#FFFFFF"/>
@@ -202,7 +202,7 @@
           <text font-family="Inter" font-size="15" font-weight="700" fill="#1E40AF" xml:space="preserve"><tspan x="0" y="14.46">Virtual TUN Interface</tspan></text>
         </g>
         <g transform="translate(18, 44)">
-          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">• Activated when TUNNELD_L3_ENABLED=1 (&amp; privileges permit)</tspan></text>
+          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">• Activated when OPENTUN_L3_ENABLED=1 (&amp; privileges permit)</tspan></text>
         </g>
         <g transform="translate(18, 69)">
           <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">• Captures raw IPv4/IPv6 + ICMP packets destined for private CIDRs</tspan></text>
@@ -281,7 +281,7 @@
         <text font-family="Inter" font-size="16" font-weight="700" fill="#92400E" xml:space="preserve"><tspan x="0" y="15.32">3. Origin L3 Injection &amp; Private Networks</tspan></text>
       </g>
       <g transform="translate(24, 44)">
-        <text font-family="Inter" font-size="12" fill="#D97706" xml:space="preserve"><tspan x="0" y="11.87">tunneld-origin + cloudflared/ingress/icmp_* pattern</tspan></text>
+        <text font-family="Inter" font-size="12" fill="#D97706" xml:space="preserve"><tspan x="0" y="11.87">opentun-origin + cloudflared/ingress/icmp_* pattern</tspan></text>
       </g>
       <g transform="translate(24, 84)">
         <rect width="656" height="146" rx="12" ry="12" fill="#FFFFFF"/>
@@ -323,7 +323,7 @@
           <text font-family="Inter" font-size="14" font-weight="700" fill="#0F172A" xml:space="preserve"><tspan x="0" y="13.59">L3 vs L4 Access Mode</tspan></text>
         </g>
         <g transform="translate(16, 41)">
-          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">L4 (tunneld-client TCP/SOCKS5) requires per-app proxy configuration. L3 (TUN + sid=0) acts like Cloudflare WARP: any app can reach private IPs transparently without proxy settings.</tspan></text>
+          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">L4 (opentun-client TCP/SOCKS5) requires per-app proxy configuration. L3 (TUN + sid=0) acts like Cloudflare WARP: any app can reach private IPs transparently without proxy settings.</tspan></text>
         </g>
       </g>
       <g transform="translate(1124, 24)">
@@ -333,7 +333,7 @@
           <text font-family="Inter" font-size="14" font-weight="700" fill="#3730A3" xml:space="preserve"><tspan x="0" y="13.59">Privileged vs Unprivileged Execution</tspan></text>
         </g>
         <g transform="translate(16, 41)">
-          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">TUN creation requires root/CAP_NET_ADMIN (gated by TUNNELD_L3_ENABLED=1). Following cloudflared&apos;s packet_router + origin_icmp_proxy lets Origin forward TCP/UDP/ICMP </tspan><tspan x="0" y="29.87">without needing TUN privileges.</tspan></text>
+          <text font-family="Inter" font-size="12" fill="#334155" xml:space="preserve"><tspan x="0" y="12.87">TUN creation requires root/CAP_NET_ADMIN (gated by OPENTUN_L3_ENABLED=1). Following cloudflared&apos;s packet_router + origin_icmp_proxy lets Origin forward TCP/UDP/ICMP </tspan><tspan x="0" y="29.87">without needing TUN privileges.</tspan></text>
         </g>
       </g>
     </g>
@@ -458,7 +458,7 @@
     <g transform="translate(48, 540)" filter="url(#fx25)">
       <rect width="240" height="264" fill="#B3F4EF"/>
       <g transform="translate(20, 20)">
-        <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="0" y="17.82">Today Edge broadcasts </tspan><tspan x="0" y="41.82">sid=0 L3 packets. Adding </tspan><tspan x="0" y="65.82">CIDR longest-prefix </tspan><tspan x="0" y="89.82">lookup (route.rs) + </tspan><tspan x="0" y="113.82">ipaccess ACLs + MTU </tspan><tspan x="0" y="137.82">probing turns tunneld into </tspan><tspan x="0" y="161.82">a multi-tenant Zero-Trust </tspan><tspan x="0" y="185.82">mesh.</tspan></text>
+        <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="0" y="17.82">Today Edge broadcasts </tspan><tspan x="0" y="41.82">sid=0 L3 packets. Adding </tspan><tspan x="0" y="65.82">CIDR longest-prefix </tspan><tspan x="0" y="89.82">lookup (route.rs) + </tspan><tspan x="0" y="113.82">ipaccess ACLs + MTU </tspan><tspan x="0" y="137.82">probing turns opentun into </tspan><tspan x="0" y="161.82">a multi-tenant Zero-Trust </tspan><tspan x="0" y="185.82">mesh.</tspan></text>
       </g>
       <g transform="translate(20, 228)">
         <text font-family="Inter" font-size="12" font-weight="500" fill="#000000" fill-opacity="0.5" letter-spacing="-0.13" xml:space="preserve"><tspan x="0" y="12.37">Architecture Direction</tspan></text>
@@ -618,7 +618,7 @@
         <path d="M30.4 0L154.6 0C171.39 0 185 13.61 185 30.4L185 45.6C185 62.39 171.39 76 154.6 76L30.4 76C13.61 76 0 62.39 0 45.6L0 30.4C0 13.61 13.61 0 30.4 0Z" fill="#FFFFFF"/>
         <path d="M30.4 0L154.6 0C171.39 0 185 13.61 185 30.4L185 45.6C185 62.39 171.39 76 154.6 76L30.4 76C13.61 76 0 62.39 0 45.6L0 30.4C0 13.61 13.61 0 30.4 0Z" fill="none" stroke="#6366F1" stroke-width="4" stroke-dasharray="5 4" clip-path="url(#clip32)"/>
         <g transform="translate(8, 14)">
-          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="33.39" y="17.82">tunneld origin</tspan><tspan x="43.22" y="41.82">--url :3000</tspan></text>
+          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="33.39" y="17.82">opentun origin</tspan><tspan x="43.22" y="41.82">--url :3000</tspan></text>
         </g>
       </g>
       <g transform="translate(255, 80)">
@@ -632,7 +632,7 @@
         <path d="M30.4 0L154.6 0C171.39 0 185 13.61 185 30.4L185 45.6C185 62.39 171.39 76 154.6 76L30.4 76C13.61 76 0 62.39 0 45.6L0 30.4C0 13.61 13.61 0 30.4 0Z" fill="#FFFFFF"/>
         <path d="M30.4 0L154.6 0C171.39 0 185 13.61 185 30.4L185 45.6C185 62.39 171.39 76 154.6 76L30.4 76C13.61 76 0 62.39 0 45.6L0 30.4C0 13.61 13.61 0 30.4 0Z" fill="none" stroke="#6366F1" stroke-width="4" stroke-dasharray="5 4" clip-path="url(#clip34)"/>
         <g transform="translate(8, 14)">
-          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="28.91" y="17.82">Public Random</tspan><tspan x="23.14" y="41.82">*.try.tunneld.dev</tspan></text>
+          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="28.91" y="17.82">Public Random</tspan><tspan x="23.14" y="41.82">*.try.opentun.dev</tspan></text>
         </g>
       </g>
       <g transform="translate(209.5, 118)">
@@ -685,7 +685,7 @@
         <path d="M32 0L622 0C639.67 0 654 14.33 654 32L654 48C654 65.67 639.67 80 622 80L32 80C14.33 80 0 65.67 0 48L0 32C0 14.33 14.33 0 32 0Z" fill="#D1FAE5"/>
         <path d="M32 0L622 0C639.67 0 654 14.33 654 32L654 48C654 65.67 639.67 80 622 80L32 80C14.33 80 0 65.67 0 48L0 32C0 14.33 14.33 0 32 0Z" fill="none" stroke="#059669" stroke-width="3" clip-path="url(#clip39)"/>
         <g transform="translate(16, 16)">
-          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="2.07" y="17.82">Privileged L3 E2E Gate: TUNNELD_L3_ENABLED=1 + TUNNELD_PRIVILEGED_E2E=1 </tspan><tspan x="245.45" y="41.82">(l3_integration.rs)</tspan></text>
+          <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="2.07" y="17.82">Privileged L3 E2E Gate: OPENTUN_L3_ENABLED=1 + OPENTUN_PRIVILEGED_E2E=1 </tspan><tspan x="245.45" y="41.82">(l3_integration.rs)</tspan></text>
         </g>
       </g>
       <g transform="translate(214.5, 126)">

@@ -19,7 +19,7 @@ fn origin_connects_via_tcp_fallback() {
     let listen = format!("127.0.0.1:{}", port);
     let addr: SocketAddr = listen.parse().unwrap();
 
-    let mut edge = Command::new(bin("tunneld-edge"))
+    let mut edge = Command::new(bin("opentun-edge"))
         .args([
             "--listen",
             &listen,
@@ -44,7 +44,7 @@ fn origin_connects_via_tcp_fallback() {
         sleep(Duration::from_millis(100));
     }
 
-    let origin_bin = bin("tunneld-origin");
+    let origin_bin = bin("opentun-origin");
     let mut origin = Command::new(&origin_bin)
         .args([
             "--edge",

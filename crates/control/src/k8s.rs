@@ -1,10 +1,10 @@
-//! Minimal Kubernetes Ingress controller slice for tunneld.
+//! Minimal Kubernetes Ingress controller slice for opentun.
 //!
 //! Watches (polls) `Ingress` resources in a namespace/all namespaces and syncs
 //! their hostnames to tunnel-id mappings into an [`crate::registry::ControlState`].
 //!
 //! Tunnel id is resolved from an Ingress annotation (default
-//! `tunneld.io/tunnel-id`, value is a 32-char hex string encoding 16 bytes).
+//! `opentun.io/tunnel-id`, value is a 32-char hex string encoding 16 bytes).
 
 use crate::ControlState;
 use k8s_openapi::api::networking::v1::Ingress;
@@ -20,7 +20,7 @@ use tokio::time;
 use tracing::{info, warn};
 
 /// Default annotation carrying the tunnel id (32 hex chars).
-pub const DEFAULT_TUNNEL_ID_ANNOTATION: &str = "tunneld.io/tunnel-id";
+pub const DEFAULT_TUNNEL_ID_ANNOTATION: &str = "opentun.io/tunnel-id";
 
 /// Configuration for the Kubernetes ingress controller.
 #[derive(Clone, Debug)]
@@ -633,8 +633,8 @@ pub fn tunnel_id_from_ingress(ing: &Ingress, annotation: &str) -> Option<[u8; 16
     for key in [
         annotation,
         DEFAULT_TUNNEL_ID_ANNOTATION,
-        "tunneld.io/tunnel",
-        "tunneld.io/tunnel-id",
+        "opentun.io/tunnel",
+        "opentun.io/tunnel-id",
     ] {
         if let Some(v) = ann.get(key) {
             if let Some(id) = parse_tunnel_id(v) {
@@ -885,9 +885,9 @@ mod tests {
     #[test]
     fn ingress_class_filter() {
         let mut ing = mk_ingress(&["x.example.com"], Some("0123456789abcdef0123456789abcdef"));
-        ing.spec.as_mut().unwrap().ingress_class_name = Some("tunneld".into());
+        ing.spec.as_mut().unwrap().ingress_class_name = Some("opentun".into());
         let cfg = K8sConfig {
-            ingress_class: Some("tunneld".into()),
+            ingress_class: Some("opentun".into()),
             ..Default::default()
         };
         assert!(ingress_class_matches(&ing, &cfg));
@@ -1144,7 +1144,7 @@ mod push_tests {
 
     #[tokio::test]
     async fn push_mappings_success() {
-        tunneld_core::tls::install_crypto();
+        opentun_core::tls::install_crypto();
         #[derive(Clone, Default)]
         struct Captured(Arc<Mutex<Option<serde_json::Value>>>);
         async fn handler(

@@ -1,32 +1,32 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: tunneld-edge
-  namespace: tunneld
+  name: opentun-edge
+  namespace: opentun
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: tunneld-edge
+      app: opentun-edge
   template:
     metadata:
       labels:
-        app: tunneld-edge
+        app: opentun-edge
     spec:
-      serviceAccountName: tunneld-k8s-controller
+      serviceAccountName: opentun-k8s-controller
       containers:
         - name: edge
-          image: tunneld-edge:latest
+          image: opentun-edge:latest
           args:
             - "--listen"
             - "0.0.0.0:4433"
             - "--config"
-            - "/etc/tunneld/edge.toml"
+            - "/etc/opentun/edge.toml"
           env:
-            - name: TUNNELD_TUNNEL_SECRET
+            - name: OPENTUN_TUNNEL_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: tunneld-secrets
+                  name: opentun-secrets
                   key: tunnel-secret
           ports:
             - containerPort: 4433
@@ -35,13 +35,13 @@ spec:
               protocol: UDP
           volumeMounts:
             - name: config
-              mountPath: /etc/tunneld
+              mountPath: /etc/opentun
         - name: k8s-controller
-          image: tunneld-k8s:latest
+          image: opentun-k8s:latest
           args:
             - "--poll-seconds"
             - "30"
       volumes:
         - name: config
           configMap:
-            name: tunneld-edge-config
+            name: opentun-edge-config

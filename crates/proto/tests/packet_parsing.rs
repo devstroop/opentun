@@ -1,5 +1,5 @@
+use opentun_proto::packet::*;
 use std::net::IpAddr;
-use tunneld_proto::packet::*;
 
 #[test]
 fn parse_ipv4_icmp_echo() {
@@ -93,7 +93,7 @@ fn ttl_decrement_and_exceed() {
 
 #[test]
 fn l3_wire_roundtrip() {
-    use tunneld_proto::{decode, encode, L3Packet, L3Register, L3RegisterAck};
+    use opentun_proto::{decode, encode, L3Packet, L3Register, L3RegisterAck};
     let reg = L3Register {
         client_ip: vec![10, 0, 0, 5],
         prefix_len: 24,

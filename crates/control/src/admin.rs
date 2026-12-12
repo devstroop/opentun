@@ -1,4 +1,4 @@
-//! Admin REST + WebSocket API + metrics for tunneld-control.
+//! Admin REST + WebSocket API + metrics for opentun-control.
 
 pub use crate::ControlState;
 // Re-export policy helpers.
@@ -6,7 +6,7 @@ pub use crate::policy;
 pub use crate::policy::*;
 
 pub type EdgeConnectionMap =
-    Arc<dashmap::DashMap<[u8; 16], Arc<dyn tunneld_core::TunnelTransport + Send + Sync>>>;
+    Arc<dashmap::DashMap<[u8; 16], Arc<dyn opentun_core::TunnelTransport + Send + Sync>>>;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query};
@@ -110,7 +110,7 @@ pub struct Registry {
     pub edge_registry: Option<Arc<dyn UnifiedEdgeRegistry>>,
     /// Last received local configuration per tunnel.
     pub local_configurations: Arc<
-        std::sync::Mutex<std::collections::HashMap<String, tunneld_proto::SendLocalConfiguration>>,
+        std::sync::Mutex<std::collections::HashMap<String, opentun_proto::SendLocalConfiguration>>,
     >,
 }
 
@@ -139,8 +139,8 @@ impl Registry {
         g.entry(key.clone()).or_default().push(conn);
         drop(g);
         // Total counter via delta; gauge reconciled from authoritative count.
-        tunneld_core::metrics::connections_inc();
-        tunneld_core::metrics::connections_active(self.connection_count());
+        opentun_core::metrics::connections_inc();
+        opentun_core::metrics::connections_active(self.connection_count());
     }
     pub fn register_connection(&self, tunnel_id: [u8; 16], conn: ConnectionInfo) {
         self.register(tunnel_id, conn);
@@ -172,8 +172,8 @@ impl Registry {
         }
         drop(g);
         // Gauge reconciled from authoritative count; dec kept for total/delta callers.
-        tunneld_core::metrics::connections_dec();
-        tunneld_core::metrics::connections_active(self.connection_count());
+        opentun_core::metrics::connections_dec();
+        opentun_core::metrics::connections_active(self.connection_count());
     }
 
     pub fn snapshot(&self) -> Vec<TunnelStatus> {
@@ -451,7 +451,7 @@ impl Registry {
     pub fn store_local_configuration(
         &self,
         tunnel_id: [u8; 16],
-        cfg: tunneld_proto::SendLocalConfiguration,
+        cfg: opentun_proto::SendLocalConfiguration,
     ) {
         let key = hex_encode(&tunnel_id);
         let mut g = match self.local_configurations.lock() {
@@ -479,7 +479,7 @@ impl Registry {
     pub fn local_configuration(
         &self,
         tunnel_id: [u8; 16],
-    ) -> Option<tunneld_proto::SendLocalConfiguration> {
+    ) -> Option<opentun_proto::SendLocalConfiguration> {
         let key = hex_encode(&tunnel_id);
         let g = match self.local_configurations.lock() {
             Ok(g) => g,
@@ -493,7 +493,7 @@ impl Registry {
 
     pub fn local_configurations(
         &self,
-    ) -> std::collections::HashMap<String, tunneld_proto::SendLocalConfiguration> {
+    ) -> std::collections::HashMap<String, opentun_proto::SendLocalConfiguration> {
         match self.local_configurations.lock() {
             Ok(g) => g.clone(),
             Err(e) => {
@@ -504,7 +504,7 @@ impl Registry {
     }
 }
 
-pub use tunneld_core::audit::{
+pub use opentun_core::audit::{
     AuditBackend, AuditEntry, AuditLog, AuditLogBackend, AuditLogStore, AuditRepository,
     AuditStore, ExternalAuditStore, FileAuditStore, FileBackedAuditStore, InMemoryAuditStore,
     JsonFileAuditStore, JsonlAuditStore, MemAuditStore, MemoryAuditStore, PersistentAuditStore,
@@ -516,7 +516,7 @@ pub struct AdminState {
     pub registry: Registry,
     pub metrics_handle: Option<PrometheusHandle>,
     pub loopback: bool,
-    pub rate_limiter: Arc<tunneld_core::auth::RateLimiter>,
+    pub rate_limiter: Arc<opentun_core::auth::RateLimiter>,
     pub audit_log: Arc<AuditLog>,
     pub edge_state: Option<Arc<crate::ControlState>>,
 }
@@ -731,10 +731,10 @@ async fn serve_admin_inner(
     edge_state: Option<Arc<crate::ControlState>>,
     audit_log: Option<Arc<AuditLog>>,
 ) -> anyhow::Result<()> {
-    let metrics_handle = if let Some(h) = tunneld_core::metrics::get_prometheus() {
+    let metrics_handle = if let Some(h) = opentun_core::metrics::get_prometheus() {
         Some(h)
     } else {
-        tunneld_core::metrics::install_prometheus().await
+        opentun_core::metrics::install_prometheus().await
     };
     let loopback = config.listen.ip().is_loopback();
     let _ = ADMIN_STARTED.set(std::time::Instant::now());
@@ -743,7 +743,7 @@ async fn serve_admin_inner(
         registry,
         metrics_handle,
         loopback,
-        rate_limiter: Arc::new(tunneld_core::auth::RateLimiter::new(
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
             1000,
             std::time::Duration::from_secs(60),
         )),
@@ -803,14 +803,14 @@ async fn health(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    tunneld_core::metrics::admin_status();
+    opentun_core::metrics::admin_status();
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_seconds": ADMIN_STARTED.get().map(|i| i.elapsed().as_secs()).unwrap_or(0),
         "connections": state.registry.connection_count(),
         "tunnels": state.registry.snapshot().len(),
-        "metrics_available": state.metrics_handle.is_some() || tunneld_core::metrics::get_prometheus().is_some(),
+        "metrics_available": state.metrics_handle.is_some() || opentun_core::metrics::get_prometheus().is_some(),
     }))
     .into_response()
 }
@@ -824,7 +824,7 @@ async fn ready(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    tunneld_core::metrics::admin_status();
+    opentun_core::metrics::admin_status();
     let cordoned = state.registry.is_cordoned();
     let draining = !state.registry.draining_tunnels().is_empty();
     let ready = !cordoned && !draining;
@@ -853,7 +853,7 @@ async fn version(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    tunneld_core::metrics::admin_status();
+    opentun_core::metrics::admin_status();
     Json(json!({"version": env!("CARGO_PKG_VERSION")})).into_response()
 }
 
@@ -883,7 +883,7 @@ async fn metrics_handler(
     let h = state
         .metrics_handle
         .clone()
-        .or_else(tunneld_core::metrics::get_prometheus);
+        .or_else(opentun_core::metrics::get_prometheus);
     if let Some(h) = h {
         (StatusCode::OK, h.render()).into_response()
     } else {
@@ -1462,7 +1462,7 @@ pub fn build_diagnostic_bundle(state: &AdminState) -> serde_json::Value {
     let metrics_value = state
         .metrics_handle
         .clone()
-        .or_else(tunneld_core::metrics::get_prometheus)
+        .or_else(opentun_core::metrics::get_prometheus)
         .map(|h| h.render());
     let uptime_seconds = ADMIN_STARTED
         .get()
@@ -1496,7 +1496,7 @@ pub fn build_diagnostic_bundle(state: &AdminState) -> serde_json::Value {
         "audit": audit_entries,
         "edge_state": edge_state_summary,
     });
-    tunneld_core::diagnostic::redact_secrets(&mut bundle);
+    opentun_core::diagnostic::redact_secrets(&mut bundle);
     bundle
 }
 
@@ -1630,7 +1630,7 @@ mod tests {
             registry: registry.clone(),
             metrics_handle: None,
             loopback: true,
-            rate_limiter: Arc::new(tunneld_core::auth::RateLimiter::new(
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
                 1000,
                 std::time::Duration::from_secs(60),
             )),

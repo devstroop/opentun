@@ -20,8 +20,8 @@ services:
       - "4433:4433/tcp"
       - "4433:4433/udp"
     volumes:
-      - ./edge.toml:/etc/tunneld/edge.toml:ro
-    command: ["--config", "/etc/tunneld/edge.toml"]
+      - ./edge.toml:/etc/opentun/edge.toml:ro
+    command: ["--config", "/etc/opentun/edge.toml"]
 
   origin:
     build:
@@ -29,8 +29,8 @@ services:
       dockerfile: docker/Dockerfile.origin
     depends_on: [edge]
     volumes:
-      - ./origin.toml:/etc/tunneld/origin.toml:ro
-    command: ["--config", "/etc/tunneld/origin.toml"]
+      - ./origin.toml:/etc/opentun/origin.toml:ro
+    command: ["--config", "/etc/opentun/origin.toml"]
 
   client:
     build:
@@ -40,4 +40,4 @@ services:
     ports:
       - "8080:8080/udp"
     volumes:
-      - ./client.toml:/etc/tunneld/client.toml:ro
+      - ./client.toml:/etc/opentun/client.toml:ro

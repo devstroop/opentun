@@ -269,7 +269,7 @@ pub struct OriginConfig {
     pub route: Option<String>,
     #[serde(default)]
     pub ingress: Vec<OriginIngressRule>,
-    /// Runtime L3 activation is currently gated on `TUNNELD_L3_ENABLED=1`
+    /// Runtime L3 activation is currently gated on `OPENTUN_L3_ENABLED=1`
     /// (see origin/client/edge `run` paths); this field is reserved for
     /// config-driven activation.
     #[serde(
@@ -634,7 +634,7 @@ pub struct EdgeConfig {
     pub app_allowed_targets: Vec<String>,
     #[serde(default)]
     pub target_allowlist: Vec<String>,
-    /// Runtime L3 activation is currently gated on `TUNNELD_L3_ENABLED=1`
+    /// Runtime L3 activation is currently gated on `OPENTUN_L3_ENABLED=1`
     /// (see origin/client/edge `run` paths); this field is reserved for
     /// config-driven activation.
     #[serde(
@@ -820,7 +820,7 @@ pub struct ClientConfig {
     pub app_allowed_targets: Vec<String>,
     #[serde(default)]
     pub target_allowlist: Vec<String>,
-    /// Runtime L3 activation is currently gated on `TUNNELD_L3_ENABLED=1`
+    /// Runtime L3 activation is currently gated on `OPENTUN_L3_ENABLED=1`
     /// (see origin/client/edge `run` paths); this field is reserved for
     /// config-driven activation.
     #[serde(

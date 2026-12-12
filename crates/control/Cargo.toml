@@ -1,26 +1,26 @@
 [package]
-name = "tunneld-control"
+name = "opentun-control"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "tunneld-control"
-path = "src/bin/tunneld-control.rs"
+name = "opentun-control"
+path = "src/bin/opentun-control.rs"
 
 [features]
 default = ["dev-tls"]
-dev-tls = ["tunneld-core/dev-tls"]
-otlp = ["tunneld-core/otlp"]
+dev-tls = ["opentun-core/dev-tls"]
+otlp = ["opentun-core/otlp"]
 otel = ["otlp"]
 otlp-tracing = ["otlp"]
 tracing-otlp = ["otlp"]
 opentelemetry = ["otlp"]
 
 [dependencies]
-tunneld-proto = { path = "../proto" }
-tunneld-core = { path = "../core" }
+opentun-proto = { path = "../proto" }
+opentun-core = { path = "../core" }
 kube = { version = "0.98", features = ["client", "rustls-tls", "runtime"] }
 k8s-openapi = { version = "0.24", features = ["latest"] }
 hyper-rustls = { version = "0.27", features = ["http1", "webpki-tokio", "webpki-roots", "rustls-native-certs"] }

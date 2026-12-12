@@ -1,5 +1,5 @@
 use clap::Parser;
-use tunneld_origin::{run_origin_binary, OriginArgs};
+use opentun_origin::{run_origin_binary, OriginArgs};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

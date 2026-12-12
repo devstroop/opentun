@@ -4,14 +4,14 @@
 cargo-fuzz = true
 
 [package]
-name = "tunneld-fuzz"
+name = "opentun-fuzz"
 version = "0.1.0"
 edition = "2021"
 publish = false
 
 [dependencies]
 libfuzzer-sys = "0.4"
-tunneld-proto = { path = "../crates/proto" }
+opentun-proto = { path = "../crates/proto" }
 bytes = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
 

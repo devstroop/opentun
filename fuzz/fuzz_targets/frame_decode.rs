@@ -2,7 +2,7 @@
 use bytes::BytesMut;
 use libfuzzer_sys::fuzz_target;
 use tokio_util::codec::Decoder;
-use tunneld_proto::framing::FrameCodec;
+use opentun_proto::framing::FrameCodec;
 
 fuzz_target!(|data: &[u8]| {
     let mut codec = FrameCodec::new();

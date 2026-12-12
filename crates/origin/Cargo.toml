@@ -1,26 +1,26 @@
 [package]
-name = "tunneld-origin"
+name = "opentun-origin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "tunneld-origin"
-path = "src/bin/tunneld-origin.rs"
+name = "opentun-origin"
+path = "src/bin/opentun-origin.rs"
 
 [features]
 default = ["dev-tls"]
-dev-tls = ["tunneld-core/dev-tls"]
-otlp = ["tunneld-core/otlp"]
+dev-tls = ["opentun-core/dev-tls"]
+otlp = ["opentun-core/otlp"]
 otel = ["otlp"]
 otlp-tracing = ["otlp"]
 tracing-otlp = ["otlp"]
 opentelemetry = ["otlp"]
 
 [dependencies]
-tunneld-proto = { path = "../proto" }
-tunneld-core = { path = "../core" }
+opentun-proto = { path = "../proto" }
+opentun-core = { path = "../core" }
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-rustls = "0.26"

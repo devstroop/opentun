@@ -1,7 +1,7 @@
+use opentun_core::l3::{ClientIpAllocator, L3Config};
+use opentun_core::route::{Route, RouteTable};
+use opentun_core::tun::{check_privileges, is_supported, TunConfig, TunDevice};
 use std::net::IpAddr;
-use tunneld_core::l3::{ClientIpAllocator, L3Config};
-use tunneld_core::route::{Route, RouteTable};
-use tunneld_core::tun::{check_privileges, is_supported, TunConfig, TunDevice};
 
 #[tokio::test]
 async fn route_and_allocator() {
@@ -37,7 +37,7 @@ fn route_table_mesh_routes() {
 #[test]
 fn icmp_handling_non_privileged() {
     // Build a minimal ICMP echo request and ensure handle_icmp produces a reply.
-    use tunneld_proto::packet::*;
+    use opentun_proto::packet::*;
     let mut ip = IpPacket::V4 {
         header: Ipv4Header {
             version: 4,
@@ -72,15 +72,15 @@ fn icmp_handling_non_privileged() {
         },
         payload: icmp.to_bytes(),
     };
-    let reply = tunneld_core::l3::handle_icmp(&ip, "10.0.0.1".parse().unwrap()).unwrap();
+    let reply = opentun_core::l3::handle_icmp(&ip, "10.0.0.1".parse().unwrap()).unwrap();
     assert_eq!(reply.src().to_string(), "8.8.8.8");
     assert_eq!(reply.dst().to_string(), "192.168.1.5");
 }
 
 #[tokio::test]
 async fn privileged_tun_e2e() {
-    if std::env::var("TUNNELD_PRIVILEGED_E2E").ok().as_deref() != Some("1") {
-        println!("skipping privileged TUN e2e (set TUNNELD_PRIVILEGED_E2E=1)");
+    if std::env::var("OPENTUN_PRIVILEGED_E2E").ok().as_deref() != Some("1") {
+        println!("skipping privileged TUN e2e (set OPENTUN_PRIVILEGED_E2E=1)");
         return;
     }
     if !is_supported() {
@@ -92,7 +92,7 @@ async fn privileged_tun_e2e() {
         return;
     }
     let cfg = TunConfig {
-        name: "tun-tunneld-test".into(),
+        name: "tun-opentun-test".into(),
         address: "10.250.250.1".parse::<IpAddr>().unwrap(),
         prefix_len: 24,
         mtu: 1400,
@@ -115,8 +115,8 @@ async fn privileged_tun_e2e() {
 
 #[test]
 fn multi_origin_l3_packet_routing() {
-    use tunneld_core::route::RouteTable;
-    use tunneld_proto::{decode, encode, packet::IpPacket, L3Packet};
+    use opentun_core::route::RouteTable;
+    use opentun_proto::{decode, encode, packet::IpPacket, L3Packet};
 
     let mut table = RouteTable::new();
     table.add_mesh_route("10.1.0.0/16", "10.0.0.2".parse().unwrap(), 5);

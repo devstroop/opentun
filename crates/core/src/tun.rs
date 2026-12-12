@@ -650,7 +650,7 @@ mod windows {
 
             let adapter = match wintun::Adapter::open(&wintun, &cfg.name) {
                 Ok(a) => a,
-                Err(_) => wintun::Adapter::create(&wintun, &cfg.name, "tunneld", None)
+                Err(_) => wintun::Adapter::create(&wintun, &cfg.name, "opentun", None)
                     .map_err(|e| anyhow::anyhow!("failed to create wintun adapter: {e}"))?,
             };
 

@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use std::sync::Arc;
 
 pub type EdgeConnectionMap =
-    Arc<DashMap<[u8; 16], Arc<dyn tunneld_core::TunnelTransport + Send + Sync>>>;
+    Arc<DashMap<[u8; 16], Arc<dyn opentun_core::TunnelTransport + Send + Sync>>>;
 
 #[derive(Clone, Debug)]
 pub enum TunnelKey {
@@ -57,7 +57,7 @@ impl TunnelKey {
     }
     pub fn to_hex(&self) -> String {
         match self {
-            Self::Bytes(b) => tunneld_core::auth::hex_encode(b),
+            Self::Bytes(b) => opentun_core::auth::hex_encode(b),
             Self::Hex(s) => s.trim().to_string(),
         }
     }
@@ -67,7 +67,7 @@ pub type TenantHostMap = Arc<DashMap<String, [u8; 16]>>;
 
 #[derive(Clone)]
 pub struct ControlState {
-    pub connections: Arc<DashMap<[u8; 16], Arc<dyn tunneld_core::TunnelTransport + Send + Sync>>>,
+    pub connections: Arc<DashMap<[u8; 16], Arc<dyn opentun_core::TunnelTransport + Send + Sync>>>,
     pub hostname_to_tunnel: Arc<DashMap<String, [u8; 16]>>,
     pub hostname_tenants: Arc<DashMap<String, String>>,
     pub tenant_hostname_to_tunnel: Arc<DashMap<String, TenantHostMap>>,

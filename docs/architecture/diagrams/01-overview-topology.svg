@@ -125,7 +125,7 @@
       <rect width="3120" height="88" rx="16" ry="16" fill="#0F172A"/>
       <g transform="translate(32, 18.5)">
         <g>
-          <text font-family="Inter" font-size="26" font-weight="700" fill="#F8FAFC" xml:space="preserve"><tspan x="0" y="24.96">tunneld — System Architecture</tspan></text>
+          <text font-family="Inter" font-size="26" font-weight="700" fill="#F8FAFC" xml:space="preserve"><tspan x="0" y="24.96">opentun — System Architecture</tspan></text>
         </g>
         <g transform="translate(0, 35)">
           <text font-family="Inter" font-size="13" fill="#94A3B8" xml:space="preserve"><tspan x="0" y="12.73">13 Architectural Views: Topology · Protocol Stack · Control/HA · Data Plane · L3 Mesh · Security · Resilience · Observability · Multi-PoP · Wire Sequences · Tokio Tree · L7 Ingress · DNS/Quick/Test</tspan></text>
@@ -175,7 +175,7 @@
             <path d="M40 0L200 0C222.09 0 240 17.91 240 40L240 60C240 82.09 222.09 100 200 100L40 100C17.91 100 0 82.09 0 60L0 40C0 17.91 17.91 0 40 0Z" fill="#DBEAFE"/>
             <path d="M40 0L200 0C222.09 0 240 17.91 240 40L240 60C240 82.09 222.09 100 200 100L40 100C17.91 100 0 82.09 0 60L0 40C0 17.91 17.91 0 40 0Z" fill="none" stroke="#2563EB" stroke-width="4" clip-path="url(#clip5)"/>
             <g transform="translate(16, 26)">
-              <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="52.19" y="17.82">tunneld-client</tspan><tspan x="48.21" y="41.82">QUIC / WS / L3</tspan></text>
+              <text font-family="Inter" font-size="16" font-weight="500" fill="#000000" fill-opacity="0.8" letter-spacing="-0.18" xml:space="preserve"><tspan x="52.19" y="17.82">opentun-client</tspan><tspan x="48.21" y="41.82">QUIC / WS / L3</tspan></text>
             </g>
           </g>
         </g>
@@ -183,7 +183,7 @@
           <rect width="560" height="760" rx="16" ry="16" fill="#F0FDFA"/>
           <path d="M16 0L544 0A16 16 0 0 1 560 16L560 744A16 16 0 0 1 544 760L16 760A16 16 0 0 1 0 744L0 16A16 16 0 0 1 16 0Z" fill="none" stroke="#5EEAD4" stroke-width="4" clip-path="url(#clip6)"/>
           <g transform="translate(20, 18)">
-            <text font-family="Inter" font-size="14" font-weight="700" fill="#115E59" xml:space="preserve"><tspan x="0" y="13.59">Edge PoP (tunneld-edge)</tspan></text>
+            <text font-family="Inter" font-size="14" font-weight="700" fill="#115E59" xml:space="preserve"><tspan x="0" y="13.59">Edge PoP (opentun-edge)</tspan></text>
           </g>
           <g transform="translate(32, 120)">
             <path d="M40 0L180 0C202.09 0 220 17.91 220 40L220 60C220 82.09 202.09 100 180 100L40 100C17.91 100 0 82.09 0 60L0 40C0 17.91 17.91 0 40 0Z" fill="#CCFBF1"/>
@@ -229,7 +229,7 @@
           <rect width="640" height="760" rx="16" ry="16" fill="#FFFBEB"/>
           <path d="M16 0L624 0A16 16 0 0 1 640 16L640 744A16 16 0 0 1 624 760L16 760A16 16 0 0 1 0 744L0 16A16 16 0 0 1 16 0Z" fill="none" stroke="#FCD34D" stroke-width="4" clip-path="url(#clip13)"/>
           <g transform="translate(20, 18)">
-            <text font-family="Inter" font-size="14" font-weight="700" fill="#92400E" xml:space="preserve"><tspan x="0" y="13.59">Private Origin Network (tunneld-origin)</tspan></text>
+            <text font-family="Inter" font-size="14" font-weight="700" fill="#92400E" xml:space="preserve"><tspan x="0" y="13.59">Private Origin Network (opentun-origin)</tspan></text>
           </g>
           <g transform="translate(32, 100)">
             <path d="M38.4 0L181.6 0C202.81 0 220 17.19 220 38.4L220 57.6C220 78.81 202.81 96 181.6 96L38.4 96C17.19 96 0 78.81 0 57.6L0 38.4C0 17.19 17.19 0 38.4 0Z" fill="#FEF3C7"/>
@@ -370,7 +370,7 @@
           <text font-family="Inter" font-size="20" font-weight="700" fill="#0F172A" xml:space="preserve"><tspan x="0" y="19.28">2. Layered Protocol &amp; Transport Stack</tspan></text>
         </g>
         <g transform="translate(28, 52)">
-          <text font-family="Inter" font-size="13" fill="#64748B" xml:space="preserve"><tspan x="0" y="12.73">tunneld-proto + tunneld-core: transport/racing.rs fallback ladder, FrameCodec &amp; quic/v3 MTU probing</tspan></text>
+          <text font-family="Inter" font-size="13" fill="#64748B" xml:space="preserve"><tspan x="0" y="12.73">opentun-proto + opentun-core: transport/racing.rs fallback ladder, FrameCodec &amp; quic/v3 MTU probing</tspan></text>
         </g>
         <g transform="translate(28, 96)">
           <rect width="1084" height="760" rx="16" ry="16" fill="#F8FAFC"/>
@@ -423,7 +423,7 @@
             <rect width="1036" height="147" rx="12" ry="12" fill="#FDF2F8"/>
             <path d="M12 0L1024 0A12 12 0 0 1 1036 12L1036 135A12 12 0 0 1 1024 147L12 147A12 12 0 0 1 0 135L0 12A12 12 0 0 1 12 0Z" fill="none" stroke="#F472B6" stroke-width="4" clip-path="url(#clip26)"/>
             <g transform="translate(18, 18)">
-              <text font-family="Inter" font-size="14" font-weight="700" fill="#9D174D" xml:space="preserve"><tspan x="0" y="13.59">L3: Wire Framing &amp; Control RPC (tunneld-proto)</tspan></text>
+              <text font-family="Inter" font-size="14" font-weight="700" fill="#9D174D" xml:space="preserve"><tspan x="0" y="13.59">L3: Wire Framing &amp; Control RPC (opentun-proto)</tspan></text>
             </g>
             <g transform="translate(18, 45)">
               <g>
@@ -452,7 +452,7 @@
             <rect width="1036" height="151" rx="12" ry="12" fill="#F0FDFA"/>
             <path d="M12 0L1024 0A12 12 0 0 1 1036 12L1036 139A12 12 0 0 1 1024 151L12 151A12 12 0 0 1 0 139L0 12A12 12 0 0 1 12 0Z" fill="none" stroke="#2DD4BF" stroke-width="4" clip-path="url(#clip29)"/>
             <g transform="translate(18, 18)">
-              <text font-family="Inter" font-size="14" font-weight="700" fill="#115E59" xml:space="preserve"><tspan x="0" y="13.59">L2: TunnelTransport Fallback Ladder (tunneld-core)</tspan></text>
+              <text font-family="Inter" font-size="14" font-weight="700" fill="#115E59" xml:space="preserve"><tspan x="0" y="13.59">L2: TunnelTransport Fallback Ladder (opentun-core)</tspan></text>
             </g>
             <g transform="translate(18, 45)">
               <g>
@@ -543,10 +543,10 @@
       <rect width="3120" height="320" rx="20" ry="20" fill="#FFFFFF"/>
       <path d="M20 0L3100 0A20 20 0 0 1 3120 20L3120 300A20 20 0 0 1 3100 320L20 320A20 20 0 0 1 0 300L0 20A20 20 0 0 1 20 0Z" fill="none" stroke="#CBD5E1" stroke-width="2" clip-path="url(#clip38)"/>
       <g transform="translate(28, 24)">
-        <text font-family="Inter" font-size="20" font-weight="700" fill="#0F172A" xml:space="preserve"><tspan x="0" y="19.28">tunneld Architecture Book (Pages 01–07)</tspan></text>
+        <text font-family="Inter" font-size="20" font-weight="700" fill="#0F172A" xml:space="preserve"><tspan x="0" y="19.28">opentun Architecture Book (Pages 01–07)</tspan></text>
       </g>
       <g transform="translate(28, 64)">
-        <text font-family="Inter" font-size="15" fill="#334155" xml:space="preserve"><tspan x="0" y="14.46">Page 01 — System Overview &amp; Topology: Outbound-only origin topology (no inbound ports) + layered TunnelTransport stack (QUIC, HTTP/2, Yamux, WS) with automatic transport/racing.rs fallback.</tspan><tspan x="0" y="32.46">Page 02 — Control Plane &amp; HA: OriginSupervisor dynamic ha_connections reconciliation, ConnTracker state lifecycle, Wire Protocol sequences (Postcard Envelope), Tokio task tree, and Wire v2 framing proposal.</tspan><tspan x="0" y="50.46">Page 03 — Data Plane &amp; Protocols: 6 traffic modes (HTTP/WS, TCP, HTTP CONNECT, SOCKS5, Bastion, UDP datagrams), Edge router.rs, and Origin L7 IngressTable middleware pipeline.</tspan><tspan x="0" y="68.46">Page 04 — L3 &amp; Private Routing: TUN encapsulation (sid=0), ClientIpAllocator, longest-prefix v4/v6 CIDR routing, ICMP echo/TTL, split-DNS rules (dns.rs), and ephemeral Quick Tunnels.</tspan><tspan x="0" y="86.46">Page 05 — Multi-PoP Mesh &amp; Deployment: Cross-PoP peer directory &amp; forwarding (core/mesh.rs, edge/mesh.rs), Kubernetes Ingress controller (tunneld-k8s), and Docker/systemd deployment.</tspan><tspan x="0" y="104.46">Page 06 — Security, Resilience &amp; Ops: Post-quantum ML-KEM TLS, rotatable mTLS, Argon2id + JWT Zero-Trust policy, CircuitBreaker + StreamLimiter backpressure, mutating Admin API + persistent AuditLog.</tspan><tspan x="0" y="122.46">Page 07 — Ecosystem Comparison: Side-by-side comparison of tunneld, cloudflared, and Pangolin (fosrl), plus adoption candidates.</tspan></text>
+        <text font-family="Inter" font-size="15" fill="#334155" xml:space="preserve"><tspan x="0" y="14.46">Page 01 — System Overview &amp; Topology: Outbound-only origin topology (no inbound ports) + layered TunnelTransport stack (QUIC, HTTP/2, Yamux, WS) with automatic transport/racing.rs fallback.</tspan><tspan x="0" y="32.46">Page 02 — Control Plane &amp; HA: OriginSupervisor dynamic ha_connections reconciliation, ConnTracker state lifecycle, Wire Protocol sequences (Postcard Envelope), Tokio task tree, and Wire v2 framing proposal.</tspan><tspan x="0" y="50.46">Page 03 — Data Plane &amp; Protocols: 6 traffic modes (HTTP/WS, TCP, HTTP CONNECT, SOCKS5, Bastion, UDP datagrams), Edge router.rs, and Origin L7 IngressTable middleware pipeline.</tspan><tspan x="0" y="68.46">Page 04 — L3 &amp; Private Routing: TUN encapsulation (sid=0), ClientIpAllocator, longest-prefix v4/v6 CIDR routing, ICMP echo/TTL, split-DNS rules (dns.rs), and ephemeral Quick Tunnels.</tspan><tspan x="0" y="86.46">Page 05 — Multi-PoP Mesh &amp; Deployment: Cross-PoP peer directory &amp; forwarding (core/mesh.rs, edge/mesh.rs), Kubernetes Ingress controller (opentun-k8s), and Docker/systemd deployment.</tspan><tspan x="0" y="104.46">Page 06 — Security, Resilience &amp; Ops: Post-quantum ML-KEM TLS, rotatable mTLS, Argon2id + JWT Zero-Trust policy, CircuitBreaker + StreamLimiter backpressure, mutating Admin API + persistent AuditLog.</tspan><tspan x="0" y="122.46">Page 07 — Ecosystem Comparison: Side-by-side comparison of opentun, cloudflared, and Pangolin (fosrl), plus adoption candidates.</tspan></text>
       </g>
     </g>
   </g>

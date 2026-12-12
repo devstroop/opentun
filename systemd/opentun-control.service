@@ -1,13 +1,13 @@
 [Unit]
-Description=tunneld control
+Description=opentun control
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=tunneld
-Group=tunneld
-ExecStart=/usr/local/bin/tunneld-control --admin-listen 0.0.0.0:20242
+User=opentun
+Group=opentun
+ExecStart=/usr/local/bin/opentun-control --admin-listen 0.0.0.0:20242
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65535

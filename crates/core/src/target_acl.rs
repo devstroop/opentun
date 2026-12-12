@@ -66,10 +66,10 @@ fn has_port_separator(s: &str) -> bool {
 pub fn allowed_targets_from_env() -> Vec<String> {
     let mut out = Vec::new();
     for var in [
-        "TUNNELD_ALLOWED_TARGETS",
-        "TUNNELD_TARGET_ACL",
-        "TUNNELD_CLIENT_TARGET_ACL",
-        "TUNNELD_TARGET_ALLOWLIST",
+        "OPENTUN_ALLOWED_TARGETS",
+        "OPENTUN_TARGET_ACL",
+        "OPENTUN_CLIENT_TARGET_ACL",
+        "OPENTUN_TARGET_ALLOWLIST",
     ] {
         if let Ok(v) = std::env::var(var) {
             for part in v.split(',') {

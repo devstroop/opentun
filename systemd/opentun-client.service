@@ -1,13 +1,13 @@
 [Unit]
-Description=tunneld origin
+Description=opentun client
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=tunneld
-Group=tunneld
-ExecStart=/usr/local/bin/tunneld-origin --config /etc/tunneld/origin.toml
+User=opentun
+Group=opentun
+ExecStart=/usr/local/bin/opentun-client --config /etc/opentun/client.toml
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65535

@@ -1,5 +1,5 @@
+use opentun_proto::{decode, encode, Envelope, MessageKind};
 use serde::Serialize;
-use tunneld_proto::{decode, encode, Envelope, MessageKind};
 
 #[derive(Serialize)]
 struct V1Envelope {
@@ -11,7 +11,7 @@ struct V1Envelope {
 #[test]
 fn v1_three_field_envelope_decodes() {
     let v1 = V1Envelope {
-        version: tunneld_proto::PROTOCOL_VERSION,
+        version: opentun_proto::PROTOCOL_VERSION,
         kind: MessageKind::Heartbeat,
         payload: vec![1, 2, 3],
     };

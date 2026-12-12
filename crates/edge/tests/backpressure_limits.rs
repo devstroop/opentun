@@ -1,6 +1,6 @@
-use tunneld_core::backpressure::BackpressureGuard;
-use tunneld_core::config::EdgeConfig;
-use tunneld_edge::tcp_edge::EdgeState;
+use opentun_core::backpressure::BackpressureGuard;
+use opentun_core::config::EdgeConfig;
+use opentun_edge::tcp_edge::EdgeState;
 
 #[test]
 fn edge_stream_limiter_enforces_configured_limit() {

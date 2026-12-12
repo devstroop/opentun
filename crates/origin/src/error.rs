@@ -1,6 +1,6 @@
+use opentun_core::CoreError;
+use opentun_proto::ProtoError;
 use thiserror::Error;
-use tunneld_core::CoreError;
-use tunneld_proto::ProtoError;
 
 #[derive(Debug, Error)]
 pub enum OriginError {
@@ -53,7 +53,7 @@ impl OriginError {
     }
 }
 
-pub type TunneldOriginError = OriginError;
+pub type OpentunOriginError = OriginError;
 
 pub trait Context<T> {
     fn context<C: Into<String>>(self, ctx: C) -> Result<T, OriginError>;

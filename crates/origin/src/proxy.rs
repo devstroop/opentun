@@ -5,31 +5,31 @@ use http_body_util::BodyExt;
 use http_body_util::Full;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use opentun_core::transport::TunnelTransport;
+use opentun_proto::framing::FrameCodec;
+use opentun_proto::{
+    self, BodyChunk, BodyEnd, Envelope, HttpRequestHead, HttpResponseHead, MessageKind,
+};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio_util::codec::Framed;
-use tunneld_core::transport::TunnelTransport;
-use tunneld_proto::framing::FrameCodec;
-use tunneld_proto::{
-    self, BodyChunk, BodyEnd, Envelope, HttpRequestHead, HttpResponseHead, MessageKind,
-};
 
 tokio::task_local! {
     static ZERO_COPY: bool;
 }
 
 pub async fn handle_data_stream(
-    stream: Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+    stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
     ingress: SharedIngress,
 ) {
     let start = std::time::Instant::now();
-    let _guard = tunneld_core::metrics::data_streams_active_guard();
+    let _guard = opentun_core::metrics::data_streams_active_guard();
     handle_data_stream_inner(stream, ingress, false).await;
-    tunneld_core::metrics::stream_duration_seconds(start.elapsed().as_secs_f64());
+    opentun_core::metrics::stream_duration_seconds(start.elapsed().as_secs_f64());
 }
 
 pub async fn handle_data_stream_inner(
-    stream: Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+    stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
     ingress: SharedIngress,
     zero_copy: bool,
 ) {
@@ -42,7 +42,7 @@ pub async fn handle_data_stream_inner(
                 // Backpressure guard, mirroring the framed branch: zero-copy
                 // streams must be subject to the same concurrency/backpressure
                 // limits.
-                let _bp_guard = tunneld_core::backpressure::BackpressureGuard::new(
+                let _bp_guard = opentun_core::backpressure::BackpressureGuard::new(
                     ingress.load().stream_limiter.clone(),
                 );
                 if !_bp_guard.acquired() {
@@ -71,21 +71,21 @@ pub async fn handle_data_stream_inner(
                     return;
                 }
                 let len = u32::from_be_bytes(len_buf) as usize;
-                if len > tunneld_proto::MAX_FRAME_SIZE {
+                if len > opentun_proto::MAX_FRAME_SIZE {
                     return;
                 }
                 let mut fbuf = vec![0u8; len];
                 if stream.read_exact(&mut fbuf).await.is_err() {
                     return;
                 }
-                let env: Envelope = match tunneld_proto::decode(&fbuf) {
+                let env: Envelope = match opentun_proto::decode(&fbuf) {
                     Ok(e) => e,
                     Err(_) => return,
                 };
                 if env.kind != MessageKind::HttpRequestHead {
                     return;
                 }
-                let head: HttpRequestHead = match tunneld_proto::decode(&env.payload) {
+                let head: HttpRequestHead = match opentun_proto::decode(&env.payload) {
                     Ok(h) => h,
                     Err(_) => return,
                 };
@@ -112,7 +112,7 @@ pub async fn handle_data_stream_inner(
                 (head, req_body, framed)
             } else {
                 let mut framed = Framed::new(stream, FrameCodec::new());
-                let _bp_guard = tunneld_core::backpressure::BackpressureGuard::new(
+                let _bp_guard = opentun_core::backpressure::BackpressureGuard::new(
                     ingress.load().stream_limiter.clone(),
                 );
                 if !_bp_guard.acquired() {
@@ -137,7 +137,7 @@ pub async fn handle_data_stream_inner(
                 // read request head
                 let head: HttpRequestHead = match framed.next().await {
                     Some(Ok(b)) => {
-                        let env: Envelope = match tunneld_proto::decode(&b) {
+                        let env: Envelope = match opentun_proto::decode(&b) {
                             Ok(e) => e,
                             Err(_) => {
                                 send_simple_error(&mut framed, 400, b"bad request").await;
@@ -148,7 +148,7 @@ pub async fn handle_data_stream_inner(
                             send_simple_error(&mut framed, 400, b"bad request").await;
                             return;
                         }
-                        match tunneld_proto::decode(&env.payload) {
+                        match opentun_proto::decode(&env.payload) {
                             Ok(h) => h,
                             Err(_) => {
                                 send_simple_error(&mut framed, 400, b"bad request").await;
@@ -179,7 +179,7 @@ pub async fn handle_data_stream_inner(
                         };
                         match frame {
                             Some(Ok(b)) => {
-                                let env: Envelope = match tunneld_proto::decode(&b) {
+                                let env: Envelope = match opentun_proto::decode(&b) {
                                     Ok(e) => e,
                                     Err(_) => {
                                         body_failed = true;
@@ -188,7 +188,7 @@ pub async fn handle_data_stream_inner(
                                 };
                                 match env.kind {
                                     MessageKind::BodyChunk => {
-                                        let c: BodyChunk = match tunneld_proto::decode(&env.payload)
+                                        let c: BodyChunk = match opentun_proto::decode(&env.payload)
                                         {
                                             Ok(x) => x,
                                             Err(_) => {
@@ -224,7 +224,7 @@ pub async fn handle_data_stream_inner(
                         loop {
                             match framed.next().await {
                                 Some(Ok(b)) => {
-                                    if let Ok(env) = tunneld_proto::decode::<Envelope>(&b) {
+                                    if let Ok(env) = opentun_proto::decode::<Envelope>(&b) {
                                         if env.kind == MessageKind::BodyEnd {
                                             break;
                                         }
@@ -351,20 +351,20 @@ pub async fn handle_data_stream_inner(
             }
             for mw in &rule.middleware {
                 match mw {
-                    tunneld_core::config::OriginMiddleware::RateLimit(c)
-                    | tunneld_core::config::OriginMiddleware::RateLimiting(c) => {
+                    opentun_core::config::OriginMiddleware::RateLimit(c)
+                    | opentun_core::config::OriginMiddleware::RateLimiting(c) => {
                         rate_limits.push(c.clone())
                     }
-                    tunneld_core::config::OriginMiddleware::Headers(c)
-                    | tunneld_core::config::OriginMiddleware::HeaderRewrite(c) => {
+                    opentun_core::config::OriginMiddleware::Headers(c)
+                    | opentun_core::config::OriginMiddleware::HeaderRewrite(c) => {
                         headers_cfgs.push(c.clone())
                     }
-                    tunneld_core::config::OriginMiddleware::Cors(c) => cors_cfgs.push(c.clone()),
-                    tunneld_core::config::OriginMiddleware::Jwt(c)
-                    | tunneld_core::config::OriginMiddleware::JwtVerification(c) => {
+                    opentun_core::config::OriginMiddleware::Cors(c) => cors_cfgs.push(c.clone()),
+                    opentun_core::config::OriginMiddleware::Jwt(c)
+                    | opentun_core::config::OriginMiddleware::JwtVerification(c) => {
                         jwt_cfgs.push(c.clone())
                     }
-                    tunneld_core::config::OriginMiddleware::None => {}
+                    opentun_core::config::OriginMiddleware::None => {}
                 }
             }
             for v in [
@@ -375,22 +375,22 @@ pub async fn handle_data_stream_inner(
             ] {
                 for mw in v {
                     match mw {
-                        tunneld_core::config::OriginMiddleware::RateLimit(c)
-                        | tunneld_core::config::OriginMiddleware::RateLimiting(c) => {
+                        opentun_core::config::OriginMiddleware::RateLimit(c)
+                        | opentun_core::config::OriginMiddleware::RateLimiting(c) => {
                             rate_limits.push(c.clone())
                         }
-                        tunneld_core::config::OriginMiddleware::Headers(c)
-                        | tunneld_core::config::OriginMiddleware::HeaderRewrite(c) => {
+                        opentun_core::config::OriginMiddleware::Headers(c)
+                        | opentun_core::config::OriginMiddleware::HeaderRewrite(c) => {
                             headers_cfgs.push(c.clone())
                         }
-                        tunneld_core::config::OriginMiddleware::Cors(c) => {
+                        opentun_core::config::OriginMiddleware::Cors(c) => {
                             cors_cfgs.push(c.clone())
                         }
-                        tunneld_core::config::OriginMiddleware::Jwt(c)
-                        | tunneld_core::config::OriginMiddleware::JwtVerification(c) => {
+                        opentun_core::config::OriginMiddleware::Jwt(c)
+                        | opentun_core::config::OriginMiddleware::JwtVerification(c) => {
                             jwt_cfgs.push(c.clone())
                         }
-                        tunneld_core::config::OriginMiddleware::None => {}
+                        opentun_core::config::OriginMiddleware::None => {}
                     }
                 }
             }
@@ -804,24 +804,24 @@ pub async fn handle_data_stream_inner(
 
 async fn send_head(
     framed: &mut Framed<
-        Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+        Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
         FrameCodec,
     >,
     head: HttpResponseHead,
-) -> Result<(), tunneld_proto::ProtoError> {
-    let payload = tunneld_proto::encode(&head)?;
+) -> Result<(), opentun_proto::ProtoError> {
+    let payload = opentun_proto::encode(&head)?;
     let env = Envelope::new(MessageKind::HttpResponseHead, payload);
-    let frame = tunneld_proto::encode(&env)?;
+    let frame = opentun_proto::encode(&env)?;
     framed.send(Bytes::from(frame)).await?;
     Ok(())
 }
 async fn send_chunk(
     framed: &mut Framed<
-        Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+        Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
         FrameCodec,
     >,
     chunk: BodyChunk,
-) -> Result<(), tunneld_proto::ProtoError> {
+) -> Result<(), opentun_proto::ProtoError> {
     if ZERO_COPY.try_get().unwrap_or(false) {
         use tokio::io::AsyncWriteExt;
         let stream = framed.get_mut();
@@ -829,28 +829,28 @@ async fn send_chunk(
         stream.flush().await?;
         Ok(())
     } else {
-        let payload = tunneld_proto::encode(&chunk)?;
+        let payload = opentun_proto::encode(&chunk)?;
         let env = Envelope::new(MessageKind::BodyChunk, payload);
-        let frame = tunneld_proto::encode(&env)?;
+        let frame = opentun_proto::encode(&env)?;
         framed.send(Bytes::from(frame)).await?;
         Ok(())
     }
 }
 async fn send_end(
     framed: &mut Framed<
-        Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+        Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
         FrameCodec,
     >,
-) -> Result<(), tunneld_proto::ProtoError> {
+) -> Result<(), opentun_proto::ProtoError> {
     if ZERO_COPY.try_get().unwrap_or(false) {
         use tokio::io::AsyncWriteExt;
         let stream = framed.get_mut();
         let _ = stream.flush().await;
         Ok(())
     } else {
-        let payload = tunneld_proto::encode(&BodyEnd { trailers: vec![] })?;
+        let payload = opentun_proto::encode(&BodyEnd { trailers: vec![] })?;
         let env = Envelope::new(MessageKind::BodyEnd, payload);
-        let frame = tunneld_proto::encode(&env)?;
+        let frame = opentun_proto::encode(&env)?;
         framed.send(Bytes::from(frame)).await?;
         let _ = framed.flush().await;
         Ok(())
@@ -870,9 +870,9 @@ pub async fn run_origin(
     let _ingress_keepalive = ingress.clone();
     // Spawn background health checks once per live ingress instance.
     crate::ingress::spawn_health_checks(ingress.clone());
+    use opentun_core::tls::dev_client_config;
     use quinn::crypto::rustls::QuicClientConfig;
     use std::time::Duration;
-    use tunneld_core::tls::dev_client_config;
 
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -917,7 +917,7 @@ pub async fn run_origin(
         };
 
         let transport: Arc<dyn TunnelTransport + Send + Sync> =
-            Arc::new(tunneld_core::transport::quic::QuinnTransport { conn: conn.clone() });
+            Arc::new(opentun_core::transport::quic::QuinnTransport { conn: conn.clone() });
 
         // register
         let stream = match transport.open_bi().await {
@@ -930,41 +930,41 @@ pub async fn run_origin(
             }
         };
         let mut framed = Framed::new(stream, FrameCodec::new());
-        let tunnel_secret = std::env::var("TUNNELD_TUNNEL_SECRET")
+        let tunnel_secret = std::env::var("OPENTUN_TUNNEL_SECRET")
             .map(|s| s.into_bytes())
             .unwrap_or_else(|_| {
                 let mut buf = vec![0u8; 32];
                 if let Err(e) = getrandom::getrandom(&mut buf) {
-                    tracing::error!(%e, "getrandom failed; set TUNNELD_TUNNEL_SECRET");
+                    tracing::error!(%e, "getrandom failed; set OPENTUN_TUNNEL_SECRET");
                     return vec![];
                 }
                 buf
             });
         if tunnel_secret.is_empty() {
-            tracing::error!("no tunnel secret available; set TUNNELD_TUNNEL_SECRET");
+            tracing::error!("no tunnel secret available; set OPENTUN_TUNNEL_SECRET");
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
             continue;
         }
-        let reg = tunneld_proto::RegisterConnection {
-            auth: tunneld_proto::TunnelAuth {
+        let reg = opentun_proto::RegisterConnection {
+            auth: opentun_proto::TunnelAuth {
                 account_tag: account_tag.clone(),
                 tunnel_secret,
             },
             tunnel_id,
             conn_index: 0,
             config_hash: 0,
-            options: tunneld_proto::ConnectionOptions {
+            options: opentun_proto::ConnectionOptions {
                 client_version: "0.1.0".into(),
                 os_arch: "x86_64".into(),
                 replace_existing: false,
                 compression_quality: 0,
                 num_previous_attempts: 0,
             },
-            capabilities: tunneld_proto::ORIGIN_CAPABILITIES,
-            min_protocol_version: tunneld_proto::PROTOCOL_VERSION,
+            capabilities: opentun_proto::ORIGIN_CAPABILITIES,
+            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
         };
-        let reg_payload = match tunneld_proto::encode(&reg) {
+        let reg_payload = match opentun_proto::encode(&reg) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(%e, "encode register connection");
@@ -974,7 +974,7 @@ pub async fn run_origin(
             }
         };
         let env = Envelope::new(MessageKind::RegisterConnection, reg_payload);
-        let env_bytes = match tunneld_proto::encode(&env) {
+        let env_bytes = match opentun_proto::encode(&env) {
             Ok(b) => b,
             Err(e) => {
                 tracing::error!(%e, "encode register envelope");
@@ -993,11 +993,11 @@ pub async fn run_origin(
         // read response
         let mut zero_copy = false;
         if let Some(Ok(b)) = framed.next().await {
-            if let Ok(env) = tunneld_proto::decode::<Envelope>(&b) {
+            if let Ok(env) = opentun_proto::decode::<Envelope>(&b) {
                 if let Ok(resp) =
-                    tunneld_proto::decode::<tunneld_proto::RegisterConnectionResponse>(&env.payload)
+                    opentun_proto::decode::<opentun_proto::RegisterConnectionResponse>(&env.payload)
                 {
-                    zero_copy = resp.capabilities & tunneld_proto::ZERO_COPY != 0;
+                    zero_copy = resp.capabilities & opentun_proto::ZERO_COPY != 0;
                 }
             }
         }
@@ -1036,7 +1036,7 @@ type UpstreamClient = Arc<
 static HTTP_CLIENT: OnceLock<UpstreamClient> = OnceLock::new();
 
 fn default_upstream_tls_config() -> rustls::ClientConfig {
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let native = rustls_native_certs::load_native_certs();
@@ -1131,7 +1131,7 @@ fn load_ca_certs_into_store(ca: &str, roots: &mut rustls::RootCertStore) {
 }
 
 fn build_tls_config_for_rule(rule: &crate::ingress::IngressRule) -> rustls::ClientConfig {
-    tunneld_core::tls::install_crypto();
+    opentun_core::tls::install_crypto();
     if rule.no_tls_verify {
         return rustls::ClientConfig::builder()
             .dangerous()
@@ -1205,7 +1205,7 @@ fn upstream_client_for_rule(rule: &crate::ingress::IngressRule) -> UpstreamClien
 
 async fn send_simple_error(
     framed: &mut Framed<
-        Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+        Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
         FrameCodec,
     >,
     status: u16,
@@ -1233,7 +1233,7 @@ async fn send_simple_error(
 
 // ---- L7 middleware helpers ----
 
-fn effective_rate_limit(cfg: &tunneld_core::config::OriginRateLimitConfig) -> (u32, u64, u32) {
+fn effective_rate_limit(cfg: &opentun_core::config::OriginRateLimitConfig) -> (u32, u64, u32) {
     let max = cfg.max_requests;
     let max = if max > 0 {
         max
@@ -1253,12 +1253,12 @@ fn effective_rate_limit(cfg: &tunneld_core::config::OriginRateLimitConfig) -> (u
 
 static RATE_LIMITERS: std::sync::OnceLock<
     tokio::sync::Mutex<
-        std::collections::BTreeMap<String, std::sync::Arc<tunneld_core::auth::RateLimiter>>,
+        std::collections::BTreeMap<String, std::sync::Arc<opentun_core::auth::RateLimiter>>,
     >,
 > = std::sync::OnceLock::new();
 
 fn rate_limiter_map() -> &'static tokio::sync::Mutex<
-    std::collections::BTreeMap<String, std::sync::Arc<tunneld_core::auth::RateLimiter>>,
+    std::collections::BTreeMap<String, std::sync::Arc<opentun_core::auth::RateLimiter>>,
 > {
     RATE_LIMITERS.get_or_init(|| tokio::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
@@ -1269,7 +1269,7 @@ async fn get_rate_limiter(
     window: u64,
     burst: u32,
     identity_header: Option<&str>,
-) -> std::sync::Arc<tunneld_core::auth::RateLimiter> {
+) -> std::sync::Arc<opentun_core::auth::RateLimiter> {
     let key = format!(
         "{}|{}|{}|{}|{}|{}|{}",
         rule.hostname,
@@ -1288,7 +1288,7 @@ async fn get_rate_limiter(
             return existing.clone();
         }
     }
-    let limiter = std::sync::Arc::new(tunneld_core::auth::RateLimiter::new(
+    let limiter = std::sync::Arc::new(opentun_core::auth::RateLimiter::new(
         burst.max(max).max(1),
         std::time::Duration::from_secs(window.max(1)),
     ));
@@ -1308,7 +1308,7 @@ async fn get_rate_limiter(
     limiter
 }
 
-fn verify_jwt(cfg: &tunneld_core::config::OriginJwtConfig, secret: &str, token: &str) -> bool {
+fn verify_jwt(cfg: &opentun_core::config::OriginJwtConfig, secret: &str, token: &str) -> bool {
     use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
     // JWKS-based verification is not implemented; reject explicitly rather
     // than silently ignoring a configured jwks_url.
@@ -1338,7 +1338,7 @@ fn verify_jwt(cfg: &tunneld_core::config::OriginJwtConfig, secret: &str, token: 
 
 fn cors_headers_for(
     req_headers: &[(String, Vec<u8>)],
-    cfg: &tunneld_core::config::OriginCorsConfig,
+    cfg: &opentun_core::config::OriginCorsConfig,
     preflight: bool,
 ) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
@@ -1430,7 +1430,7 @@ fn cors_headers_for(
 
 fn apply_request_headers(
     headers: &mut Vec<(String, Vec<u8>)>,
-    cfg: &tunneld_core::config::OriginHeaderRewriteConfig,
+    cfg: &opentun_core::config::OriginHeaderRewriteConfig,
 ) {
     for name in &cfg.request_remove {
         headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
@@ -1446,7 +1446,7 @@ fn apply_request_headers(
 
 fn apply_response_headers(
     headers: &mut Vec<(String, Vec<u8>)>,
-    cfg: &tunneld_core::config::OriginHeaderRewriteConfig,
+    cfg: &opentun_core::config::OriginHeaderRewriteConfig,
 ) {
     for name in &cfg.response_remove {
         headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
@@ -1463,7 +1463,7 @@ fn apply_response_headers(
 #[allow(clippy::too_many_arguments)]
 async fn forward_unix(
     framed: &mut Framed<
-        Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>,
+        Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
         FrameCodec,
     >,
     sock_path: &str,
@@ -1471,8 +1471,8 @@ async fn forward_unix(
     full_path: &str,
     upstream_headers: &[(String, Vec<u8>)],
     req_body: &[u8],
-    headers_cfgs: &[tunneld_core::config::OriginHeaderRewriteConfig],
-    cors_cfgs: &[tunneld_core::config::OriginCorsConfig],
+    headers_cfgs: &[opentun_core::config::OriginHeaderRewriteConfig],
+    cors_cfgs: &[opentun_core::config::OriginCorsConfig],
     req_headers: &[(String, Vec<u8>)],
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -1639,14 +1639,14 @@ async fn forward_unix(
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_ws(
-    mut framed: Framed<Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+    mut framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
     service_url: &str,
     method: &str,
     full_path: &str,
     upstream_headers: &[(String, Vec<u8>)],
     req_body: &[u8],
-    headers_cfgs: &[tunneld_core::config::OriginHeaderRewriteConfig],
-    cors_cfgs: &[tunneld_core::config::OriginCorsConfig],
+    headers_cfgs: &[opentun_core::config::OriginHeaderRewriteConfig],
+    cors_cfgs: &[opentun_core::config::OriginCorsConfig],
     req_headers: &[(String, Vec<u8>)],
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1716,7 +1716,7 @@ async fn forward_ws(
     };
 
     // TLS if wss.
-    let mut upstream: Box<dyn tunneld_core::transport::AsyncReadWrite + Send + Unpin> = if tls {
+    let mut upstream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin> = if tls {
         // Build rustls client config.
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -1857,16 +1857,16 @@ async fn forward_ws(
                     match r {
                         Ok(0) => {
                             // send BodyEnd
-                            let payload = match tunneld_proto::encode(&BodyEnd { trailers: vec![] }) { Ok(p)=>p, Err(_)=>break };
+                            let payload = match opentun_proto::encode(&BodyEnd { trailers: vec![] }) { Ok(p)=>p, Err(_)=>break };
                             let env = Envelope::new(MessageKind::BodyEnd, payload);
-                            if let Ok(frame) = tunneld_proto::encode(&env) { let _ = sink.send(Bytes::from(frame)).await; }
+                            if let Ok(frame) = opentun_proto::encode(&env) { let _ = sink.send(Bytes::from(frame)).await; }
                             break;
                         }
                         Ok(n) => {
                             let chunk = BodyChunk { bytes: buf[..n].to_vec() };
-                            let payload = match tunneld_proto::encode(&chunk) { Ok(p)=>p, Err(_)=>break };
+                            let payload = match opentun_proto::encode(&chunk) { Ok(p)=>p, Err(_)=>break };
                             let env = Envelope::new(MessageKind::BodyChunk, payload);
-                            if let Ok(frame) = tunneld_proto::encode(&env) {
+                            if let Ok(frame) = opentun_proto::encode(&env) {
                                 if sink.send(Bytes::from(frame)).await.is_err() { break; }
                             }
                         }
@@ -1876,9 +1876,9 @@ async fn forward_ws(
                 msg = futures::StreamExt::next(&mut stream) => {
                     match msg {
                         Some(Ok(b)) => {
-                            if let Ok(env) = tunneld_proto::decode::<Envelope>(&b) {
+                            if let Ok(env) = opentun_proto::decode::<Envelope>(&b) {
                                 if env.kind == MessageKind::BodyChunk {
-                                    if let Ok(c) = tunneld_proto::decode::<BodyChunk>(&env.payload) {
+                                    if let Ok(c) = opentun_proto::decode::<BodyChunk>(&env.payload) {
                                         if upstream.write_all(&c.bytes).await.is_err() { break; }
                                         let _ = upstream.flush().await;
                                     }

@@ -1,17 +1,17 @@
 [package]
-name = "tunneld-client"
+name = "opentun-client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "tunneld-client"
-path = "src/bin/tunneld-client.rs"
+name = "opentun-client"
+path = "src/bin/opentun-client.rs"
 
 [dependencies]
-tunneld-proto = { path = "../proto" }
-tunneld-core = { path = "../core" }
+opentun-proto = { path = "../proto" }
+opentun-core = { path = "../core" }
 tokio.workspace = true
 clap.workspace = true
 tracing.workspace = true
@@ -25,7 +25,7 @@ tokio-tungstenite = "0.24"
 quinn.workspace = true
 
 [features]
-otlp = ["tunneld-core/otlp"]
+otlp = ["opentun-core/otlp"]
 otel = ["otlp"]
 otlp-tracing = ["otlp"]
 tracing-otlp = ["otlp"]

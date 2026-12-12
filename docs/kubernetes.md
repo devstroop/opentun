@@ -39,10 +39,10 @@ Optionally filter by ingress class with `K8sConfig.ingress_class`.
 
 ## RBAC
 
-Apply `deploy/k8s/rbac.yaml` to grant the controller read access to ingresses:
+Apply `k8s/rbac.yaml` to grant the controller read access to ingresses:
 
 ```sh
-kubectl apply -f deploy/k8s/rbac.yaml
+kubectl apply -f k8s/rbac.yaml
 ```
 
 ## Limitations

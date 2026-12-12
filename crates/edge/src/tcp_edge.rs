@@ -607,22 +607,43 @@ async fn handle_http_proxy_inner(
         return Ok(());
     }
     // read request headers
+    const MAX_HEADER_LINE_LEN: usize = 8192;
     let mut header_bytes = Vec::new();
     let mut tmp = [0u8; 1];
+    let mut current_line_len = 0usize;
+    let mut headers_too_large = false;
     loop {
         match client.read(&mut tmp).await {
             Ok(0) => break,
             Ok(_) => {
                 header_bytes.push(tmp[0]);
+                if tmp[0] == b'\n' {
+                    current_line_len = 0;
+                } else {
+                    current_line_len += 1;
+                    if current_line_len > MAX_HEADER_LINE_LEN {
+                        headers_too_large = true;
+                        break;
+                    }
+                }
                 if header_bytes.ends_with(b"\r\n\r\n") {
                     break;
                 }
                 if header_bytes.len() > 65536 {
+                    headers_too_large = true;
                     break;
                 }
             }
             Err(_) => return Ok(()),
         }
+    }
+    if headers_too_large {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
     }
     let header_str = String::from_utf8_lossy(&header_bytes);
     let mut lines = header_str.split("\r\n");

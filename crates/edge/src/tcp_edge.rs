@@ -694,7 +694,9 @@ async fn handle_http_proxy_inner(
         let target = format!("{}:{}", acl_host, port);
         if !state.target_allowed(&target) {
             let _ = client
-                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             return Ok(());
         }

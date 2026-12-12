@@ -40,7 +40,7 @@ async fn udp_echo() {
             "dev".to_string(),
         )
         .await
-            .unwrap();
+        .unwrap();
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
 

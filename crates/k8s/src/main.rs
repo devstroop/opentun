@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use tunneld_control::k8s::{K8sConfig, K8sController};
-use tunneld_control::EdgeState;
+use tunneld_control::ControlState;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         edge_admin_token: args.edge_admin_token,
         ..Default::default()
     };
-    let state = Arc::new(EdgeState::new());
+    let state = Arc::new(ControlState::new());
     let controller = K8sController::new(config, state);
     tracing::info!("starting tunneld k8s ingress controller");
     controller.run().await

@@ -92,8 +92,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     );
     opentun_core::tls::install_crypto();
     // metrics
-    if opentun_core::metrics::install_prometheus().await.is_some() {
-        opentun_core::metrics::record_build_info();
+    // Build info is recorded by `install_prometheus` itself when it newly
+    // installs a recorder; calling `record_build_info` here as well would
+    // double-register the metric on the normal startup path.
+    if opentun_core::metrics::install_prometheus().await.is_none() {
+        tracing::warn!(
+            "Prometheus recorder not installed; /metrics will return fallback until a recorder is available"
+        );
     }
 
     let client_access_mode = args.dev_mode || args.service_token.is_some() || args.url.is_some();

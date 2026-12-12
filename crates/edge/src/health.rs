@@ -29,8 +29,12 @@ pub fn router(state: Option<Arc<EdgeState>>) -> Router {
         .route(
             "/metrics",
             get(|| async {
+                // Recorder installation happens during startup (see runtime.rs),
+                // not in the request path, to avoid lock contention and repeated
+                // install attempts while scraping. Fall back to the placeholder
+                // when no recorder is available.
                 match opentun_core::metrics::get_prometheus() {
-                    Some(handle) => opentun_core::metrics::render(&handle),
+                    Some(h) => opentun_core::metrics::render(&h),
                     None => "# metrics\n".to_string(),
                 }
             }),

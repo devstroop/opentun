@@ -414,6 +414,20 @@ async fn control_loop(
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
                                 let ip = open.target_host.clone();
+                                let target = format!("{}:{}", ip, open.target_port);
+                                if !config.load().target_allowed(&target) {
+                                    let ack = TcpAck {
+                                        ok: false,
+                                        error: Some("target denied by ACL".into()),
+                                    };
+                                    let _ = write_frame(
+                                        &mut send,
+                                        &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap()),
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                    continue;
+                                }
                                 let connect_result = tokio::time::timeout(
                                     std::time::Duration::from_secs(10),
                                     tokio::net::TcpStream::connect((ip.as_str(), open.target_port)),
@@ -469,6 +483,39 @@ async fn control_loop(
                                     Ok(r) => r,
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
+                                let target = if req.dst_ip.len() == 4 {
+                                    format!(
+                                        "{}.{}.{}.{}:{}",
+                                        req.dst_ip[0], req.dst_ip[1], req.dst_ip[2], req.dst_ip[3],
+                                        req.dst_port
+                                    )
+                                } else if req.dst_ip.len() == 16 {
+                                    let mut arr = [0u8; 16];
+                                    arr.copy_from_slice(&req.dst_ip);
+                                    format!("[{}]:{}", std::net::Ipv6Addr::from(arr), req.dst_port)
+                                } else {
+                                    tracing::warn!(
+                                        len = req.dst_ip.len(),
+                                        "invalid datagram dst_ip length; denying"
+                                    );
+                                    String::new()
+                                };
+                                if target.is_empty() || !config.load().target_allowed(&target) {
+                                    let resp = RegisterDatagramSessionResponse {
+                                        ok: false,
+                                        error: Some("target denied by ACL".into()),
+                                    };
+                                    if let Ok(payload) = opentun_proto::encode(&resp) {
+                                        let resp_env = Envelope::new(MessageKind::RegisterDatagramSessionResponse, payload);
+                                        if let Ok(bytes) = opentun_proto::encode(&resp_env) {
+                                            let _ = send.write_all(&(bytes.len() as u32).to_be_bytes()).await;
+                                            let _ = send.write_all(&bytes).await;
+                                            let _ = send.flush().await;
+                                        }
+                                    }
+                                    let _ = send.finish();
+                                    continue;
+                                }
                                 let ok = register_session_origin(
                                     req,
                                     &sessions,

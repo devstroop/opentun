@@ -769,7 +769,7 @@ pub struct EdgeState {
     >,
     /// Audit log for policy decisions.
     pub audit_log: Arc<opentun_control::admin::AuditLog>,
-    /// Per-app host:port target ACL allowlist (empty = allow all).
+    /// Per-app host:port target ACL allowlist (empty = deny all; use "*" to allow all).
     pub allowed_targets: Vec<String>,
     /// Concurrent stream/request limiter for eyeball backpressure.
     pub stream_limiter: Arc<opentun_core::backpressure::StreamLimiter>,

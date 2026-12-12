@@ -20,6 +20,8 @@ spec:
           args:
             - "--listen"
             - "0.0.0.0:4433"
+            - "--admin-listen"
+            - "0.0.0.0:20242"
             - "--config"
             - "/etc/opentun/edge.toml"
             - "--control-sync-endpoint"
@@ -35,6 +37,8 @@ spec:
               protocol: TCP
             - containerPort: 4433
               protocol: UDP
+            - containerPort: 20242
+              protocol: TCP
           volumeMounts:
             - name: config
               mountPath: /etc/opentun

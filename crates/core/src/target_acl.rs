@@ -87,12 +87,13 @@ pub fn allowed_targets_from_env() -> Vec<String> {
 /// IPv6 literals carrying a port must be bracketed (e.g. `[::1]:80`);
 /// unbracketed IPv6 addresses are treated as host-only (no port).
 ///
-/// An empty `allowed` list means "allow all" (backwards compatible). Entries
-/// may be exact `host:port`, `host:*` (any port), `*:port` (any host),
-/// `host` (any port for that host) or `*` (allow all).
+/// This check is **fail-closed**: an empty `allowed` list denies every target.
+/// To permit all targets explicitly, include an entry such as `*`, `any` or
+/// `all` in `allowed`. Entries may be exact `host:port`, `host:*` (any port),
+/// `*:port` (any host), `host` (any port for that host) or `*` (allow all).
 pub fn target_allowed(target: &str, allowed: &[String]) -> bool {
     if allowed.is_empty() {
-        return true;
+        return false;
     }
     let t = normalize_target(target);
     for a in allowed {
@@ -140,7 +141,14 @@ pub fn acl_allows_target(target: &str, allowed: &[String]) -> bool {
 }
 
 /// Check a target against a per-app ACL config, looking up the app's allowed
-/// targets. If the app is not present, falls back to the global list.
+/// targets.
+///
+/// Fail-closed semantics:
+/// - If a rule exists for `app`, its `targets` list is authoritative; an empty
+///   list denies all targets for that app (it does **not** fall back to the
+///   global list).
+/// - If no rule exists for `app`, the global list is consulted (which itself
+///   is fail-closed when empty).
 pub fn target_allowed_for_app(
     app: &str,
     target: &str,
@@ -149,9 +157,7 @@ pub fn target_allowed_for_app(
 ) -> bool {
     let app = normalize_target(app);
     if let Some(rule) = rules.iter().find(|r| normalize_target(&r.app) == app) {
-        if !rule.targets.is_empty() {
-            return target_allowed(target, &rule.targets);
-        }
+        return target_allowed(target, &rule.targets);
     }
     target_allowed(target, global)
 }
@@ -182,8 +188,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_allows_all() {
-        assert!(target_allowed("anything:1", &[]));
+    fn empty_denies_all() {
+        assert!(!target_allowed("anything:1", &[]));
+    }
+
+    #[test]
+    fn explicit_allow_all() {
+        let allowed = vec!["*".to_string()];
+        assert!(target_allowed("anything:1", &allowed));
     }
 
     #[test]

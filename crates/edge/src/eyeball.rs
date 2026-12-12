@@ -126,9 +126,36 @@ async fn handle_request_inner(
             .get(hyper::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "));
-        let ok = provided
-            .map(|t| opentun_core::auth::verify_secret_auto(t.as_bytes(), &expected))
-            .unwrap_or(false);
+        // Offload Argon2id verification (CPU-heavy, sync) off the Tokio
+        // hot path. Verification is performed on every request; no result
+        // cache is maintained.
+        let ok = match provided {
+            Some(t) => {
+                // Bound admission of concurrent Argon2 verifications to avoid
+                // unbounded spawn_blocking under load. Fail closed if saturated.
+                // Note: a timed-out verification cannot be cancelled, so this
+                // bounds admission rather than execution; abandoned tasks may
+                // briefly exceed the cap until they finish.
+                static VERIFY_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+                let permit = match VERIFY_SEM.try_acquire() {
+                    Ok(p) => p,
+                    Err(_) => return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE)),
+                };
+                let t = t.to_string();
+                let expected = expected.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    opentun_core::auth::verify_secret_auto(t.as_bytes(), &expected)
+                });
+                let res =
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
+                        Ok(Ok(v)) => v,
+                        _ => false,
+                    };
+                drop(permit);
+                res
+            }
+            None => false,
+        };
         if !ok {
             return Ok(error_response(StatusCode::UNAUTHORIZED));
         }
@@ -308,6 +335,18 @@ async fn handle_request_inner(
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let (parts, body) = req.into_parts();
+    // Bound request body size to avoid unbounded buffering.
+    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+    if let Some(cl) = parts
+        .headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if cl > MAX_BODY_BYTES {
+            return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
+        }
+    }
     let collected =
         match tokio::time::timeout(std::time::Duration::from_secs(30), body.collect()).await {
             Ok(Ok(c)) => c.to_bytes(),
@@ -320,6 +359,9 @@ async fn handle_request_inner(
                 return Ok(error_response(StatusCode::REQUEST_TIMEOUT));
             }
         };
+    if collected.len() > MAX_BODY_BYTES {
+        return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
+    }
     let has_body = parts
         .headers
         .get(hyper::header::CONTENT_LENGTH)
@@ -495,6 +537,8 @@ async fn handle_request_inner(
             let stream = framed.get_mut();
             let mut tmp = vec![0u8; 8192];
             let mut timed_out = false;
+            let mut too_large = false;
+            const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
             loop {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -503,7 +547,13 @@ async fn handle_request_inner(
                 .await
                 {
                     Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => body.extend_from_slice(&tmp[..n]),
+                    Ok(Ok(n)) => {
+                        if body.len() + n > MAX_BODY_BYTES {
+                            too_large = true;
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
                     Ok(Err(_)) => break,
                     Err(_) => {
                         timed_out = true;
@@ -513,6 +563,9 @@ async fn handle_request_inner(
             }
             if timed_out {
                 return Ok(error_response(StatusCode::GATEWAY_TIMEOUT));
+            }
+            if too_large {
+                return Ok(error_response(StatusCode::BAD_GATEWAY));
             }
             resp_body = body;
         }
@@ -572,6 +625,11 @@ async fn handle_request_inner(
                             break;
                         }
                     };
+                    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+                    if resp_body.len() + c.bytes.len() > MAX_BODY_BYTES {
+                        tracing::warn!("response body exceeds size limit");
+                        return Ok(error_response(StatusCode::BAD_GATEWAY));
+                    }
                     resp_body.extend(c.bytes);
                 }
                 MessageKind::BodyEnd => break,
@@ -775,20 +833,53 @@ async fn handle_oidc_login(
     resp
 }
 
+fn oidc_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(%e, "failed to build oidc http client; using default");
+                    reqwest::Client::default()
+                }
+            }
+        })
+        .clone()
+}
+
 async fn handle_oidc_callback(
     state: &Arc<EdgeState>,
     _host: &str,
     query: &str,
 ) -> Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>> {
-    // parse code/state
+    // parse code/state/error
     let mut code = String::new();
     let mut st = String::new();
+    let mut oauth_error = String::new();
     for part in query.split('&') {
         if let Some(v) = part.strip_prefix("code=") {
             code = url_decode(v);
         } else if let Some(v) = part.strip_prefix("state=") {
             st = url_decode(v);
+        } else if let Some(v) = part.strip_prefix("error=") {
+            oauth_error = url_decode(v);
         }
+    }
+
+    // Surface provider-reported errors and missing authorization codes before
+    // attempting a token exchange.
+    if !oauth_error.is_empty() {
+        tracing::warn!(error = %oauth_error, "oidc callback reported an error");
+        return error_response(StatusCode::BAD_REQUEST);
+    }
+    if code.is_empty() {
+        tracing::warn!("oidc callback missing authorization code");
+        return error_response(StatusCode::BAD_REQUEST);
     }
 
     let auth_req = state
@@ -841,7 +932,7 @@ async fn handle_oidc_callback(
     };
 
     // token exchange
-    let client = reqwest::Client::new();
+    let client = oidc_http_client();
     let mut params = HashMap::new();
     params.insert("grant_type", "authorization_code");
     params.insert("code", &code);
@@ -884,7 +975,7 @@ async fn handle_oidc_callback(
         let audience = cfg.client_id.clone().or_else(|| cfg.audience.clone());
 
         if let Some(url) = jwks_uri {
-            match reqwest::get(&url).await {
+            match client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(text) = resp.text().await {
                         if let Ok(c) = opentun_core::jwt::verify_oidc_id_token(
@@ -935,7 +1026,7 @@ async fn handle_oidc_callback(
             let issuer = cfg.issuer.clone().or_else(|| Some(disc.issuer.clone()));
             let audience = cfg.client_id.clone().or_else(|| cfg.audience.clone());
             if let Some(url) = jwks_uri {
-                match reqwest::get(&url).await {
+                match client.get(&url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(text) = resp.text().await {
                             if let Ok(c) = opentun_core::jwt::verify_oidc_id_token(

@@ -72,7 +72,7 @@ async fn run_with_allowed_internal(
 async fn run_quic(edge: SocketAddr, listen: SocketAddr, target: String) -> Result<()> {
     use quinn::crypto::rustls::QuicClientConfig;
     let client_config = dev_client_config();
-    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone()).unwrap();
+    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone())?;
     let client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     endpoint.set_default_client_config(client_config);

@@ -308,6 +308,18 @@ async fn handle_request_inner(
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let (parts, body) = req.into_parts();
+    // Bound request body size to avoid unbounded buffering.
+    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+    if let Some(cl) = parts
+        .headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if cl > MAX_BODY_BYTES {
+            return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
+        }
+    }
     let collected =
         match tokio::time::timeout(std::time::Duration::from_secs(30), body.collect()).await {
             Ok(Ok(c)) => c.to_bytes(),
@@ -320,6 +332,9 @@ async fn handle_request_inner(
                 return Ok(error_response(StatusCode::REQUEST_TIMEOUT));
             }
         };
+    if collected.len() > MAX_BODY_BYTES {
+        return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
+    }
     let has_body = parts
         .headers
         .get(hyper::header::CONTENT_LENGTH)
@@ -495,6 +510,8 @@ async fn handle_request_inner(
             let stream = framed.get_mut();
             let mut tmp = vec![0u8; 8192];
             let mut timed_out = false;
+            let mut too_large = false;
+            const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
             loop {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -503,7 +520,13 @@ async fn handle_request_inner(
                 .await
                 {
                     Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => body.extend_from_slice(&tmp[..n]),
+                    Ok(Ok(n)) => {
+                        if body.len() + n > MAX_BODY_BYTES {
+                            too_large = true;
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
                     Ok(Err(_)) => break,
                     Err(_) => {
                         timed_out = true;
@@ -513,6 +536,9 @@ async fn handle_request_inner(
             }
             if timed_out {
                 return Ok(error_response(StatusCode::GATEWAY_TIMEOUT));
+            }
+            if too_large {
+                return Ok(error_response(StatusCode::BAD_GATEWAY));
             }
             resp_body = body;
         }
@@ -572,6 +598,11 @@ async fn handle_request_inner(
                             break;
                         }
                     };
+                    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+                    if resp_body.len() + c.bytes.len() > MAX_BODY_BYTES {
+                        tracing::warn!("response body exceeds size limit");
+                        return Ok(error_response(StatusCode::BAD_GATEWAY));
+                    }
                     resp_body.extend(c.bytes);
                 }
                 MessageKind::BodyEnd => break,

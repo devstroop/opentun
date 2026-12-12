@@ -97,15 +97,43 @@ pub async fn handle_data_stream_inner(
                         || k.eq_ignore_ascii_case("upgrade")
                 });
                 // read raw body until EOF (only non-upgrade; upgrades keep stream open)
+                const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
                 let mut req_body = Vec::new();
                 if !is_upgrade {
                     let mut tmp = vec![0u8; 8192];
+                    let mut too_large = false;
                     loop {
                         match stream.read(&mut tmp).await {
                             Ok(0) => break,
-                            Ok(n) => req_body.extend_from_slice(&tmp[..n]),
+                            Ok(n) => {
+                                if req_body.len() + n > MAX_BODY_BYTES {
+                                    too_large = true;
+                                    break;
+                                }
+                                req_body.extend_from_slice(&tmp[..n]);
+                            }
                             Err(_) => break,
                         }
+                    }
+                    if too_large {
+                        // Send 413 and return without forwarding.
+                        let mut framed = Framed::new(stream, FrameCodec::new());
+                        let resp_head = HttpResponseHead {
+                            status: 413,
+                            headers: vec![],
+                            has_body: true,
+                        };
+                        if send_head(&mut framed, resp_head).await.is_ok() {
+                            let _ = send_chunk(
+                                &mut framed,
+                                BodyChunk {
+                                    bytes: b"request body too large".to_vec(),
+                                },
+                            )
+                            .await;
+                            let _ = send_end(&mut framed).await;
+                        }
+                        return;
                     }
                 }
                 let framed = Framed::new(stream, FrameCodec::new());
@@ -159,7 +187,9 @@ pub async fn handle_data_stream_inner(
                     _ => return,
                 };
                 // collect request body until BodyEnd
+                const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
                 let mut req_body: Vec<u8> = Vec::new();
+                let mut body_too_large = false;
                 if head.has_body {
                     let mut body_timed_out = false;
                     let mut body_complete = false;
@@ -196,6 +226,11 @@ pub async fn handle_data_stream_inner(
                                                 break;
                                             }
                                         };
+                                        if req_body.len() + c.bytes.len() > MAX_BODY_BYTES {
+                                            body_too_large = true;
+                                            body_failed = true;
+                                            break;
+                                        }
                                         req_body.extend(c.bytes);
                                     }
                                     MessageKind::BodyEnd => {
@@ -213,6 +248,10 @@ pub async fn handle_data_stream_inner(
                     }
                     if body_timed_out {
                         send_simple_error(&mut framed, 408, b"request body timeout").await;
+                        return;
+                    }
+                    if body_too_large {
+                        send_simple_error(&mut framed, 413, b"request body too large").await;
                         return;
                     }
                     if body_failed || !body_complete {
@@ -691,6 +730,7 @@ pub async fn handle_data_stream_inner(
                         }
                     }
                     let (_parts, body) = resp.into_parts();
+                    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
                     let collected = match tokio::time::timeout(
                         std::time::Duration::from_secs(30),
                         body.collect(),
@@ -743,6 +783,26 @@ pub async fn handle_data_stream_inner(
                             return;
                         }
                     };
+                    if collected.len() > MAX_BODY_BYTES {
+                        tracing::warn!("upstream response body exceeds size limit");
+                        let resp_head = HttpResponseHead {
+                            status: 502,
+                            headers: vec![],
+                            has_body: true,
+                        };
+                        if send_head(&mut framed, resp_head).await.is_err() {
+                            return;
+                        }
+                        let _ = send_chunk(
+                            &mut framed,
+                            BodyChunk {
+                                bytes: b"response too large".to_vec(),
+                            },
+                        )
+                        .await;
+                        let _ = send_end(&mut framed).await;
+                        return;
+                    }
                     let has_body =
                         !(status == 204 || status == 304 || (100..=199).contains(&status));
                     let resp_head = HttpResponseHead {
@@ -1598,6 +1658,7 @@ async fn forward_unix(
         }
     }
 
+    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
     let mut body = Vec::new();
     if !(status == 204 || status == 304 || (100..=199).contains(&status)) {
         if chunked {
@@ -1605,11 +1666,21 @@ async fn forward_unix(
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) => break,
-                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        if body.len() + n > MAX_BODY_BYTES {
+                            send_simple_error(framed, 502, b"response too large").await;
+                            return;
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
                     Err(_) => break,
                 }
             }
         } else if let Some(cl) = content_length {
+            if cl > MAX_BODY_BYTES {
+                send_simple_error(framed, 502, b"response too large").await;
+                return;
+            }
             body.resize(cl, 0);
             let _ = reader.read_exact(&mut body).await;
         } else {
@@ -1617,7 +1688,13 @@ async fn forward_unix(
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) => break,
-                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        if body.len() + n > MAX_BODY_BYTES {
+                            send_simple_error(framed, 502, b"response too large").await;
+                            return;
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
                     Err(_) => break,
                 }
             }
@@ -1925,6 +2002,7 @@ async fn forward_ws(
             chunked = true;
         }
     }
+    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
     let mut body = Vec::new();
     if has_body {
         if chunked {
@@ -1932,11 +2010,21 @@ async fn forward_ws(
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) => break,
-                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        if body.len() + n > MAX_BODY_BYTES {
+                            send_simple_error(&mut framed, 502, b"response too large").await;
+                            return;
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
                     Err(_) => break,
                 }
             }
         } else if let Some(cl) = content_length {
+            if cl > MAX_BODY_BYTES {
+                send_simple_error(&mut framed, 502, b"response too large").await;
+                return;
+            }
             body.resize(cl, 0);
             let _ = reader.read_exact(&mut body).await;
         } else {
@@ -1944,7 +2032,13 @@ async fn forward_ws(
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) => break,
-                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        if body.len() + n > MAX_BODY_BYTES {
+                            send_simple_error(&mut framed, 502, b"response too large").await;
+                            return;
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
                     Err(_) => break,
                 }
             }

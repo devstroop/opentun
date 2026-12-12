@@ -236,8 +236,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
 
     // metrics
-    if opentun_core::metrics::install_prometheus().await.is_some() {
-        opentun_core::metrics::record_build_info();
+    // `install_prometheus` records build info itself when it newly installs a
+    // recorder, so we must not call `record_build_info` again here (that would
+    // double-register the build_info metric on the normal startup path).
+    if opentun_core::metrics::install_prometheus().await.is_none() {
+        tracing::warn!(
+            "Prometheus recorder not installed; /metrics will return fallback until a recorder is available"
+        );
     }
 
     let admin_addr: SocketAddr = args.admin_listen.parse()?;

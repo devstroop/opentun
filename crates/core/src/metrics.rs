@@ -11,7 +11,11 @@ pub async fn install_prometheus() -> Option<PrometheusHandle> {
     let _guard = INSTALL_LOCK.lock().await;
     if HANDLE.get().is_none() {
         if let Ok(h) = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder() {
-            let _ = HANDLE.set(h);
+            // `set` only succeeds for the first successful install; record build
+            // info at that point so lazily installed recorders are not missing it.
+            if HANDLE.set(h).is_ok() {
+                record_build_info();
+            }
         }
     }
     HANDLE.get().cloned()

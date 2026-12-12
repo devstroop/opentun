@@ -66,6 +66,7 @@ async fn run_e2e(service_url: &str) -> String {
 
     let ingress_table = IngressTable {
         rules: vec![make_rule(service_url)],
+        allowed_targets: vec!["*".to_string()],
         ..Default::default()
     };
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));
@@ -216,6 +217,7 @@ async fn ws_upgrade_target() {
     tokio::spawn(run_edge(edge_cfg, state.clone()));
     let ingress_table = IngressTable {
         rules: vec![make_rule(&service_url)],
+        allowed_targets: vec!["*".to_string()],
         ..Default::default()
     };
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));

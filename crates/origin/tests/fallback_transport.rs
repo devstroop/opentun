@@ -8,9 +8,50 @@ fn bin(name: &str) -> std::path::PathBuf {
     if let Ok(p) = std::env::var(format!("CARGO_BIN_EXE_{}", name)) {
         return std::path::PathBuf::from(p);
     }
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/debug")
-        .join(name)
+
+    let mut searched: Vec<std::path::PathBuf> = Vec::new();
+
+    // Resolve the binary relative to the test executable's location. Depending
+    // on the Cargo version/layout, the test binary may live several levels
+    // below the directory that holds the compiled binaries, so walk up the
+    // ancestor chain looking for it. Bound the walk to the target directory
+    // hierarchy so an unrelated same-named file higher up cannot be selected.
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1) {
+            if !dir
+                .components()
+                .any(|c| c.as_os_str() == std::ffi::OsStr::new("target"))
+            {
+                break;
+            }
+            let candidate = dir.join(name);
+            searched.push(candidate.clone());
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    // Fallback for direct invocation / unusual layouts.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for target_dir in ["target/debug", "target/llvm-cov-target/debug", "target/release"] {
+        // target_dir is relative to workspace root, two levels above crate dir
+        let candidate = manifest_dir.join("../..").join(target_dir).join(name);
+        searched.push(candidate.clone());
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    panic!(
+        "binary `{}` not found; searched:\n{}",
+        name,
+        searched
+            .iter()
+            .map(|p| format!("  {}", p.display()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 #[test]

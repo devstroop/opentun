@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["std", "dev-tls", "webpki-roots"]
+default = ["std", "webpki-roots"]
 std = []
 # Optional ACME provisioning (off by default).
 acme = []

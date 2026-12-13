@@ -11,6 +11,8 @@ coverage:
 ignore:
   - "fuzz/**"
   - "examples/**"
+  - "docs/**"
+  - "scripts/**"
   - "target/**"
   - "**/tests/**"
 

@@ -1,3 +1,4 @@
+#![cfg(feature = "dev-tls")]
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::thread::sleep;

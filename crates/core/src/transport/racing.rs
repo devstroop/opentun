@@ -335,6 +335,8 @@ where
     if let Some(err) = errors.into_iter().flatten().next() {
         return Err(err);
     }
+    // Fallback: no errors were collected (should not happen when candidates
+    // is non-empty). Return a synthetic default error.
     Err(E::default())
 }
 
@@ -460,5 +462,12 @@ mod async_racing_tests {
             .await
             .unwrap();
         assert_eq!(res, 11);
+    }
+
+    #[tokio::test]
+    async fn empty_candidates_returns_default() {
+        let cands: [Transport; 0] = [];
+        let res: Result<i32, &str> = race_futures(cands, |_t| async move { Ok(1) }).await;
+        assert!(res.is_err());
     }
 }

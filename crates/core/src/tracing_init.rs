@@ -276,29 +276,26 @@ pub fn init_with_options_and_otlp(
         }
     }
 
+    // Apply the OTLP layer to the base registry first so its subscriber type
+    // matches `tracing_subscriber::Registry` (feature-gated).
+    #[cfg(feature = "otlp")]
+    let reg = tracing_subscriber::registry().with(otlp_layer);
+    #[cfg(not(feature = "otlp"))]
+    let reg = tracing_subscriber::registry();
+
     if json {
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
             .json()
             .with_current_span(true)
             .with_filter(stderr_filter);
-        let reg = tracing_subscriber::registry()
-            .with(base_filter)
-            .with(fmt_layer)
-            .with(broadcast_layer);
-        #[cfg(feature = "otlp")]
-        let reg = reg.with(otlp_layer);
+        let reg = reg.with(base_filter).with(fmt_layer).with(broadcast_layer);
         let _ = reg.try_init();
     } else {
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
             .with_filter(stderr_filter);
-        let reg = tracing_subscriber::registry()
-            .with(base_filter)
-            .with(fmt_layer)
-            .with(broadcast_layer);
-        #[cfg(feature = "otlp")]
-        let reg = reg.with(otlp_layer);
+        let reg = reg.with(base_filter).with(fmt_layer).with(broadcast_layer);
         let _ = reg.try_init();
     }
 }

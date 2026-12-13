@@ -110,7 +110,8 @@ mod tests {
         let d1 = b.next_backoff();
         assert!(d1 >= Duration::from_millis(10));
         let d2 = b.next_backoff();
-        assert!(d2 >= d1 || true);
+        // jitter is disabled (0.0), so delays are deterministic and monotonic.
+        assert!(d2 >= d1);
         assert_eq!(b.attempts(), 2);
         b.reset();
         assert_eq!(b.attempts(), 0);

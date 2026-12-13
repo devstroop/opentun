@@ -82,11 +82,13 @@ pub fn dev_server_config() -> Arc<ServerConfig> {
 // ---------------------------------------------------------------------------
 
 pub fn install_crypto() {
+    // Attempt to select aws-lc-rs; this is a no-op (AlreadyInstalled) when
+    // another provider was installed earlier by an embedding process.
+    let install_result = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
-        // A provider is already installed (rustls does not allow replacing it).
-        // Warn if it does not advertise ML-KEM (X25519MLKEM768), which depends
-        // on aws-lc-rs; an embedding process that installed ring first will not
-        // get ML-KEM support.
+        // Warn if the active provider does not advertise ML-KEM
+        // (X25519MLKEM768), which depends on aws-lc-rs.
         let has_mlkem = existing
             .kx_groups
             .iter()
@@ -96,9 +98,7 @@ pub fn install_crypto() {
                 "crypto provider already installed without ML-KEM support; aws-lc-rs features may be unavailable"
             );
         }
-        return;
-    }
-    if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
+    } else if let Err(err) = install_result {
         tracing::warn!(?err, "failed to install aws-lc-rs crypto provider");
     }
 }

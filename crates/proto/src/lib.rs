@@ -271,36 +271,106 @@ pub struct HttpRequestHead {
     pub uri: String,
     pub headers: Vec<(String, Vec<u8>)>,
     pub has_body: bool,
+    /// Carried for in-process use only; deliberately not serialized so the
+    /// on-wire form stays at four fields for rolling-upgrade compatibility
+    /// with older peers (see custom Deserialize below).
+    #[serde(skip_serializing)]
     pub content_length: Option<usize>,
 }
 
-// Custom Deserialize is required because postcard uses sequence-based encoding
-// and does not support #[serde(default)] on derived structs. `content_length`
-// is always serialized (even when None) so that the field count is stable
-// across peers; the helper keeps a default for compatibility with older peers
-// that omit the trailing field.
+// Custom Deserialize is required because postcard uses sequence-based encoding.
+// The on-wire form carries only the first four fields; `content_length` is an
+// in-process-only value that is never serialized, so older (four-field) peers
+// and any payload that omits the trailing field decode cleanly.
 impl<'de> serde::Deserialize<'de> for HttpRequestHead {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        struct HttpRequestHeadHelper {
-            method: String,
-            uri: String,
-            headers: Vec<(String, Vec<u8>)>,
-            has_body: bool,
-            #[serde(default)]
-            content_length: Option<usize>,
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = HttpRequestHead;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "HttpRequestHead")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let method: String = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing method"))?;
+                let uri: String = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing uri"))?;
+                let headers: Vec<(String, Vec<u8>)> = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing headers"))?;
+                let has_body: bool = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing has_body"))?;
+                // Backward-compatible: older payloads (or the current four-field
+                // wire form) omit this trailing field. A clean end-of-buffer is
+                // treated as absent; any other read error (e.g. a malformed
+                // present value) is propagated.
+                let content_length: Option<usize> = match seq.next_element::<Option<usize>>() {
+                    Ok(v) => v.flatten(),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("end of buffer")
+                            || msg.contains("expected more data")
+                        {
+                            None
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                Ok(HttpRequestHead {
+                    method,
+                    uri,
+                    headers,
+                    has_body,
+                    content_length,
+                })
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut method: Option<String> = None;
+                let mut uri: Option<String> = None;
+                let mut headers: Option<Vec<(String, Vec<u8>)>> = None;
+                let mut has_body: Option<bool> = None;
+                let mut content_length: Option<usize> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "method" => method = Some(map.next_value()?),
+                        "uri" => uri = Some(map.next_value()?),
+                        "headers" => headers = Some(map.next_value()?),
+                        "has_body" => has_body = Some(map.next_value()?),
+                        "content_length" => {
+                            content_length = map.next_value::<Option<usize>>()?
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(HttpRequestHead {
+                    method: method
+                        .ok_or_else(|| serde::de::Error::custom("missing method"))?,
+                    uri: uri.ok_or_else(|| serde::de::Error::custom("missing uri"))?,
+                    headers: headers
+                        .ok_or_else(|| serde::de::Error::custom("missing headers"))?,
+                    has_body: has_body
+                        .ok_or_else(|| serde::de::Error::custom("missing has_body"))?,
+                    content_length,
+                })
+            }
         }
-        let helper = HttpRequestHeadHelper::deserialize(deserializer)?;
-        Ok(HttpRequestHead {
-            method: helper.method,
-            uri: helper.uri,
-            headers: helper.headers,
-            has_body: helper.has_body,
-            content_length: helper.content_length,
-        })
+        const FIELDS: &[&str] = &["method", "uri", "headers", "has_body", "content_length"];
+        deserializer.deserialize_struct("HttpRequestHead", FIELDS, V)
     }
 }
 

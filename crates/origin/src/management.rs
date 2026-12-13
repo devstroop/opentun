@@ -1050,9 +1050,10 @@ mod tests {
     #[tokio::test]
     async fn diagnostic_bundle_handler_unauthorized_without_token() {
         let state = make_state();
-        // set admin token
+        // Disable loopback so the no-token request is not authorized.
         let mut st = (*state).clone();
-        // ManagementState may not be Clone? check; instead use state with access token? skip auth by None
+        st.loopback = false;
+        let state = Arc::new(st);
         let resp = diagnostic_bundle_handler(
             Extension(state),
             HeaderMap::new(),
@@ -1060,8 +1061,7 @@ mod tests {
             ClientAddr(None),
         )
         .await;
-        // loopback default? authorized checks token; state has no admin_token? make_state sets loopback true maybe authorized true. Just assert not 500.
-        assert!(resp.status() == StatusCode::OK || resp.status() == StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
 

@@ -266,7 +266,7 @@ pub fn init_with_options_and_otlp(
                 opentelemetry::global::set_text_map_propagator(
                     opentelemetry_sdk::propagation::TraceContextPropagator::new(),
                 );
-                let tracer = provider.tracer("opentun");
+                let tracer = provider.tracer("tunneld");
                 let layer = tracing_opentelemetry::layer().with_tracer(tracer);
                 otlp_layer = Some(layer);
             }
@@ -276,25 +276,26 @@ pub fn init_with_options_and_otlp(
         }
     }
 
-    // Apply the OTLP layer to the base registry first so its subscriber type
-    // matches `tracing_subscriber::Registry` (feature-gated).
-    #[cfg(feature = "otlp")]
-    let reg = tracing_subscriber::registry().with(otlp_layer);
-    #[cfg(not(feature = "otlp"))]
-    let reg = tracing_subscriber::registry();
-
     if json {
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
             .json()
             .with_current_span(true)
             .with_filter(stderr_filter);
+        #[cfg(feature = "otlp")]
+        let reg = tracing_subscriber::registry().with(otlp_layer);
+        #[cfg(not(feature = "otlp"))]
+        let reg = tracing_subscriber::registry();
         let reg = reg.with(base_filter).with(fmt_layer).with(broadcast_layer);
         let _ = reg.try_init();
     } else {
         let fmt_layer = tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
             .with_filter(stderr_filter);
+        #[cfg(feature = "otlp")]
+        let reg = tracing_subscriber::registry().with(otlp_layer);
+        #[cfg(not(feature = "otlp"))]
+        let reg = tracing_subscriber::registry();
         let reg = reg.with(base_filter).with(fmt_layer).with(broadcast_layer);
         let _ = reg.try_init();
     }

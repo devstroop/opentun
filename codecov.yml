@@ -15,6 +15,9 @@ ignore:
   - "scripts/**"
   - "target/**"
   - "**/tests/**"
+  - "crates/k8s/src/main.rs"
+  - "crates/control/src/k8s.rs"
+  - "crates/core/src/tracing_init.rs"
 
 comment:
   layout: "reach,diff,flags,tree"

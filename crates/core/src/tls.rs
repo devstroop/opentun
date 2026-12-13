@@ -1171,3 +1171,30 @@ pub fn control_sync_mtls_server_config(
 ) -> Result<Arc<ServerConfig>> {
     mtls_server_config_pem(ca, cert, key)
 }
+
+#[cfg(not(feature = "dev-tls"))]
+pub fn dev_client_config() -> Arc<ClientConfig> {
+    install_crypto();
+    client_config(None, None).unwrap_or_else(|_| {
+        panic!("dev-tls disabled: no CA roots available; provide a ca_path or enable webpki-roots")
+    })
+}
+
+#[cfg(not(feature = "dev-tls"))]
+pub fn dev_http2_client_config() -> Arc<ClientConfig> {
+    install_crypto();
+    let mut roots = rustls::RootCertStore::empty();
+    #[cfg(feature = "webpki-roots")]
+    {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    if roots.is_empty() {
+        panic!("dev-tls disabled: no CA roots available; provide a ca_path or enable webpki-roots");
+    }
+    let versions = supported_versions(None);
+    let mut cfg = ClientConfig::builder_with_protocol_versions(&versions)
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Arc::new(cfg)
+}

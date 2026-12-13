@@ -1325,4 +1325,14 @@ mod connection_validation_tests {
         assert!(!validate_http_request_head("GET", "", &[]));
         assert!(!validate_http_request_head("GET", "/a b", &[]));
     }
+
+    #[test]
+    fn invalid_header_name_or_value() {
+        let headers = vec![("Bad:Name".to_string(), b"v".to_vec())];
+        assert!(!validate_http_request_head("GET", "/", &headers));
+        let headers = vec![("X".to_string(), b"v\r\n".to_vec())];
+        assert!(!validate_http_request_head("GET", "/", &headers));
+        let headers = vec![("".to_string(), b"v".to_vec())];
+        assert!(!validate_http_request_head("GET", "/", &headers));
+    }
 }

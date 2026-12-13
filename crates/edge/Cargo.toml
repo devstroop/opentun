@@ -10,15 +10,17 @@ name = "opentun-edge"
 path = "src/bin/opentun-edge.rs"
 
 [features]
-default = ["dev-tls"]
+default = ["dev-tls", "webpki-roots"]
 acme = ["opentun-core/acme"]
 sni-passthrough = []
 sni_passthrough = ["sni-passthrough"]
 passthrough = ["sni-passthrough"]
 tls-passthrough = ["sni-passthrough"]
 tls_passthrough = ["sni-passthrough"]
-dev-tls = ["opentun-core/dev-tls"]
-otlp = ["opentun-core/otlp"]
+dev-tls = ["opentun-core/dev-tls", "opentun-control/dev-tls"]
+webpki-roots = ["opentun-core/webpki-roots", "opentun-control/webpki-roots"]
+production = ["acme", "sni-passthrough", "otlp", "webpki-roots"]
+otlp = ["opentun-core/otlp", "opentun-control/otlp"]
 otel = ["otlp"]
 otlp-tracing = ["otlp"]
 tracing-otlp = ["otlp"]
@@ -26,8 +28,8 @@ opentelemetry = ["otlp"]
 
 [dependencies]
 opentun-proto = { path = "../proto" }
-opentun-core = { path = "../core" }
-opentun-control = { path = "../control" }
+opentun-core = { path = "../core", default-features = false }
+opentun-control = { path = "../control", default-features = false }
 tokio.workspace = true
 tokio-util.workspace = true
 bytes.workspace = true

@@ -678,3 +678,117 @@ impl AuditStore for ExternalAuditStore {
         g.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inmemory_record_list_cap_clear() {
+        let store = InMemoryAuditStore::new(2);
+        let e1 = store.record("a", "act1", "t1", None);
+        assert_eq!(e1.id, 1);
+        store.record("b", "act2", "t2", Some("d".into()));
+        store.record("c", "act3", "t3", None);
+        let all = store.list(None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].action, "act3");
+        assert_eq!(all[1].action, "act2");
+        assert_eq!(store.count(), 2);
+        store.clear();
+        assert_eq!(store.count(), 0);
+        assert!(store.list(None).is_empty());
+    }
+
+    #[test]
+    fn inmemory_list_limit() {
+        let store = InMemoryAuditStore::default();
+        for i in 0..5 {
+            store.record("a", &format!("act{}", i), "t", None);
+        }
+        assert_eq!(store.list(Some(3)).len(), 3);
+    }
+
+    #[test]
+    fn file_store_persist_and_reload() {
+        let dir = std::env::temp_dir().join(format!("audit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        {
+            let store = FileAuditStore::with_capacity(&path, 10);
+            store.record("a", "act1", "t1", Some("d".into()));
+            store.record("b", "act2", "t2", None);
+        }
+        // reload
+        let store2 = FileAuditStore::open(&path);
+        let items = store2.list(None);
+        assert_eq!(items.len(), 2);
+        // newest first
+        assert_eq!(items[0].action, "act2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_store_trim_on_load() {
+        let dir = std::env::temp_dir().join(format!("audit-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        // write more than max as JSONL
+        let mut buf = String::new();
+        for i in 0..5 {
+            let e = AuditEntry {
+                id: i as u64 + 1,
+                timestamp_secs: 0,
+                actor: "a".into(),
+                action: format!("act{}", i),
+                target: "t".into(),
+                detail: None,
+            };
+            buf.push_str(&serde_json::to_string(&e).unwrap());
+            buf.push('\n');
+        }
+        std::fs::write(&path, buf).unwrap();
+        let store = FileAuditStore::with_capacity(&path, 2);
+        let items = store.list(None);
+        assert_eq!(items.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_log_wrapper_and_box_arc() {
+        let log = AuditLog::new(4usize);
+        log.record("x", "y", "z", None);
+        assert_eq!(log.list(None).len(), 1);
+        let b: Box<dyn AuditStore> = Box::new(InMemoryAuditStore::new(2));
+        b.record("a", "b", "c", None);
+        assert_eq!(b.count(), 1);
+        let arc: Arc<dyn AuditStore> = Arc::new(InMemoryAuditStore::new(2));
+        arc.record("a", "b", "c", None);
+        assert_eq!(arc.count(), 1);
+    }
+
+    #[test]
+    fn external_store_basic() {
+        let s = ExternalAuditStore::with_capacity("http://x", 2);
+        s.record("a", "b", "c", None);
+        s.record("a", "b", "c", None);
+        s.record("a", "b", "c", None);
+        assert_eq!(s.count(), 2);
+    }
+
+    #[test]
+    fn clear_persists_empty() {
+        let dir = std::env::temp_dir().join(format!("audit-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let store = FileAuditStore::with_capacity(&path, 10);
+        store.record("a", "act", "t", None);
+        store.clear();
+        let store2 = FileAuditStore::open(&path);
+        assert!(store2.list(None).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -2342,4 +2342,16 @@ mod tests {
         let headers = vec![("X".to_string(), b"v\r\n".to_vec())];
         assert!(!validate_http1_head("GET", "/path", &headers));
     }
+
+    #[test]
+    fn verify_jwt_hs_invalid() {
+        use opentun_core::config::OriginJwtConfig;
+        let cfg = OriginJwtConfig::default();
+        assert!(!verify_jwt(&cfg, "", "token"));
+        let cfg2 = OriginJwtConfig {
+            algorithm: Some("HS256".into()),
+            ..Default::default()
+        };
+        assert!(!verify_jwt(&cfg2, "secret", "not-a-jwt"));
+    }
 }

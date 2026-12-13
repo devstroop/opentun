@@ -5,9 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["dev-tls", "webpki-roots"]
+dev-tls = ["opentun-core/dev-tls", "opentun-control/dev-tls"]
+webpki-roots = ["opentun-core/webpki-roots", "opentun-control/webpki-roots"]
+otlp = ["opentun-core/otlp", "opentun-control/otlp"]
+production = ["otlp", "webpki-roots"]
+
 [dependencies]
-opentun-control = { path = "../control" }
-opentun-core = { path = "../core" }
+opentun-control = { path = "../control", default-features = false }
+opentun-core = { path = "../core", default-features = false }
 tokio.workspace = true
 clap = { workspace = true }
 tracing = { workspace = true }

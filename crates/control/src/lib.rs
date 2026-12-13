@@ -1,3 +1,4 @@
+//! Control plane for opentun: admin API, tenant/token authority, OIDC/RBAC/ACME, audit log, K8s sync.
 pub mod admin;
 pub mod k8s;
 pub mod policy;

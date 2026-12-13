@@ -1,8 +1,9 @@
+//! Origin daemon for opentun: supervisor, ingress table, L7 middleware, HTTP/TCP/UDP proxy, management API.
 pub mod connection;
 pub mod error;
 pub mod ingress;
 pub mod proxy;
-mod runtime;
+pub mod runtime;
 pub mod supervisor;
 
 pub use connection::OriginConnection;

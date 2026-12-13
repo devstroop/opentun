@@ -1,6 +1,6 @@
 # opentun
 
-[![codecov](https://codecov.io/gh/devstroop/opentun/branch/master/graph/badge.svg)](https://codecov.io/gh/devstroop/opentun)
+[![CI](https://github.com/devstroop/opentun/actions/workflows/ci.yml/badge.svg)](https://github.com/devstroop/opentun/actions/workflows/ci.yml) [![codecov](https://codecov.io/gh/devstroop/opentun/branch/master/graph/badge.svg)](https://codecov.io/gh/devstroop/opentun) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/devstroop/opentun)](https://github.com/devstroop/opentun/releases) [![Rust](https://img.shields.io/badge/rust-1.100%2B-orange)](https://www.rust-lang.org) [![Last commit](https://img.shields.io/github/last-commit/devstroop/opentun)](https://github.com/devstroop/opentun/commits/master)
 
 A self-hosted Rust reverse-tunnel, L4/L7 proxy, and L3 private networking stack: **QUIC** (with **HTTP/2**, **Yamux/TLS**, and **WebSocket** fallback racing) connecting private **origin** daemons (`opentun-origin`), **edge** PoPs (`opentun-edge`), and access **clients** (`opentun-client`) without opening inbound firewall ports.
 
@@ -14,7 +14,7 @@ flowchart LR
   Origin --> Upstream["Private Services<br/>http:// · tcp:// · udp://"]
 ```
 
-> Full visual overview: [01-overview-topology.svg](docs/architecture/diagrams/01-overview-topology.svg) · Complete guide: [Architecture Book](docs/architecture.md)
+> Full visual overview: [01-overview-topology.svg](docs/explanation/architecture/diagrams/01-overview-topology.svg) · Complete guide: [Architecture Book](docs/explanation/architecture.md)
 
 ## Features
 
@@ -40,16 +40,18 @@ flowchart LR
 
 ## Documentation & Architecture Book
 
-- [Architecture Index](docs/architecture.md)
-  - [01 — System Overview & Transports](docs/architecture/01-overview-and-transports.md)
-  - [02 — Control Plane, HA & Wire Protocol](docs/architecture/02-control-plane-and-ha.md)
-  - [03 — Data Plane, Routing & L7 Ingress](docs/architecture/03-data-plane-and-ingress.md)
-  - [04 — L3 Mesh, Split-DNS & Quick Tunnels](docs/architecture/04-l3-mesh-and-split-dns.md)
-  - [05 — Multi-PoP Mesh & Kubernetes](docs/architecture/05-multipop-and-k8s.md)
-  - [06 — Security, Resilience & Observability](docs/architecture/06-security-resilience-observability.md)
-  - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/architecture/07-ecosystem-comparison.md)
-- [Configuration reference](docs/configuration.md)
-- [Kubernetes deployment](docs/kubernetes.md)
+- [Architecture Index](docs/explanation/architecture.md)
+  - [01 — System Overview & Transports](docs/explanation/architecture/01-overview-and-transports.md)
+  - [02 — Control Plane, HA & Wire Protocol](docs/explanation/architecture/02-control-plane-and-ha.md)
+  - [03 — Data Plane, Routing & L7 Ingress](docs/explanation/architecture/03-data-plane-and-ingress.md)
+  - [04 — L3 Mesh, Split-DNS & Quick Tunnels](docs/explanation/architecture/04-l3-mesh-and-split-dns.md)
+  - [05 — Multi-PoP Mesh & Kubernetes](docs/explanation/architecture/05-multipop-and-k8s.md)
+  - [06 — Security, Resilience & Observability](docs/explanation/architecture/06-security-resilience-observability.md)
+  - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/explanation/architecture/07-ecosystem-comparison.md)
+- [Quickstart](docs/tutorials/quickstart.md)
+- [Configuration reference](docs/reference/configuration.md)
+- [Kubernetes deployment](docs/how-to/deploy-kubernetes.md)
+- [Troubleshooting](docs/how-to/troubleshooting.md)
 - [Examples](examples/README.md)
 
 ## Build & Test

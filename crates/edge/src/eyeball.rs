@@ -1072,7 +1072,10 @@ async fn handle_oidc_callback(
         return error_response(StatusCode::BAD_REQUEST);
     }
 
-    let secret = read_secret(state).unwrap_or_default();
+    let Some(secret) = read_secret(state) else {
+        tracing::error!("oidc callback missing session signing secret");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     let cookie_val = opentun_control::policy::sign_session_cookie(&claims, &secret);
     if cookie_val.is_empty() {
         tracing::error!("session token encoding failed");

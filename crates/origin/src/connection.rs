@@ -419,13 +419,13 @@ async fn control_loop(
                                         let mut send = send;
                                         let mut recv = recv;
                                         let ip = open.target_host.clone();
-                                        let target = format!("{}:{}", ip, open.target_port);
-                                        let mut allowed = config.load().effective_allowed_targets();
-                                        for t in opentun_core::allowed_targets_from_env() {
-                                            if !allowed.contains(&t) {
-                                                allowed.push(t);
-                                            }
-                                        }
+                                        let acl_host = if ip.contains(':') && !ip.starts_with('[') {
+                                            format!("[{}]", ip)
+                                        } else {
+                                            ip.clone()
+                                        };
+                                        let target = format!("{}:{}", acl_host, open.target_port);
+                                        let allowed = config.load().effective_allowed_targets_with_env();
                                         if !opentun_core::target_allowed(&target, &allowed) {
                                             let ack = TcpAck {
                                                 ok: false,
@@ -527,12 +527,7 @@ async fn control_loop(
                                     );
                                     String::new()
                                 };
-                                let mut allowed = config.load().effective_allowed_targets();
-                                for t in opentun_core::allowed_targets_from_env() {
-                                    if !allowed.contains(&t) {
-                                        allowed.push(t);
-                                    }
-                                }
+                                let allowed = config.load().effective_allowed_targets_with_env();
                                 if target.is_empty() || !opentun_core::target_allowed(&target, &allowed) {
                                     let resp = RegisterDatagramSessionResponse {
                                         ok: false,
@@ -800,12 +795,7 @@ async fn handle_http_proxy(
     } else {
         format!("{}:{}", upstream.ip(), upstream.port())
     };
-    let mut allowed = config.load().effective_allowed_targets();
-    for t in opentun_core::allowed_targets_from_env() {
-        if !allowed.contains(&t) {
-            allowed.push(t);
-        }
-    }
+    let allowed = config.load().effective_allowed_targets_with_env();
     if !opentun_core::target_allowed(&target, &allowed) {
         let resp = HttpResponseHead {
             status: 403,
@@ -864,6 +854,32 @@ async fn handle_http_proxy(
             return;
         }
     };
+    // Validate request line and headers to prevent HTTP/1.1 CRLF/NUL injection.
+    if !validate_http_request_head(&head.method, &head.uri, &head.headers) {
+        let resp = HttpResponseHead {
+            status: 400,
+            headers: vec![],
+            has_body: false,
+        };
+        let _ = write_frame(
+            &mut send,
+            &Envelope::new(
+                MessageKind::HttpResponseHead,
+                opentun_proto::encode(&resp).unwrap(),
+            ),
+        )
+        .await;
+        if !zero_copy {
+            let end = BodyEnd { trailers: vec![] };
+            let _ = write_frame(
+                &mut send,
+                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+            )
+            .await;
+        }
+        let _ = send.finish();
+        return;
+    }
     // build request
     let mut req = format!("{} {} HTTP/1.1\r\n", head.method, head.uri);
     for (k, v) in &head.headers {
@@ -1274,4 +1290,40 @@ async fn register_session_origin(
     tasks_guard.insert(req.session_id, handle);
     drop(tasks_guard);
     true
+}
+
+pub fn validate_http_request_head(method: &str, uri: &str, headers: &[(String, Vec<u8>)]) -> bool {
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && !s.bytes().any(|b| {
+                b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace()
+            })
+    };
+    let valid_uri = |b: &[u8]| {
+        !b.iter()
+            .any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace())
+    };
+    let valid_val = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0');
+    valid_token(method)
+        && !uri.is_empty()
+        && valid_uri(uri.as_bytes())
+        && headers.iter().all(|(k, v)| valid_token(k) && valid_val(v))
+}
+
+#[cfg(test)]
+mod connection_validation_tests {
+    use super::*;
+
+    #[test]
+    fn valid_request_head() {
+        let headers = vec![("Host".to_string(), b"example.com".to_vec())];
+        assert!(validate_http_request_head("GET", "/", &headers));
+    }
+
+    #[test]
+    fn invalid_request_head() {
+        assert!(!validate_http_request_head("", "/", &[]));
+        assert!(!validate_http_request_head("GET", "", &[]));
+        assert!(!validate_http_request_head("GET", "/a b", &[]));
+    }
 }

@@ -781,7 +781,10 @@ async fn handle_http_proxy(
             let end = BodyEnd { trailers: vec![] };
             let _ = write_frame(
                 &mut send,
-                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).expect("proto encode")),
+                &Envelope::new(
+                    MessageKind::BodyEnd,
+                    opentun_proto::encode(&end).expect("proto encode"),
+                ),
             )
             .await;
         }
@@ -813,7 +816,10 @@ async fn handle_http_proxy(
             let end = BodyEnd { trailers: vec![] };
             let _ = write_frame(
                 &mut send,
-                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).expect("proto encode")),
+                &Envelope::new(
+                    MessageKind::BodyEnd,
+                    opentun_proto::encode(&end).expect("proto encode"),
+                ),
             )
             .await;
         }
@@ -845,7 +851,10 @@ async fn handle_http_proxy(
                 let end = BodyEnd { trailers: vec![] };
                 let _ = write_frame(
                     &mut send,
-                    &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).expect("proto encode")),
+                    &Envelope::new(
+                        MessageKind::BodyEnd,
+                        opentun_proto::encode(&end).expect("proto encode"),
+                    ),
                 )
                 .await;
             }
@@ -872,7 +881,10 @@ async fn handle_http_proxy(
             let end = BodyEnd { trailers: vec![] };
             let _ = write_frame(
                 &mut send,
-                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).expect("proto encode")),
+                &Envelope::new(
+                    MessageKind::BodyEnd,
+                    opentun_proto::encode(&end).expect("proto encode"),
+                ),
             )
             .await;
         }
@@ -1213,7 +1225,10 @@ async fn handle_http_proxy(
         let end = BodyEnd { trailers: vec![] };
         let _ = write_frame(
             &mut send,
-            &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).expect("proto encode")),
+            &Envelope::new(
+                MessageKind::BodyEnd,
+                opentun_proto::encode(&end).expect("proto encode"),
+            ),
         )
         .await;
     }

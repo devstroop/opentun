@@ -1155,7 +1155,12 @@ pub fn parse_socks5_request(input: &[u8]) -> Option<(String, u16)> {
             if input.len() < pos + 4 + 2 {
                 return None;
             }
-            let ip = std::net::Ipv4Addr::from([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+            let ip = std::net::Ipv4Addr::from([
+                input[pos],
+                input[pos + 1],
+                input[pos + 2],
+                input[pos + 3],
+            ]);
             pos += 4;
             ip.to_string()
         }

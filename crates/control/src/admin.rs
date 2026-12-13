@@ -1068,16 +1068,24 @@ async fn update_hostname_mappings(
     // mappings array
     let mut arrays_to_process: Vec<&serde_json::Value> = Vec::new();
     if body.get("mappings").and_then(|v| v.as_array()).is_some() {
-        if let Some(v) = body.get("mappings") { arrays_to_process.push(v); }
+        if let Some(v) = body.get("mappings") {
+            arrays_to_process.push(v);
+        }
     }
     if body.get("hosts_list").and_then(|v| v.as_array()).is_some() {
-        if let Some(v) = body.get("hosts_list") { arrays_to_process.push(v); }
+        if let Some(v) = body.get("hosts_list") {
+            arrays_to_process.push(v);
+        }
     }
     if body.get("items").and_then(|v| v.as_array()).is_some() {
-        if let Some(v) = body.get("items") { arrays_to_process.push(v); }
+        if let Some(v) = body.get("items") {
+            arrays_to_process.push(v);
+        }
     }
     if body.get("data").and_then(|v| v.as_array()).is_some() {
-        if let Some(v) = body.get("data") { arrays_to_process.push(v); }
+        if let Some(v) = body.get("data") {
+            arrays_to_process.push(v);
+        }
     }
     // if body itself is array handled below by arrays_to_process? body is object here.
     for arr in arrays_to_process {

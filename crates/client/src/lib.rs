@@ -17,10 +17,53 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+const MAX_UDP_SESSIONS: usize = 4096;
+
 #[derive(Default)]
 struct SessionMaps {
     sid_for_source: HashMap<SocketAddr, u64>,
     source_for_sid: HashMap<u64, SocketAddr>,
+    order: std::collections::VecDeque<SocketAddr>,
+}
+
+impl SessionMaps {
+    fn get_or_insert(&mut self, src: SocketAddr, next_sid: &AtomicU64) -> u64 {
+        if let Some(&s) = self.sid_for_source.get(&src) {
+            // Move to back for true LRU semantics
+            if let Some(pos) = self.order.iter().position(|a| *a == src) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(src);
+            return s;
+        }
+        while self.sid_for_source.len() >= MAX_UDP_SESSIONS {
+            if let Some(old_src) = self.order.pop_front() {
+                if let Some(old_sid) = self.sid_for_source.remove(&old_src) {
+                    self.source_for_sid.remove(&old_sid);
+                }
+            } else {
+                // Order deque empty but map not empty: inconsistent state.
+                // Rebuild the order deque from the map to restore consistency
+                // and continue eviction. This prevents exceeding MAX_UDP_SESSIONS.
+                self.rebuild_order();
+            }
+        }
+        let s = next_sid.fetch_add(1, Ordering::Relaxed);
+        self.sid_for_source.insert(src, s);
+        self.source_for_sid.insert(s, src);
+        self.order.push_back(src);
+        s
+    }
+
+    fn rebuild_order(&mut self) {
+        // Rebuild order deque from sid_for_source to restore LRU consistency.
+        // Since we don't track access times, we use an arbitrary but deterministic
+        // order (iteration order of the HashMap). This is safe because:
+        // 1. The deque was empty, so any order is better than no eviction.
+        // 2. Future hits will correctly move accessed entries to the back.
+        self.order.clear();
+        self.order.extend(self.sid_for_source.keys().copied());
+    }
 }
 
 pub fn crate_name() -> &'static str {
@@ -234,17 +277,7 @@ async fn run_quic(
                     }
                 };
                 let payload = &buf[..n];
-                let sid = {
-                    let mut m = sessions.lock().await;
-                    if let Some(s) = m.sid_for_source.get(&src) {
-                        *s
-                    } else {
-                        let s = next_sid.fetch_add(1, Ordering::Relaxed);
-                        m.sid_for_source.insert(src, s);
-                        m.source_for_sid.insert(s, src);
-                        s
-                    }
-                };
+                let sid = sessions.lock().await.get_or_insert(src, &next_sid);
                 let frame = encode_datagram(sid, payload);
                 if frame.len() > 1200 {
                     warn!("dropped oversized datagram");
@@ -351,17 +384,7 @@ async fn run_ws(
                     }
                 };
                 let payload = &buf[..n];
-                let sid = {
-                    let mut m = sessions.lock().await;
-                    if let Some(s) = m.sid_for_source.get(&src) {
-                        *s
-                    } else {
-                        let s = next_sid.fetch_add(1, Ordering::Relaxed);
-                        m.sid_for_source.insert(src, s);
-                        m.source_for_sid.insert(s, src);
-                        s
-                    }
-                };
+                let sid = sessions.lock().await.get_or_insert(src, &next_sid);
                 let frame = encode_datagram(sid, payload);
                 if frame.len() > 1200 {
                     warn!("dropped oversized datagram");

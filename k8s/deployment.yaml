@@ -4,7 +4,7 @@ metadata:
   name: opentun-edge
   namespace: opentun
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: opentun-edge
@@ -13,9 +13,13 @@ spec:
       labels:
         app: opentun-edge
     spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65534
       containers:
         - name: edge
-          image: opentun-edge:latest
+          image: opentun-edge:v0.1.1
+          imagePullPolicy: IfNotPresent
           args:
             - "--listen"
             - "0.0.0.0:4433"
@@ -25,12 +29,25 @@ spec:
             - "/etc/opentun/edge.toml"
             - "--control-sync-endpoint"
             - "opentun-control:20243"
+            - "--admin-token"
+            - "$(OPENTUN_ADMIN_TOKEN)"
+            - "--control-sync-ca"
+            - "/etc/opentun/tls/ca.crt"
+            - "--control-sync-cert"
+            - "/etc/opentun/tls/tls.crt"
+            - "--control-sync-key"
+            - "/etc/opentun/tls/tls.key"
           env:
             - name: OPENTUN_TUNNEL_SECRET
               valueFrom:
                 secretKeyRef:
                   name: opentun-secrets
                   key: tunnel-secret
+            - name: OPENTUN_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: opentun-secrets
+                  key: admin-token
           ports:
             - containerPort: 4433
               protocol: TCP
@@ -38,13 +55,56 @@ spec:
               protocol: UDP
             - containerPort: 20242
               protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 20242
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 20242
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: config
               mountPath: /etc/opentun
+              readOnly: true
+            - name: tls
+              mountPath: /etc/opentun/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /var/lib/opentun
       volumes:
         - name: config
           configMap:
             name: opentun-edge-config
+        - name: tls
+          secret:
+            secretName: opentun-edge-tls
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          emptyDir: {}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -62,26 +122,138 @@ spec:
         app: opentun-control
     spec:
       serviceAccountName: opentun-k8s-controller
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65534
       containers:
         - name: control
-          image: opentun-control:latest
+          image: opentun-control:v0.1.1
+          imagePullPolicy: IfNotPresent
           args:
             - "--admin-listen"
             - "0.0.0.0:20242"
             - "--sync-listen"
             - "0.0.0.0:20243"
+            - "--admin-token"
+            - "$(OPENTUN_ADMIN_TOKEN)"
+            - "--sync-cert"
+            - "/etc/opentun/tls/tls.crt"
+            - "--sync-key"
+            - "/etc/opentun/tls/tls.key"
+            - "--sync-ca"
+            - "/etc/opentun/tls/ca.crt"
+            - "--sync-signing-key"
+            - "$(OPENTUN_SYNC_SIGNING_KEY)"
+          env:
+            - name: OPENTUN_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: opentun-secrets
+                  key: admin-token
+            - name: OPENTUN_SYNC_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: opentun-secrets
+                  key: sync-signing-key
+            - name: OPENTUN_TUNNEL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: opentun-secrets
+                  key: tunnel-secret
           ports:
             - containerPort: 20242
               protocol: TCP
             - containerPort: 20243
               protocol: TCP
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 20242
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 20242
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/opentun/tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /var/lib/opentun
         - name: k8s-controller
-          image: opentun-k8s:latest
+          image: opentun-k8s:v0.1.1
+          imagePullPolicy: IfNotPresent
           args:
             - "--poll-seconds"
             - "30"
             - "--edge-admin-url"
             - "http://127.0.0.1:20242"
+            - "--edge-admin-token"
+            - "$(OPENTUN_ADMIN_TOKEN)"
+          env:
+            - name: OPENTUN_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: opentun-secrets
+                  key: admin-token
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/opentun-k8s", "--health-check"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 12
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/opentun-k8s", "--health-check"]
+            periodSeconds: 30
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/opentun-k8s", "--health-check"]
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tls
+          secret:
+            secretName: opentun-control-tls
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

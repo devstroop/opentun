@@ -549,6 +549,7 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/health", get(health))
         .route("/healthz", get(health))
         .route("/ready", get(ready))
+        .route("/readyz", get(ready))
         .route("/version", get(version))
         .route("/metrics", get(metrics_handler))
         .route("/admin/tunnels", get(list_tunnels))

@@ -265,12 +265,42 @@ pub struct UnregisterDatagramSessionResponse {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HttpRequestHead {
     pub method: String,
     pub uri: String,
     pub headers: Vec<(String, Vec<u8>)>,
     pub has_body: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_length: Option<usize>,
+}
+
+// Custom Deserialize is required because postcard uses sequence-based encoding
+// and does not support #[serde(default)] on derived structs. The helper struct
+// catches missing trailing fields (older peers) and defaults them to None.
+impl<'de> serde::Deserialize<'de> for HttpRequestHead {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct HttpRequestHeadHelper {
+            method: String,
+            uri: String,
+            headers: Vec<(String, Vec<u8>)>,
+            has_body: bool,
+            #[serde(default)]
+            content_length: Option<usize>,
+        }
+        let helper = HttpRequestHeadHelper::deserialize(deserializer)?;
+        Ok(HttpRequestHead {
+            method: helper.method,
+            uri: helper.uri,
+            headers: helper.headers,
+            has_body: helper.has_body,
+            content_length: helper.content_length,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

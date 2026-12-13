@@ -362,12 +362,16 @@ async fn handle_request_inner(
     if collected.len() > MAX_BODY_BYTES {
         return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
     }
-    let has_body = parts
+    // Parse Content-Length strictly: a non-numeric or missing value means
+    // "no body from Content-Length" (per HTTP spec, malformed values are
+    // ignored). Transfer-Encoding or non-empty collected body still implies
+    // a body.
+    let content_length = parts
         .headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() != "0")
-        .unwrap_or(false)
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let has_body = content_length.map(|cl| cl > 0).unwrap_or(false)
         || parts.headers.contains_key(hyper::header::TRANSFER_ENCODING)
         || !collected.is_empty();
 
@@ -440,6 +444,7 @@ async fn handle_request_inner(
         uri: parts.uri.to_string(),
         headers,
         has_body,
+        content_length,
     };
     if send_proto(&mut framed, MessageKind::HttpRequestHead, &http_head)
         .await

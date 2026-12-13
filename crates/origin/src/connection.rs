@@ -1292,7 +1292,6 @@ async fn register_session_origin(
     true
 }
 
-
 pub fn validate_http_request_head(method: &str, uri: &str, headers: &[(String, Vec<u8>)]) -> bool {
     let valid_token = |s: &str| {
         !s.is_empty()

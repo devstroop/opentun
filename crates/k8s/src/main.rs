@@ -7,7 +7,7 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 const HEARTBEAT_PATH: &str = K8S_HEARTBEAT_PATH;
-const HEARTBEAT_MAX_AGE_SECS: u64 = 120;
+const HEARTBEAT_MAX_AGE_SECS: u64 = 600;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -62,6 +62,9 @@ fn main() {
 
 #[tokio::main]
 async fn run_async(args: Args) -> anyhow::Result<()> {
+    // Remove any stale heartbeat from a previous process so readiness
+    // cannot pass before this instance reconciles.
+    let _ = std::fs::remove_file(HEARTBEAT_PATH);
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();

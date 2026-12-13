@@ -476,9 +476,7 @@ impl K8sController {
             (n, upserts, removals)
         };
         if let Some(ec) = &self.edge_client {
-            if let Err(e) = ec.push_changes(&upserts, &removals).await {
-                warn!(%e, "edge push failed during sync; continuing");
-            }
+            ec.push_changes(&upserts, &removals).await?;
         }
         info!(mappings = n, "k8s ingress sync complete");
         Ok(n)

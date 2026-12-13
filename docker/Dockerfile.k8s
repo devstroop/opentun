@@ -11,8 +11,8 @@ FROM debian:trixie-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --home /var/lib/opentun --create-home --shell /usr/sbin/nologin opentun
+    && useradd --system --uid 10001 --home /var/lib/opentun --create-home --shell /usr/sbin/nologin opentun
 COPY --from=builder /src/target/release/opentun-k8s /usr/local/bin/opentun-k8s
-USER opentun
+USER 10001
 ENTRYPOINT ["/usr/local/bin/opentun-k8s"]
 CMD ["--poll-seconds", "30"]

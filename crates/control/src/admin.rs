@@ -794,15 +794,12 @@ async fn ping(
 async fn health(
     Extension(state): Extension<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<AuthQuery>,
+    _q: Query<AuthQuery>,
     client_addr: ClientAddr,
 ) -> Response {
     let rate_key = admin_rate_key(&headers, client_addr);
     if !state.rate_limiter.check(&rate_key) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
-    if !admin_authorized(&state, &headers, &q, client_addr) {
-        return StatusCode::UNAUTHORIZED.into_response();
     }
     opentun_core::metrics::admin_status();
     Json(json!({
@@ -818,13 +815,10 @@ async fn health(
 
 async fn ready(
     Extension(state): Extension<Arc<AdminState>>,
-    headers: HeaderMap,
-    Query(q): Query<AuthQuery>,
-    client_addr: ClientAddr,
+    _headers: HeaderMap,
+    _q: Query<AuthQuery>,
+    _client_addr: ClientAddr,
 ) -> Response {
-    if !admin_authorized(&state, &headers, &q, client_addr) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     opentun_core::metrics::admin_status();
     let cordoned = state.registry.is_cordoned();
     let draining = !state.registry.draining_tunnels().is_empty();

@@ -14,9 +14,9 @@ echo "Building release binaries..."
 # Build as the invoking (non-root) user when possible so target/ is not
 # left root-owned. Building the whole workspace also builds opentun-k8s.
 if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
-  sudo -u "${SUDO_USER}" cargo build --workspace --release
+  sudo -u "${SUDO_USER}" cargo build --release -p opentun-control -p opentun-edge -p opentun-origin -p opentun-client -p opentun-k8s --no-default-features --features production
 else
-  cargo build --workspace --release
+  cargo build --release -p opentun-control -p opentun-edge -p opentun-origin -p opentun-client -p opentun-k8s --no-default-features --features production
 fi
 
 echo "Creating opentun user..."

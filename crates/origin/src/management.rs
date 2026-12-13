@@ -1037,6 +1037,32 @@ mod tests {
         assert_eq!(v["applied_version"], 7);
         assert_eq!(v["reload_count"], 2);
     }
+
+    #[tokio::test]
+    async fn diagnostic_bundle_contains_fields() {
+        let state = make_state();
+        let bundle = build_diagnostic_bundle(&state);
+        assert_eq!(bundle["status"], "ok");
+        assert!(bundle["ingress_rules"].is_array());
+        assert!(bundle["conn_tracker"].is_object() || bundle["conn_tracker"].is_array());
+    }
+
+    #[tokio::test]
+    async fn diagnostic_bundle_handler_unauthorized_without_token() {
+        let state = make_state();
+        // Disable loopback so the no-token request is not authorized.
+        let mut st = (*state).clone();
+        st.loopback = false;
+        let state = Arc::new(st);
+        let resp = diagnostic_bundle_handler(
+            Extension(state),
+            HeaderMap::new(),
+            Query(HostDetailsQuery::default()),
+            ClientAddr(None),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
 }
 
 fn private_ip(service_ip: &str) -> Option<String> {

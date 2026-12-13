@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use arc_swap::ArcSwap;
 use opentun_edge::registry::EdgeState;
 use opentun_edge::server::{run_edge, EdgeConfig};

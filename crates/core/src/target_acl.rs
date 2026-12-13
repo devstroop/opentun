@@ -232,6 +232,8 @@ pub fn collect_allowed(sources: &[&[String]]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn basic() {
         let allowed = vec!["127.0.0.1:80".to_string()];
@@ -320,6 +322,7 @@ mod tests {
 
     #[test]
     fn ipv6_env_override_normalization() {
+        let _guard = ENV_LOCK.lock().unwrap();
         // Test that env targets get normalized
         std::env::set_var("OPENTUN_ALLOWED_TARGETS", "::1:80,192.168.1.1:8080");
         let env_targets = allowed_targets_from_env();

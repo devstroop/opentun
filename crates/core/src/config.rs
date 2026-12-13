@@ -1299,6 +1299,8 @@ impl OriginConfig {
 mod tests_target_acl {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn has_explicit_allowed_targets_default_false() {
         let cfg = OriginConfig::default();
@@ -1307,6 +1309,7 @@ mod tests_target_acl {
 
     #[test]
     fn effective_allowed_targets_with_env_fallback() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("OPENTUN_ALLOWED_TARGETS", "10.0.0.1:80");
         let cfg = OriginConfig::default();
         let out = cfg.effective_allowed_targets_with_env();

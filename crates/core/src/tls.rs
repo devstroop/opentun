@@ -86,20 +86,22 @@ pub fn install_crypto() {
     // another provider was installed earlier by an embedding process.
     let install_result = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
-        // Warn if the active provider does not advertise ML-KEM
-        // (X25519MLKEM768), which depends on aws-lc-rs.
-        let has_mlkem = existing
-            .kx_groups
-            .iter()
-            .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
-        if !has_mlkem {
-            tracing::warn!(
-                "crypto provider already installed without ML-KEM support; aws-lc-rs features may be unavailable"
-            );
+    // Only inspect an externally installed provider; a successful install
+    // above guarantees aws-lc-rs (which carries ML-KEM) is active.
+    if install_result.is_err() {
+        if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
+            let has_mlkem = existing
+                .kx_groups
+                .iter()
+                .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+            if !has_mlkem {
+                tracing::warn!(
+                    "crypto provider already installed without ML-KEM support; aws-lc-rs features may be unavailable"
+                );
+            }
+        } else if let Err(err) = install_result {
+            tracing::warn!(?err, "failed to install aws-lc-rs crypto provider");
         }
-    } else if let Err(err) = install_result {
-        tracing::warn!(?err, "failed to install aws-lc-rs crypto provider");
     }
 }
 

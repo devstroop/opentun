@@ -83,6 +83,21 @@ pub struct Args {
 #[derive(Debug, Default)]
 pub struct RaceErr(Option<anyhow::Error>);
 
+impl std::fmt::Display for RaceErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(e) => write!(f, "{}", e),
+            None => write!(f, "no transport candidates"),
+        }
+    }
+}
+
+impl std::error::Error for RaceErr {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.as_ref().map(|e| e.as_ref())
+    }
+}
+
 impl RaceErr {
     fn into_anyhow(self) -> anyhow::Error {
         self.0

@@ -52,14 +52,19 @@ async fn dial_transport_all_variants_succeed() {
         sleep(Duration::from_millis(100));
     }
 
+    let mut results = Vec::new();
     for t in [Transport::Quic, Transport::Http2, Transport::Yamux] {
         let res = dial_transport(t, addr, "127.0.0.1".into()).await;
-        assert!(res.is_ok(), "dial failed for {:?}: {:?}", t, res.err());
-        if let Ok(tr) = res {
+        if let Ok(tr) = &res {
             tr.close("test").await;
         }
+        results.push((t, res));
     }
 
     let _ = edge.kill();
     let _ = edge.wait();
+
+    for (t, res) in results {
+        assert!(res.is_ok(), "dial failed for {:?}: {:?}", t, res.err());
+    }
 }

@@ -983,4 +983,11 @@ mod tests {
             assert!(r.service_url == "http://a" || r.service_url == "http://b");
         }
     }
+
+    #[test]
+    fn from_config_sets_allowed_targets() {
+        let cfg = opentun_core::config::OriginConfig::default();
+        let table = IngressTable::from_config(&cfg);
+        assert!(!table.allowed_targets.is_empty());
+    }
 }

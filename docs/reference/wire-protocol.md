@@ -23,8 +23,8 @@ Peers negotiate capabilities by intersecting their capability sets.
 
 ## Transport
 
-The protocol is transport-agnostic and runs over QUIC, HTTP/2, Yamux over TLS, or WebSocket
-(see `crates/core/src/transport/` and `transport/racing.rs`).
+The protocol is transport-agnostic and runs over QUIC, HTTP/2, or Yamux over TLS
+(see `crates/core/src/transport/` and `transport/racing.rs`). Note: the origin does not accept `ws://`/`wss://` edge URLs.
 
 ## Error handling
 

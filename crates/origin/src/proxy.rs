@@ -1219,7 +1219,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         rustls::crypto::CryptoProvider::get_default()
             .map(|p| p.signature_verification_algorithms.supported_schemes())
             .unwrap_or_else(|| {
-                rustls::crypto::ring::default_provider()
+                rustls::crypto::aws_lc_rs::default_provider()
                     .signature_verification_algorithms
                     .supported_schemes()
             })

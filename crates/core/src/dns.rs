@@ -655,9 +655,12 @@ pub async fn run_dns_proxy_with_config(
     listen: SocketAddr,
     config: SplitDnsConfig,
 ) -> anyhow::Result<()> {
-    let default_resolver = config
-        .default_resolver
-        .unwrap_or_else(|| "1.1.1.1:53".parse().unwrap());
+    let default_resolver = match config.default_resolver {
+        Some(r) => r,
+        None => "1.1.1.1:53"
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid default resolver: {e}"))?,
+    };
     let tunnel = config.tunnel_resolver.unwrap_or(default_resolver);
     let domains = config.domains.clone();
     run_dns_proxy_with_split_dns(listen, default_resolver, tunnel, domains).await
@@ -667,9 +670,12 @@ pub async fn run_dns_proxy_with_dns_split_config(
     listen: SocketAddr,
     config: DnsSplitConfig,
 ) -> anyhow::Result<()> {
-    let default_resolver = config
-        .default_resolver
-        .unwrap_or_else(|| "1.1.1.1:53".parse().unwrap());
+    let default_resolver = match config.default_resolver {
+        Some(r) => r,
+        None => "1.1.1.1:53"
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid default resolver: {e}"))?,
+    };
     let tunnel = config.tunnel_resolver.unwrap_or(default_resolver);
     let domains = config.domains.clone();
     run_dns_proxy_with_split_dns(listen, default_resolver, tunnel, domains).await
@@ -679,9 +685,12 @@ pub async fn run_dns_proxy_with_dns_config(
     listen: SocketAddr,
     config: DnsConfig,
 ) -> anyhow::Result<()> {
-    let default_resolver = config
-        .default_resolver
-        .unwrap_or_else(|| "1.1.1.1:53".parse().unwrap());
+    let default_resolver = match config.default_resolver {
+        Some(r) => r,
+        None => "1.1.1.1:53"
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid default resolver: {e}"))?,
+    };
     let tunnel = config
         .tunnel_resolver
         .or(config.resolver)

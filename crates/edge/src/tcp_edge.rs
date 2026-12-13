@@ -678,14 +678,17 @@ async fn handle_http_proxy_inner(
         }
     }
     let mut has_body = false;
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
     for (k, v) in &headers {
         if k.eq_ignore_ascii_case("content-length") {
-            let cl: usize = String::from_utf8_lossy(v).trim().parse().unwrap_or(0);
-            if cl > 0 {
-                has_body = true;
-                content_length = cl;
+            // Strict parse: malformed values are ignored (no body implied),
+            // matching the behavior in eyeball.rs and HTTP spec semantics.
+            if let Ok(cl) = String::from_utf8_lossy(v).trim().parse::<usize>() {
+                if cl > 0 {
+                    has_body = true;
+                    content_length = Some(cl);
+                }
             }
         }
         if k.eq_ignore_ascii_case("transfer-encoding")
@@ -809,6 +812,7 @@ async fn handle_http_proxy_inner(
         uri: uri.clone(),
         headers: headers.clone(),
         has_body,
+        content_length,
     };
     if write_frame(
         &mut send,
@@ -992,8 +996,7 @@ async fn handle_http_proxy_inner(
                     return Ok(());
                 }
             }
-        } else if content_length > 0 {
-            let mut remaining = content_length;
+        } else if let Some(mut remaining) = content_length {
             let mut buf = vec![0u8; 8192];
             while remaining > 0 {
                 let to_read = remaining.min(buf.len());
@@ -1092,7 +1095,107 @@ async fn handle_http_proxy_inner(
     Ok(())
 }
 
-fn parse_host_port(s: &str) -> Option<(String, u16)> {
+pub fn parse_http_request_head_bytes(input: &[u8]) -> Option<HttpRequestHead> {
+    let header_str = std::str::from_utf8(input).ok()?;
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next()?;
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let method = parts[0].to_string();
+    let uri = parts[1].to_string();
+    let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut has_body = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let value = v.trim().to_string();
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(cl) = value.parse::<usize>() {
+                    if cl > 0 {
+                        has_body = true;
+                        content_length = Some(cl);
+                    }
+                }
+            }
+            // Chunked or other transfer-encoding implies a body, mirroring
+            // the body-detection logic in eyeball.rs and handle_http_proxy_inner.
+            if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                has_body = true;
+            }
+            headers.push((k.trim().to_string(), value.into_bytes()));
+        }
+    }
+    Some(HttpRequestHead {
+        method,
+        uri,
+        headers,
+        has_body,
+        content_length,
+    })
+}
+
+pub fn parse_socks5_request(input: &[u8]) -> Option<(String, u16)> {
+    // Minimal SOCKS5 request parser operating on a complete request buffer.
+    // Format: [ver, cmd, rsv, atyp, ...addr..., port(2)]
+    if input.len() < 5 {
+        return None;
+    }
+    if input[0] != 0x05 || input[1] != 0x01 {
+        return None;
+    }
+    let atyp = input[3];
+    let mut pos = 4usize;
+    let host = match atyp {
+        0x01 => {
+            if input.len() < pos + 4 + 2 {
+                return None;
+            }
+            let ip = std::net::Ipv4Addr::from([
+                input[pos],
+                input[pos + 1],
+                input[pos + 2],
+                input[pos + 3],
+            ]);
+            pos += 4;
+            ip.to_string()
+        }
+        0x04 => {
+            if input.len() < pos + 16 + 2 {
+                return None;
+            }
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&input[pos..pos + 16]);
+            pos += 16;
+            std::net::Ipv6Addr::from(arr).to_string()
+        }
+        0x03 => {
+            if pos >= input.len() {
+                return None;
+            }
+            let len = input[pos] as usize;
+            pos += 1;
+            if len == 0 || input.len() < pos + len + 2 {
+                return None;
+            }
+            let domain = String::from_utf8_lossy(&input[pos..pos + len]).to_string();
+            pos += len;
+            domain
+        }
+        _ => return None,
+    };
+    if input.len() < pos + 2 {
+        return None;
+    }
+    let port = u16::from_be_bytes([input[pos], input[pos + 1]]);
+    Some((host, port))
+}
+
+pub fn parse_host_port(s: &str) -> Option<(String, u16)> {
     let s = s.trim();
     if s.starts_with('[') {
         // bracketed IPv6 literal, optionally with port

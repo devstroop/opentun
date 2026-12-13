@@ -1,3 +1,4 @@
+#![cfg(feature = "dev-tls")]
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::UdpSocket;

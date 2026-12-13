@@ -1,6 +1,6 @@
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, ServerConfig};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[cfg(feature = "dev-tls")]
 pub fn dev_client_config() -> Arc<ClientConfig> {
@@ -56,7 +56,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -81,49 +81,13 @@ pub fn dev_server_config() -> Arc<ServerConfig> {
 // TLS version helpers
 // ---------------------------------------------------------------------------
 
-fn post_quantum_enabled() -> bool {
-    std::env::var("OPENTUN_POST_QUANTUM")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-static CRYPTO_PQ: OnceLock<bool> = OnceLock::new();
-
 pub fn install_crypto() {
-    let requested = post_quantum_enabled();
-    let pq = *CRYPTO_PQ.get_or_init(|| requested);
-    if pq != requested {
-        tracing::warn!(
-            requested_pq = requested,
-            installed_pq = pq,
-            "OPENTUN_POST_QUANTUM changed after crypto provider selection; using previously selected setting"
-        );
-    }
-    if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
+    if let Some(_existing) = rustls::crypto::CryptoProvider::get_default() {
         // A provider is already installed; rustls does not allow replacing it.
-        // Warn if its post-quantum capability does not match the requested
-        // setting so the mismatch is not completely silent.
-        let installed_pq = existing.kx_groups.iter().any(|g| {
-            format!("{:?}", g.name()).contains("MLKEM")
-                || format!("{:?}", g.name()).contains("Kyber")
-        });
-        if installed_pq != pq {
-            tracing::warn!(
-                requested_pq = pq,
-                installed_pq = installed_pq,
-                "crypto provider already installed with a different post-quantum setting; OPENTUN_POST_QUANTUM ignored"
-            );
-        }
         return;
     }
-    if pq {
-        if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
-            tracing::warn!(?err, "failed to install aws-lc-rs crypto provider");
-        }
-    } else {
-        if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
-            tracing::warn!(?err, "failed to install ring crypto provider");
-        }
+    if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
+        tracing::warn!(?err, "failed to install aws-lc-rs crypto provider");
     }
 }
 

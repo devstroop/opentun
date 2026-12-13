@@ -3,7 +3,7 @@
 ![Security, Resilience & Ops](./diagrams/06-security-resilience-ops.svg)
 
 ## 1. Security, TLS & Zero-Trust Policy (`core/src/{tls,auth,jwt}.rs`, `edge/src/policy.rs`)
-- **Transport TLS (`tls.rs`)**: `rustls` with `OPENTUN_POST_QUANTUM` (`aws-lc-rs` ML-KEM), CA pinning, `CertResolver` disk hot-reload, and rotatable mTLS client cert resolver.
+- **Transport TLS (`tls.rs`)**: `rustls` with aws-lc-rs ML-KEM (always enabled), CA pinning, `CertResolver` disk hot-reload, and rotatable mTLS client cert resolver.
 - **Registration Auth (`auth.rs`, `server.rs`)**: Argon2id PHC / constant-time verification (`verify_secret_auto`), empty allowlist fails closed, and per-tenant hostname ownership isolation (`EdgeState`).
 - **Eyeball Zero-Trust (`jwt.rs`, `policy.rs`, `eyeball.rs`)**: `PolicyEngine` runs `JwtPolicy` (`HS256`/RSA/EC/EdDSA) + `PolicyHook`s (`ScopeHook`) and logs `policy_allow` / `policy_deny` to `AuditLog`.
 

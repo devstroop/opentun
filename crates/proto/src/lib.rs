@@ -309,23 +309,11 @@ impl<'de> serde::Deserialize<'de> for HttpRequestHead {
                 let has_body: bool = seq
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::custom("missing has_body"))?;
-                // Backward-compatible: older payloads (or the current four-field
-                // wire form) omit this trailing field. A clean end-of-buffer is
-                // treated as absent; any other read error (e.g. a malformed
-                // present value) is propagated.
-                let content_length: Option<usize> = match seq.next_element::<Option<usize>>() {
-                    Ok(v) => v.flatten(),
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if msg.contains("end of buffer")
-                            || msg.contains("expected more data")
-                        {
-                            None
-                        } else {
-                            return Err(e);
-                        }
-                    }
-                };
+                // `content_length` is in-process-only and never on the wire.
+                // Legacy five-field payloads may carry a trailing value, which
+                // is ignored for rolling-upgrade compatibility; postcard does
+                // not require consuming the entire buffer.
+                let content_length: Option<usize> = None;
                 Ok(HttpRequestHead {
                     method,
                     uri,
@@ -369,7 +357,7 @@ impl<'de> serde::Deserialize<'de> for HttpRequestHead {
                 })
             }
         }
-        const FIELDS: &[&str] = &["method", "uri", "headers", "has_body", "content_length"];
+        const FIELDS: &[&str] = &["method", "uri", "headers", "has_body"];
         deserializer.deserialize_struct("HttpRequestHead", FIELDS, V)
     }
 }

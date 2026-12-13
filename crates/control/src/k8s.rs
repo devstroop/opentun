@@ -22,6 +22,11 @@ use tracing::{info, warn};
 /// Default annotation carrying the tunnel id (32 hex chars).
 pub const DEFAULT_TUNNEL_ID_ANNOTATION: &str = "opentun.io/tunnel-id";
 
+/// Path to the heartbeat file written by the k8s controller after each
+/// successful reconciliation.  Both the writer (in this module) and the
+/// reader (in the opentun-k8s binary) must reference this same path.
+pub const K8S_HEARTBEAT_PATH: &str = "/tmp/opentun-k8s-heartbeat";
+
 /// Configuration for the Kubernetes ingress controller.
 #[derive(Clone, Debug)]
 pub struct K8sConfig {
@@ -471,9 +476,7 @@ impl K8sController {
             (n, upserts, removals)
         };
         if let Some(ec) = &self.edge_client {
-            if let Err(e) = ec.push_changes(&upserts, &removals).await {
-                warn!(%e, "edge push failed during sync; continuing");
-            }
+            ec.push_changes(&upserts, &removals).await?;
         }
         info!(mappings = n, "k8s ingress sync complete");
         Ok(n)
@@ -577,6 +580,19 @@ impl K8sController {
             match self.sync_once().await {
                 Ok(_) => {
                     backoff = self.config.poll_interval;
+                    // Write a heartbeat file so liveness/readiness probes can
+                    // verify that reconciliation is actually progressing, not
+                    // just that the process is alive.
+                    let heartbeat_data = format!(
+                        "{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                    );
+                    if let Err(e) = tokio::fs::write(K8S_HEARTBEAT_PATH, heartbeat_data).await {
+                        warn!(%e, "failed to write k8s controller heartbeat file");
+                    }
                 }
                 Err(e) => {
                     warn!(%e, "k8s ingress sync failed");

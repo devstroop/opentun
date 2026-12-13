@@ -20,6 +20,7 @@ otel = ["otlp"]
 otlp-tracing = ["otlp"]
 tracing-otlp = ["otlp"]
 opentelemetry = ["otlp"]
+production = ["acme", "otlp", "webpki-roots"]
 
 [dependencies]
 opentun-proto = { path = "../proto" }

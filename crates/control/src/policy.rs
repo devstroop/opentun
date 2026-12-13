@@ -469,6 +469,19 @@ pub struct OidcDiscovery {
     pub end_session_endpoint: Option<String>,
 }
 
+fn oidc_discovery_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            // If client construction fails, propagate the error rather than
+            // silently falling back to an unbounded default client.
+            .expect("failed to build OIDC discovery HTTP client with timeouts")
+    })
+}
+
 impl OidcDiscovery {
     pub fn new() -> Self {
         Self::default()
@@ -481,12 +494,20 @@ impl OidcDiscovery {
             "{}/.well-known/openid-configuration",
             issuer.trim_end_matches('/')
         );
-        let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
-        let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        Self::from_value(&v)
+        Self::discover_url(&url).await
     }
     pub async fn discover_url(url: &str) -> Result<Self, String> {
-        let resp = reqwest::get(url).await.map_err(|e| e.to_string())?;
+        let resp = oidc_discovery_client()
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "oidc discovery failed with status {}",
+                resp.status()
+            ));
+        }
         let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         Self::from_value(&v)
     }
@@ -1163,5 +1184,37 @@ mod tests {
             ..Default::default()
         };
         assert!(engine.evaluate(&ctx).allow);
+    }
+
+    #[test]
+    fn oidc_discovery_client_builds() {
+        let _ = oidc_discovery_client();
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_url_closed_port() {
+        let res =
+            OidcDiscovery::discover_url("http://127.0.0.1:1/.well-known/openid-configuration")
+                .await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_url_non_success_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{}/x", addr);
+        let res = OidcDiscovery::discover_url(&url).await;
+        assert!(res.is_err());
+        let _ = server.await;
     }
 }

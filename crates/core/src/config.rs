@@ -1175,8 +1175,9 @@ impl ClientConfig {
             if let Some(vec) = v {
                 specified = true;
                 for t in vec {
-                    if !out.contains(t) {
-                        out.push(t.clone());
+                    let normalized = crate::normalize_ipv6_target(t);
+                    if !out.contains(&normalized) {
+                        out.push(normalized);
                     }
                 }
             }
@@ -1210,8 +1211,9 @@ impl EdgeConfig {
             if let Some(vec) = v {
                 specified = true;
                 for t in vec {
-                    if !out.contains(t) {
-                        out.push(t.clone());
+                    let normalized = crate::normalize_ipv6_target(t);
+                    if !out.contains(&normalized) {
+                        out.push(normalized);
                     }
                 }
             }
@@ -1227,6 +1229,21 @@ impl EdgeConfig {
 }
 
 impl OriginConfig {
+    /// Returns `true` if any target ACL field was explicitly configured.
+    pub fn has_explicit_allowed_targets(&self) -> bool {
+        [
+            &self.allowed_targets,
+            &self.target_acls,
+            &self.app_target_acls,
+            &self.target_acl,
+            &self.allowed_app_targets,
+            &self.app_allowed_targets,
+            &self.target_allowlist,
+        ]
+        .iter()
+        .any(|v| v.is_some())
+    }
+
     pub fn effective_allowed_targets(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut specified = false;
@@ -1242,8 +1259,9 @@ impl OriginConfig {
             if let Some(vec) = v {
                 specified = true;
                 for t in vec {
-                    if !out.contains(t) {
-                        out.push(t.clone());
+                    let normalized = crate::normalize_ipv6_target(t);
+                    if !out.contains(&normalized) {
+                        out.push(normalized);
                     }
                 }
             }
@@ -1253,7 +1271,65 @@ impl OriginConfig {
         }
         out
     }
+
+    /// Resolve effective target ACLs combining config fields with
+    /// `OPENTUN_ALLOWED_TARGETS` env overrides. When no ACL field is set in
+    /// config and the env var is non-empty, env targets replace the default
+    /// `"*"` wildcard rather than appending to it.
+    pub fn effective_allowed_targets_with_env(&self) -> Vec<String> {
+        let env_targets = crate::allowed_targets_from_env();
+        if !self.has_explicit_allowed_targets() && !env_targets.is_empty() {
+            return env_targets;
+        }
+        let mut out = self.effective_allowed_targets();
+        for t in env_targets {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
     pub fn target_allowed(&self, target: &str) -> bool {
         crate::target_allowed(target, &self.effective_allowed_targets())
+    }
+}
+
+#[cfg(test)]
+mod tests_target_acl {
+    use super::*;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn has_explicit_allowed_targets_default_false() {
+        let cfg = OriginConfig::default();
+        assert!(!cfg.has_explicit_allowed_targets());
+    }
+
+    #[test]
+    fn effective_allowed_targets_with_env_fallback() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("OPENTUN_ALLOWED_TARGETS", "10.0.0.1:80");
+        let cfg = OriginConfig::default();
+        let out = cfg.effective_allowed_targets_with_env();
+        assert!(out.contains(&"10.0.0.1:80".to_string()));
+        std::env::remove_var("OPENTUN_ALLOWED_TARGETS");
+    }
+
+    #[test]
+    fn client_config_normalizes() {
+        let mut cfg = ClientConfig::default();
+        cfg.allowed_targets = Some(vec!["::1:80".to_string()]);
+        let out = cfg.effective_allowed_targets();
+        assert!(out.contains(&"[::1]:80".to_string()));
+    }
+
+    #[test]
+    fn origin_config_normalizes() {
+        let mut cfg = OriginConfig::default();
+        cfg.allowed_targets = Some(vec!["::1:80".to_string()]);
+        let out = cfg.effective_allowed_targets();
+        assert!(out.contains(&"[::1]:80".to_string()));
     }
 }

@@ -824,15 +824,20 @@ async fn handle_http_proxy_inner(
     }
 
     if has_body {
+        const CHUNK_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        const MAX_TRAILER_LINES: usize = 64;
+        const MAX_TRAILER_BYTES: usize = 65536;
         if chunked {
             loop {
                 let mut line = Vec::new();
                 let mut tmp = [0u8; 1];
                 let mut line_overflow = false;
                 loop {
-                    let n = match client.read(&mut tmp).await {
-                        Ok(n) => n,
-                        Err(_) => return Ok(()),
+                    let n = match tokio::time::timeout(CHUNK_READ_TIMEOUT, client.read(&mut tmp))
+                        .await
+                    {
+                        Ok(Ok(n)) => n,
+                        _ => return Ok(()),
                     };
                     if n == 0 {
                         return Ok(());
@@ -877,19 +882,28 @@ async fn handle_http_proxy_inner(
                     return Ok(());
                 }
                 if size == 0 {
+                    let mut trailer_lines = 0usize;
+                    let mut trailer_bytes = 0usize;
                     loop {
                         let mut tline = Vec::new();
                         let mut tmp = [0u8; 1];
                         let mut tline_overflow = false;
                         loop {
-                            let n = match client.read(&mut tmp).await {
-                                Ok(n) => n,
-                                Err(_) => return Ok(()),
+                            let n = match tokio::time::timeout(
+                                CHUNK_READ_TIMEOUT,
+                                client.read(&mut tmp),
+                            )
+                            .await
+                            {
+                                Ok(Ok(n)) => n,
+                                _ => return Ok(()),
                             };
                             if n == 0 {
                                 return Ok(());
                             }
-                            if tline.len() >= 8192 {
+                            if tline.len() >= 8192
+                                || trailer_bytes + tline.len() >= MAX_TRAILER_BYTES
+                            {
                                 tline_overflow = true;
                                 break;
                             }
@@ -898,7 +912,9 @@ async fn handle_http_proxy_inner(
                                 break;
                             }
                         }
-                        if tline_overflow {
+                        trailer_lines += 1;
+                        trailer_bytes += tline.len();
+                        if tline_overflow || trailer_lines > MAX_TRAILER_LINES {
                             let _ = send.finish();
                             let _ = client
                                 .write_all(

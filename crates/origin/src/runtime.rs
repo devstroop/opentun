@@ -590,6 +590,9 @@ async fn register_transport(transport: &dyn TunnelTransport) -> anyhow::Result<(
     )
     .await??;
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if len > opentun_proto::MAX_FRAME_SIZE {
+        anyhow::bail!("frame too large: {len}");
+    }
     let mut payload = vec![0u8; len];
     tokio::time::timeout(
         std::time::Duration::from_secs(10),

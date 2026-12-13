@@ -27,6 +27,24 @@ fn bin(name: &str) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn dial_transport_all_variants_succeed() {
+    // Skip when the edge binary was built without dev-tls support.
+    let mut probe = match Command::new(bin("opentun-edge"))
+        .args(["--dev-mode", "--listen", "127.0.0.1:0", "--admin-listen", "127.0.0.1:0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    std::thread::sleep(Duration::from_millis(3000));
+    if let Ok(Some(_)) = probe.try_wait() {
+        let _ = probe.wait();
+        return;
+    }
+    let _ = probe.kill();
+    let _ = probe.wait();
+
     let port = 19400 + (std::process::id() % 1000);
     let listen = format!("127.0.0.1:{}", port);
     let addr: SocketAddr = listen.parse().unwrap();

@@ -1,0 +1,12 @@
+# Documentation
+/docs/ @devstroop
+/examples/ @devstroop
+
+# Crates
+/crates/proto/ @devstroop
+/crates/core/ @devstroop
+/crates/edge/ @devstroop
+/crates/origin/ @devstroop
+/crates/control/ @devstroop
+/crates/client/ @devstroop
+/crates/k8s/ @devstroop

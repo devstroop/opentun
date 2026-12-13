@@ -38,6 +38,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+      - name: cargo doc
+        run: cargo doc --workspace --no-deps
 
   coverage:
     name: coverage
@@ -97,8 +99,22 @@ jobs:
           command: check
 
   docs:
-    name: board validation
+    name: docs validation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: bash scripts/validate-docs.sh
+      - name: validate-docs
+        run: bash scripts/validate-docs.sh
+      - name: markdownlint
+        uses: DavidAnson/markdownlint-cli2-action@v16
+        with:
+          globs: |
+            docs/**/*.md
+            README.md
+            examples/**/*.md
+      - name: lychee
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --no-progress --exclude-loopback ./docs ./README.md ./examples
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

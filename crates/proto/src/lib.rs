@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 //! Wire protocol types and framing for opentun.
 //!
 //! All messages are serialized with `postcard` and framed with a

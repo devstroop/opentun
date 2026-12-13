@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 //! Kubernetes ingress controller crate for opentun.
 //!
 //! Re-exports [`opentun_control::k8s`] so callers can depend on either this crate

@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 use clap::Parser;
 use opentun_control::admin::{self as admin, AdminConfig, Registry};
 use opentun_control::ControlState;

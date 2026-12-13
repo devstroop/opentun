@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 //! Thin data-plane edge for opentun: eyeball listener, router, proxies, policy enforcer, control-sync client.
 pub mod anycast;
 pub mod control_sync;

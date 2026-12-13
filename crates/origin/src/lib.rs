@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 //! Origin daemon for opentun: supervisor, ingress table, L7 middleware, HTTP/TCP/UDP proxy, management API.
 pub mod connection;
 pub mod error;

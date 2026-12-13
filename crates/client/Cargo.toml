@@ -31,5 +31,3 @@ otlp-tracing = ["otlp"]
 tracing-otlp = ["otlp"]
 opentelemetry = ["otlp"]
 
-[lints]
-workspace = true

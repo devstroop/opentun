@@ -327,13 +327,9 @@ pub async fn handle_data_stream_inner(
             };
 
             let table = ingress.load();
-            // Collect effective target ACLs (config-derived table ACLs plus env overrides).
-            let mut allowed_targets = table.allowed_targets.clone();
-            for t in opentun_core::allowed_targets_from_env() {
-                if !allowed_targets.contains(&t) {
-                    allowed_targets.push(t);
-                }
-            }
+            // table.allowed_targets already includes env overrides via
+            // effective_allowed_targets_with_env() at construction time.
+            let allowed_targets = table.allowed_targets.clone();
             let rule =
                 match table.match_rule_with_method(&host, &full_path, Some(head.method.as_str())) {
                     Some(r) => r,
@@ -593,9 +589,18 @@ pub async fn handle_data_stream_inner(
 
             // Built-in / synthetic origin targets.
             let service_url = rule.service_url.clone();
-            // Enforce target ACLs on this origin proxy path (fail-closed).
-            if let Some(target) = service_url_target(&service_url) {
-                if !opentun_core::target_allowed(&target, &allowed_targets) {
+            // Enforce target ACLs on all non-synthetic origin targets (fail-closed,
+            // including unix: sockets and non-standard URLs).
+            let is_builtin =
+                service_url == "hello_world" || service_url.starts_with("http_status:");
+            if !is_builtin {
+                let allowed = match service_url_target(&service_url) {
+                    Some(target) => opentun_core::target_allowed(&target, &allowed_targets),
+                    None => allowed_targets
+                        .iter()
+                        .any(|r| r.trim() == "*" || r.trim() == service_url),
+                };
+                if !allowed {
                     let resp_head = HttpResponseHead {
                         status: 403,
                         headers: vec![],

@@ -419,13 +419,13 @@ async fn control_loop(
                                         let mut send = send;
                                         let mut recv = recv;
                                         let ip = open.target_host.clone();
-                                        let target = format!("{}:{}", ip, open.target_port);
-                                        let mut allowed = config.load().effective_allowed_targets();
-                                        for t in opentun_core::allowed_targets_from_env() {
-                                            if !allowed.contains(&t) {
-                                                allowed.push(t);
-                                            }
-                                        }
+                                        let acl_host = if ip.contains(':') && !ip.starts_with('[') {
+                                            format!("[{}]", ip)
+                                        } else {
+                                            ip.clone()
+                                        };
+                                        let target = format!("{}:{}", acl_host, open.target_port);
+                                        let allowed = config.load().effective_allowed_targets_with_env();
                                         if !opentun_core::target_allowed(&target, &allowed) {
                                             let ack = TcpAck {
                                                 ok: false,
@@ -527,12 +527,7 @@ async fn control_loop(
                                     );
                                     String::new()
                                 };
-                                let mut allowed = config.load().effective_allowed_targets();
-                                for t in opentun_core::allowed_targets_from_env() {
-                                    if !allowed.contains(&t) {
-                                        allowed.push(t);
-                                    }
-                                }
+                                let allowed = config.load().effective_allowed_targets_with_env();
                                 if target.is_empty() || !opentun_core::target_allowed(&target, &allowed) {
                                     let resp = RegisterDatagramSessionResponse {
                                         ok: false,
@@ -800,12 +795,7 @@ async fn handle_http_proxy(
     } else {
         format!("{}:{}", upstream.ip(), upstream.port())
     };
-    let mut allowed = config.load().effective_allowed_targets();
-    for t in opentun_core::allowed_targets_from_env() {
-        if !allowed.contains(&t) {
-            allowed.push(t);
-        }
-    }
+    let allowed = config.load().effective_allowed_targets_with_env();
     if !opentun_core::target_allowed(&target, &allowed) {
         let resp = HttpResponseHead {
             status: 403,

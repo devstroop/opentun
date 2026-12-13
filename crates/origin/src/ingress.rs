@@ -166,7 +166,8 @@ pub struct IngressTable {
     pub counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Concurrent stream limiter for backpressure on this origin.
     pub stream_limiter: std::sync::Arc<opentun_core::backpressure::StreamLimiter>,
-    /// Per-table target ACL allowlist (empty = unspecified; defaults to allow-all).
+    /// Per-table target ACL allowlist (fail-closed; `Default`/`new` initialize
+    /// to `["*"]` for allow-all, while an empty `Vec` denies all targets).
     pub allowed_targets: Vec<String>,
     /// Stable identity for this table instance, used to deduplicate background
     /// tasks (such as health checks) across reloads without relying on pointer
@@ -182,7 +183,7 @@ impl Default for IngressTable {
             stream_limiter: std::sync::Arc::new(opentun_core::backpressure::StreamLimiter::new(
                 4096,
             )),
-            allowed_targets: Vec::new(),
+            allowed_targets: vec!["*".to_string()],
             id: next_id(),
         }
     }
@@ -667,7 +668,7 @@ impl IngressTable {
             stream_limiter: std::sync::Arc::new(opentun_core::backpressure::StreamLimiter::new(
                 max_streams,
             )),
-            allowed_targets: Vec::new(),
+            allowed_targets: vec!["*".to_string()],
             id: next_id(),
         }
     }
@@ -740,14 +741,8 @@ impl IngressTable {
             .collect();
         let max_streams = cfg.stream_limit();
         let mut table = Self::new_with_limit(rules, max_streams);
-        // Target ACLs from config (plus env overrides).
-        let mut allowed = cfg.effective_allowed_targets();
-        for t in opentun_core::allowed_targets_from_env() {
-            if !allowed.contains(&t) {
-                allowed.push(t);
-            }
-        }
-        table.allowed_targets = allowed;
+        // Target ACLs from config (with env override precedence).
+        table.allowed_targets = cfg.effective_allowed_targets_with_env();
         table
     }
 

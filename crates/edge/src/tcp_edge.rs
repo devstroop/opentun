@@ -680,6 +680,60 @@ async fn handle_http_proxy_inner(
     let mut has_body = false;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let cl_count = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .count();
+    if cl_count > 1 {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-length") && String::from_utf8_lossy(v).contains(',')
+    }) {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    let te_count = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .count();
+    if te_count > 1 {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && String::from_utf8_lossy(v).contains(',')
+    }) {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    let te_present = te_count > 0;
+    // A request carrying both Content-Length and Transfer-Encoding is ambiguous.
+    if cl_count > 0 && te_present {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
     for (k, v) in &headers {
         if k.eq_ignore_ascii_case("content-length") {
             // Strict parse: malformed values are ignored (no body implied),
@@ -1108,6 +1162,44 @@ pub fn parse_http_request_head_bytes(input: &[u8]) -> Option<HttpRequestHead> {
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
     let mut has_body = false;
     let mut content_length: Option<usize> = None;
+    // Reject conflicting duplicate Content-Length headers.
+    let cl_count = lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        .count();
+    if cl_count > 1 {
+        return None;
+    }
+    if lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("content-length") && v.contains(','))
+    {
+        return None;
+    }
+    // Reject ambiguous requests carrying both Content-Length and
+    // Transfer-Encoding (request smuggling).
+    let has_cl = cl_count > 0;
+    let te_count = lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("transfer-encoding"))
+        .count();
+    if te_count > 1 {
+        return None;
+    }
+    if lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && v.contains(','))
+    {
+        return None;
+    }
+    let has_te = te_count > 0;
+    if has_cl && has_te {
+        return None;
+    }
     for line in lines {
         if line.is_empty() {
             break;

@@ -335,6 +335,45 @@ async fn handle_request_inner(
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let (parts, body) = req.into_parts();
+    // Reject conflicting duplicate Content-Length headers (request smuggling).
+    if parts
+        .headers
+        .get_all(hyper::header::CONTENT_LENGTH)
+        .iter()
+        .count()
+        > 1
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // Reject comma-containing Content-Length values, which can split into
+    // conflicting lengths.
+    if parts
+        .headers
+        .get_all(hyper::header::CONTENT_LENGTH)
+        .iter()
+        .any(|v| v.to_str().map(|s| s.contains(',')).unwrap_or(true))
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // Reject duplicate Transfer-Encoding headers (request smuggling).
+    if parts
+        .headers
+        .get_all(hyper::header::TRANSFER_ENCODING)
+        .iter()
+        .count()
+        > 1
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // Reject comma-containing Transfer-Encoding values (smuggling).
+    if parts
+        .headers
+        .get_all(hyper::header::TRANSFER_ENCODING)
+        .iter()
+        .any(|v| v.to_str().map(|s| s.contains(',')).unwrap_or(true))
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
     // Bound request body size to avoid unbounded buffering.
     const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
     if let Some(cl) = parts
@@ -366,11 +405,26 @@ async fn handle_request_inner(
     // "no body from Content-Length" (per HTTP spec, malformed values are
     // ignored). Transfer-Encoding or non-empty collected body still implies
     // a body.
-    let content_length = parts
+    let original_content_length = parts
         .headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok());
+    let transfer_encoding = parts.headers.get(hyper::header::TRANSFER_ENCODING);
+    let mut content_length = original_content_length;
+    // Reject ambiguous requests carrying both Content-Length and
+    // Transfer-Encoding (request smuggling).
+    if original_content_length.is_some() && transfer_encoding.is_some() {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // HTTP/2 (or malformed HTTP/1.1) requests may carry a body without a
+    // valid Content-Length. Synthesize one from the collected bytes so the
+    // forwarded HTTP/1.1 headers can frame the body correctly.
+    let synthesized =
+        content_length.is_none() && transfer_encoding.is_none() && !collected.is_empty();
+    if synthesized {
+        content_length = Some(collected.len());
+    }
     let has_body = content_length.map(|cl| cl > 0).unwrap_or(false)
         || parts.headers.contains_key(hyper::header::TRANSFER_ENCODING)
         || !collected.is_empty();
@@ -409,6 +463,32 @@ async fn handle_request_inner(
         })
         .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
         .collect();
+    // Strip malformed Content-Length entries in all cases so invalid framing
+    // is never forwarded.
+    headers.retain(|(k, v)| {
+        if k.eq_ignore_ascii_case("content-length") {
+            std::str::from_utf8(v)
+                .ok()
+                .map(|s| s.trim().parse::<usize>().is_ok())
+                .unwrap_or(false)
+        } else {
+            true
+        }
+    });
+    // Ensure a (possibly synthesized) Content-Length is forwarded for framing.
+    if synthesized {
+        if let Some(cl) = content_length {
+            headers.push(("Content-Length".into(), cl.to_string().into_bytes()));
+        }
+    } else if content_length.is_some()
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+    {
+        if let Some(cl) = content_length {
+            headers.push(("Content-Length".into(), cl.to_string().into_bytes()));
+        }
+    }
     if let Some(c) = &jwt_claims {
         if let Some(sub) = &c.sub {
             headers.push(("X-Opentun-User".into(), sub.as_bytes().to_vec()));

@@ -58,7 +58,16 @@ jobs:
           echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
 
       - name: Build
-        run: cargo build --workspace --release --target ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # Build each crate with its appropriate production features
+          # edge: production = ["acme", "sni-passthrough", "otlp", "webpki-roots"]
+          # control, client, origin, k8s: production = ["otlp", "webpki-roots"] (k8s also includes control equivalents)
+          cargo build --package opentun-edge --release --target ${{ matrix.target }} --no-default-features --features "production" --locked
+          cargo build --package opentun-control --release --target ${{ matrix.target }} --no-default-features --features "production" --locked
+          cargo build --package opentun-origin --release --target ${{ matrix.target }} --no-default-features --features "production" --locked
+          cargo build --package opentun-client --release --target ${{ matrix.target }} --no-default-features --features "production" --locked
+          cargo build --package opentun-k8s --release --target ${{ matrix.target }} --no-default-features --features "production" --locked
 
       - name: Package
         shell: bash

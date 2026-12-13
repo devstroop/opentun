@@ -11,7 +11,13 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 echo "Building release binaries..."
-cargo build --release
+# Build as the invoking (non-root) user when possible so target/ is not
+# left root-owned. Building the whole workspace also builds opentun-k8s.
+if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+  sudo -u "${SUDO_USER}" cargo build --workspace --release
+else
+  cargo build --workspace --release
+fi
 
 echo "Creating opentun user..."
 if ! id -u opentun >/dev/null 2>&1; then

@@ -2,7 +2,9 @@
 
 ## Transport TLS
 
-rustls with post-quantum ML-KEM (aws-lc-rs, always enabled), CA pinning,
+rustls with post-quantum ML-KEM (aws-lc-rs, preferred when available; falls back
+to classical key exchange if an embedding process installs a non-ML-KEM provider
+first), CA pinning,
 cert resolver with disk hot-reload, and rotatable mTLS client certs.
 
 ## Registration auth

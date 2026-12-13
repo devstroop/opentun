@@ -1195,3 +1195,21 @@ pub async fn handle_passthrough(
 ) -> anyhow::Result<()> {
     handle_sni_passthrough(client, state).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_port_cases() {
+        assert_eq!(
+            parse_host_port("example.com:8080"),
+            Some(("example.com".into(), 8080))
+        );
+        assert_eq!(parse_host_port("  [::1]:90  "), Some(("::1".into(), 90)));
+        assert_eq!(parse_host_port("[::1]"), None);
+        assert_eq!(parse_host_port("noport"), None);
+        assert_eq!(parse_host_port("::1"), None);
+        assert!(parse_host_port("host:bad").is_none());
+    }
+}

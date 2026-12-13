@@ -238,3 +238,60 @@ pub async fn run_control_sync(client: ControlSyncClient) {
 pub type ControlSync = ControlSyncClient;
 pub type ThinEdgeControlSync = ControlSyncClient;
 pub type ControlSyncRunner = ControlSyncClient;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_builder() {
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st)
+            .with_signing_key(b"key".to_vec())
+            .with_unsigned(true)
+            .with_shutdown(tokio_util::sync::CancellationToken::new());
+        assert_eq!(c.endpoint, "127.0.0.1:1");
+        assert!(c.allow_unsigned);
+        assert!(!c.signing_key.is_empty());
+    }
+
+    /// Test that unsigned control sync is allowed in debug builds or when
+    /// explicit dev-mode environment variables are set. In release builds
+    /// without these flags, unsigned mode is rejected (see run_once()).
+    #[test]
+    fn unsigned_allowed_dev_env() {
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st);
+        // In debug builds (cargo test), unsigned is allowed by default.
+        // This is intentional for local development. Release builds require
+        // explicit opt-in via allow_unsigned=true or OPENTUN_DEV_MODE=1.
+        assert!(c.unsigned_allowed());
+    }
+
+    /// Test that explicit allow_unsigned flag works regardless of build mode.
+    #[test]
+    fn unsigned_allowed_explicit_flag() {
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st).with_unsigned(true);
+        assert!(c.unsigned_allowed());
+        assert!(c.allow_unsigned);
+    }
+
+    /// Test that without explicit flag, unsigned depends on dev mode.
+    #[test]
+    fn unsigned_requires_dev_mode_or_explicit_flag() {
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st);
+        // In debug builds this passes; in release it would be false unless
+        // OPENTUN_DEV_MODE=1 or OPENTUN_ALLOW_UNSIGNED_SNAPSHOTS=1 is set.
+        // This test documents the expected behavior.
+        let allowed = c.unsigned_allowed();
+        #[cfg(debug_assertions)]
+        assert!(allowed, "debug builds allow unsigned by default");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            !allowed,
+            "release builds require explicit opt-in for unsigned"
+        );
+    }
+}

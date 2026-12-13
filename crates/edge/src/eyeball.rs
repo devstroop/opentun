@@ -1358,3 +1358,35 @@ async fn bridge_ws_edge(
     let _ = shutdown_upgraded(&mut upgraded).await;
     let _ = sink.flush().await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_basic() {
+        assert_eq!(percent_encode("a/b c"), "a/b%20c");
+    }
+
+    #[test]
+    fn safe_redirect_valid() {
+        assert_eq!(safe_redirect("/foo?x=1"), "/foo?x=1");
+        assert_eq!(safe_redirect("http://evil"), "/");
+        assert_eq!(safe_redirect("//evil"), "/");
+        assert_eq!(safe_redirect("/\\evil"), "/");
+    }
+
+    #[test]
+    fn url_decode_basic() {
+        assert_eq!(url_decode("a+b%20c"), "a b c");
+        assert_eq!(url_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn base64_url_encode_roundtrip_len() {
+        let s = base64_url_encode(b"abc");
+        assert_eq!(s, "YWJj");
+        let h = base64_url_sha256("abc");
+        assert!(!h.is_empty());
+    }
+}

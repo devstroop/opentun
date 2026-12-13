@@ -48,8 +48,10 @@ flowchart LR
   - [05 — Multi-PoP Mesh & Kubernetes](docs/architecture/05-multipop-and-k8s.md)
   - [06 — Security, Resilience & Observability](docs/architecture/06-security-resilience-observability.md)
   - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/architecture/07-ecosystem-comparison.md)
+- [Quickstart](docs/quickstart.md)
 - [Configuration reference](docs/configuration.md)
 - [Kubernetes deployment](docs/kubernetes.md)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Examples](examples/README.md)
 
 ## Build & Test

@@ -59,11 +59,13 @@ pub fn normalize_ipv6_target(t: &str) -> String {
                             && potential_host.matches(':').count() >= 2);
                     if !is_ipv4_mapped && potential_host.parse::<std::net::Ipv6Addr>().is_ok() {
                         // IPv6 host with port -> bracket it
-                        return format!("[{}]:{}", potential_host, potential_port).to_ascii_lowercase();
+                        return format!("[{}]:{}", potential_host, potential_port)
+                            .to_ascii_lowercase();
                     }
                     if potential_host.parse::<std::net::Ipv4Addr>().is_ok() {
                         // IPv4 host with port -> no brackets needed
-                        return format!("{}:{}", potential_host, potential_port).to_ascii_lowercase();
+                        return format!("{}:{}", potential_host, potential_port)
+                            .to_ascii_lowercase();
                     }
                 }
             }
@@ -262,8 +264,14 @@ mod tests {
         // Test normalize_ipv6_target function
         assert_eq!(normalize_ipv6_target("::1:80"), "[::1]:80");
         assert_eq!(normalize_ipv6_target("[::1]:80"), "[::1]:80");
-        assert_eq!(normalize_ipv6_target("2001:db8::1:443"), "[2001:db8::1]:443");
-        assert_eq!(normalize_ipv6_target("[2001:db8::1]:443"), "[2001:db8::1]:443");
+        assert_eq!(
+            normalize_ipv6_target("2001:db8::1:443"),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(
+            normalize_ipv6_target("[2001:db8::1]:443"),
+            "[2001:db8::1]:443"
+        );
         assert_eq!(normalize_ipv6_target("::1"), "::1");
         assert_eq!(normalize_ipv6_target("192.168.1.1:80"), "192.168.1.1:80");
         assert_eq!(normalize_ipv6_target("  [::1]:80  "), "[::1]:80");
@@ -271,8 +279,14 @@ mod tests {
         // Host-only IPv6 addresses ending in numeric hextet should NOT be bracketed
         assert_eq!(normalize_ipv6_target("fe80::1"), "fe80::1");
         assert_eq!(normalize_ipv6_target("2001:db8::1"), "2001:db8::1");
-        assert_eq!(normalize_ipv6_target("::ffff:192.168.1.1"), "::ffff:192.168.1.1");
-        assert_eq!(normalize_ipv6_target("::ffff:c0a8:0101"), "::ffff:c0a8:0101");
+        assert_eq!(
+            normalize_ipv6_target("::ffff:192.168.1.1"),
+            "::ffff:192.168.1.1"
+        );
+        assert_eq!(
+            normalize_ipv6_target("::ffff:c0a8:0101"),
+            "::ffff:c0a8:0101"
+        );
     }
 
     #[test]

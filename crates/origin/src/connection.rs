@@ -857,12 +857,15 @@ async fn handle_http_proxy(
     // Validate request line and headers to prevent HTTP/1.1 CRLF/NUL injection.
     let valid_token = |s: &str| {
         !s.is_empty()
-            && !s
-                .bytes()
-                .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace())
+            && !s.bytes().any(|b| {
+                b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace()
+            })
     };
     // URI must not contain CR, LF, NUL, or ASCII whitespace (spaces, tabs).
-    let valid_uri = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace());
+    let valid_uri = |b: &[u8]| {
+        !b.iter()
+            .any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace())
+    };
     let valid_val = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0');
     let valid_req_line = valid_token(&head.method)
         && !head.uri.is_empty()

@@ -901,7 +901,8 @@ async fn handle_http_proxy_inner(
                             if n == 0 {
                                 return Ok(());
                             }
-                            if tline.len() >= 8192 || trailer_bytes + tline.len() >= MAX_TRAILER_BYTES
+                            if tline.len() >= 8192
+                                || trailer_bytes + tline.len() >= MAX_TRAILER_BYTES
                             {
                                 tline_overflow = true;
                                 break;

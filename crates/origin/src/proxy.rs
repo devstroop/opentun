@@ -1750,12 +1750,15 @@ fn apply_response_headers(
 fn validate_http1_head(method: &str, path: &str, headers: &[(String, Vec<u8>)]) -> bool {
     let valid_token = |s: &str| {
         !s.is_empty()
-            && !s
-                .bytes()
-                .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace())
+            && !s.bytes().any(|b| {
+                b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace()
+            })
     };
     // Path/URI must not contain CR, LF, NUL, or ASCII whitespace (spaces, tabs).
-    let valid_path = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace());
+    let valid_path = |b: &[u8]| {
+        !b.iter()
+            .any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace())
+    };
     let valid_val = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0');
     valid_token(method)
         && !path.is_empty()

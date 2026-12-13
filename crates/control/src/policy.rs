@@ -503,7 +503,10 @@ impl OidcDiscovery {
             .await
             .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("oidc discovery failed with status {}", resp.status()));
+            return Err(format!(
+                "oidc discovery failed with status {}",
+                resp.status()
+            ));
         }
         let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         Self::from_value(&v)

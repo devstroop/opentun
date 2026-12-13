@@ -262,7 +262,10 @@ mod tests {
         let st = Arc::new(crate::registry::EdgeState::default());
         let c = ControlSyncClient::new("127.0.0.1:1", st);
         #[cfg(debug_assertions)]
-        assert!(c.unsigned_allowed(), "debug builds allow unsigned by default");
+        assert!(
+            c.unsigned_allowed(),
+            "debug builds allow unsigned by default"
+        );
         #[cfg(not(debug_assertions))]
         assert!(
             !c.unsigned_allowed(),

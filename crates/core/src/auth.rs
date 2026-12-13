@@ -390,7 +390,11 @@ mod tests {
             let allow = std::env::var("OPENTUN_ALLOW_PLAINTEXT_SECRETS").ok();
             std::env::remove_var("OPENTUN_DEV_MODE");
             std::env::remove_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS");
-            Self { dev, allow, _lock: lock }
+            Self {
+                dev,
+                allow,
+                _lock: lock,
+            }
         }
     }
 

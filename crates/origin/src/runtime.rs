@@ -77,6 +77,48 @@ pub struct Args {
     otlp_endpoint: Option<String>,
 }
 
+/// Wrapper error type for transport racing. Preserves the typed `anyhow::Error`
+/// source chain while satisfying the `Default` bound required by
+/// `race_futures`.
+#[derive(Debug)]
+struct RaceErr(Option<anyhow::Error>);
+
+impl Default for RaceErr {
+    fn default() -> Self {
+        RaceErr(None)
+    }
+}
+
+impl RaceErr {
+    fn into_anyhow(self) -> anyhow::Error {
+        self.0.unwrap_or_else(|| anyhow::anyhow!("no transport candidates"))
+    }
+}
+
+impl From<quinn::crypto::rustls::NoInitialCipherSuite> for RaceErr {
+    fn from(e: quinn::crypto::rustls::NoInitialCipherSuite) -> Self {
+        RaceErr(Some(anyhow::Error::from(e)))
+    }
+}
+
+impl From<tokio::time::error::Elapsed> for RaceErr {
+    fn from(e: tokio::time::error::Elapsed) -> Self {
+        RaceErr(Some(anyhow::Error::from(e)))
+    }
+}
+
+impl From<anyhow::Error> for RaceErr {
+    fn from(e: anyhow::Error) -> Self {
+        RaceErr(Some(e))
+    }
+}
+
+impl From<opentun_core::transport::TransportError> for RaceErr {
+    fn from(e: opentun_core::transport::TransportError) -> Self {
+        RaceErr(Some(anyhow::Error::from(e)))
+    }
+}
+
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let json_logs = args.log_json
         || args.log_format.eq_ignore_ascii_case("json")
@@ -147,83 +189,92 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tracing::info!(%addr, %server_name, "origin starting (fallback)");
 
         let candidates = opentun_core::transport::transport_order(&args.edge);
-        type TransportFuture = std::pin::Pin<
-            Box<dyn std::future::Future<Output = anyhow::Result<Box<dyn TunnelTransport>>> + Send>,
-        >;
-        let mut futs: Vec<TransportFuture> = Vec::new();
+        // Filter out unsupported transports (e.g., WebSocket, unknown) before racing.
+        let mut filtered_candidates = Vec::new();
         for c in candidates {
             match c {
-                Transport::Quic | Transport::QUIC => {
-                    let client_config = dev_client_config();
-                    let quic_client_config = Arc::new(
-                        QuicClientConfig::try_from(client_config.as_ref().clone())
-                            .map_err(|e| anyhow::anyhow!("{}", e))?,
-                    );
-                    let addr_q = addr;
-                    let sn = server_name.clone();
-                    futs.push(Box::pin(async move {
-                        let conn = timeout(
-                            Duration::from_secs(3),
-                            connect_quic(addr_q, quic_client_config, sn),
-                        )
-                        .await??;
-                        Ok(Box::new(QuinnTransport { conn }) as Box<dyn TunnelTransport>)
-                    }));
-                }
-                Transport::Http2
+                Transport::Quic
+                | Transport::QUIC
+                | Transport::Http2
                 | Transport::H2
                 | Transport::HTTP2
                 | Transport::Http
-                | Transport::Https => {
-                    let cfg = opentun_core::tls::dev_http2_client_config();
-                    let addr_h = addr;
-                    let sn = server_name.clone();
-                    futs.push(Box::pin(async move {
-                        let t = timeout(
-                            Duration::from_secs(3),
-                            Http2Transport::connect_tcp(addr_h, cfg, &sn),
-                        )
-                        .await??;
-                        Ok(Box::new(t) as Box<dyn TunnelTransport>)
-                    }));
-                }
-                Transport::Yamux
+                | Transport::Https
+                | Transport::Yamux
                 | Transport::Tcp
                 | Transport::TCP
                 | Transport::Tls
                 | Transport::TLS => {
-                    let cfg = dev_client_config();
-                    let addr_y = addr;
-                    let sn = server_name.clone();
-                    futs.push(Box::pin(async move {
-                        let t = timeout(
-                            Duration::from_secs(3),
-                            YamuxTransport::connect_tcp(addr_y, cfg, &sn),
-                        )
-                        .await??;
-                        Ok(Box::new(t) as Box<dyn TunnelTransport>)
-                    }));
-                }
-                Transport::Ws
-                | Transport::WS
-                | Transport::Wss
-                | Transport::WebSocket
-                | Transport::Websocket => {
-                    futs.push(Box::pin(async move {
-                        anyhow::bail!("websocket transport is not supported")
-                    }));
+                    filtered_candidates.push(c);
                 }
                 _ => {
-                    tracing::warn!(?c, "skipping unsupported transport candidate");
+                    tracing::warn!(transport = %c, "skipping unsupported transport candidate");
                 }
             }
         }
-        if futs.is_empty() {
+        if filtered_candidates.is_empty() {
             anyhow::bail!("no supported transport candidates for {}", args.edge);
         }
-        let (transport, _) = futures::future::select_ok(futs)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let transport: Box<dyn TunnelTransport> = opentun_core::transport::racing::race_futures(
+            filtered_candidates,
+            |c| {
+                let server_name = server_name.clone();
+                async move {
+                    match c {
+                        Transport::Quic | Transport::QUIC => {
+                            let client_config = dev_client_config();
+                            let quic_client_config = Arc::new(
+                                QuicClientConfig::try_from(client_config.as_ref().clone())
+                                    .map_err(RaceErr::from)?,
+                            );
+                            let conn = timeout(
+                                Duration::from_secs(3),
+                                connect_quic(addr, quic_client_config, server_name),
+                            )
+                            .await
+                            .map_err(RaceErr::from)?
+                            .map_err(RaceErr::from)?;
+                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(QuinnTransport { conn }) as Box<dyn TunnelTransport>)
+                        }
+                        Transport::Http2
+                        | Transport::H2
+                        | Transport::HTTP2
+                        | Transport::Http
+                        | Transport::Https => {
+                            let cfg = opentun_core::tls::dev_http2_client_config();
+                            let t = timeout(
+                                Duration::from_secs(3),
+                                Http2Transport::connect_tcp(addr, cfg, &server_name),
+                            )
+                            .await
+                            .map_err(RaceErr::from)?
+                            .map_err(RaceErr::from)?;
+                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(t) as Box<dyn TunnelTransport>)
+                        }
+                        Transport::Yamux
+                        | Transport::Tcp
+                        | Transport::TCP
+                        | Transport::Tls
+                        | Transport::TLS => {
+                            let cfg = dev_client_config();
+                            let t = timeout(
+                                Duration::from_secs(3),
+                                YamuxTransport::connect_tcp(addr, cfg, &server_name),
+                            )
+                            .await
+                            .map_err(RaceErr::from)?
+                            .map_err(RaceErr::from)?;
+                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(t) as Box<dyn TunnelTransport>)
+                        }
+                        _ => Err(RaceErr::from(anyhow::anyhow!(
+                            "unsupported transport candidate: {c:?}"
+                        ))),
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(|e: RaceErr| e.into_anyhow())?;
 
         tracing::info!("connected to edge");
         register_transport(&*transport).await?;

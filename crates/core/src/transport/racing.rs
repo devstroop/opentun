@@ -335,6 +335,8 @@ where
     if let Some(err) = errors.into_iter().flatten().next() {
         return Err(err);
     }
+    // Fallback: no errors were collected (should not happen when candidates
+    // is non-empty). Return a synthetic default error.
     Err(E::default())
 }
 

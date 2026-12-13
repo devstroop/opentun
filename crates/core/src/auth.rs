@@ -373,6 +373,39 @@ pub use crate::jwt::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        dev: Option<String>,
+        allow: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dev = std::env::var("OPENTUN_DEV_MODE").ok();
+            let allow = std::env::var("OPENTUN_ALLOW_PLAINTEXT_SECRETS").ok();
+            std::env::remove_var("OPENTUN_DEV_MODE");
+            std::env::remove_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS");
+            Self { dev, allow, _lock: lock }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.dev {
+                Some(v) => std::env::set_var("OPENTUN_DEV_MODE", v),
+                None => std::env::remove_var("OPENTUN_DEV_MODE"),
+            }
+            match &self.allow {
+                Some(v) => std::env::set_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS", v),
+                None => std::env::remove_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS"),
+            }
+        }
+    }
 
     #[test]
     fn hash_secret_roundtrip() {
@@ -399,17 +432,38 @@ mod tests {
         let argon = hash_password("pw").unwrap();
         assert!(verify_password("pw", &argon));
         assert!(verify_secret_auto(b"pw", &argon));
-        // plaintext dev token compare (allowed in debug builds / OPENTUN_DEV_MODE=1)
+        // plaintext dev token compare (allowed in debug builds or with explicit opt-in)
+        #[cfg(debug_assertions)]
         assert!(verify_secret_auto(b"devtoken", "devtoken"));
+        #[cfg(not(debug_assertions))]
+        assert!(!verify_secret_auto(b"devtoken", "devtoken"));
     }
 
     #[test]
-    fn verify_secret_auto_rejects_plaintext_in_prod_mode() {
-        // In production mode (non-debug, no OPENTUN_DEV_MODE), plaintext
-        // secrets should be rejected to prevent accidental use.
-        // We can't easily test this without changing env vars, but we document
-        // the behavior here. The plaintext_allowed() function controls this.
-        assert!(plaintext_allowed()); // true in test/debug builds
+    fn verify_secret_auto_plaintext_mode() {
+        // In debug builds plaintext is allowed by default; in release builds it
+        // is rejected unless OPENTUN_DEV_MODE=1 or
+        // OPENTUN_ALLOW_PLAINTEXT_SECRETS=1 is set.
+        let _guard = EnvGuard::new();
+        #[cfg(debug_assertions)]
+        assert!(plaintext_allowed());
+        #[cfg(not(debug_assertions))]
+        assert!(!plaintext_allowed());
+    }
+
+    #[test]
+    fn verify_secret_auto_plaintext_opt_in() {
+        // Explicit opt-in via env var enables plaintext comparison in any build.
+        let _guard = EnvGuard::new();
+
+        #[cfg(not(debug_assertions))]
+        assert!(!plaintext_allowed());
+
+        std::env::set_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS", "1");
+        assert!(plaintext_allowed());
+        assert!(verify_secret_auto(b"devtoken", "devtoken"));
+
+        std::env::remove_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS");
     }
 
     #[test]

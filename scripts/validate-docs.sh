@@ -28,7 +28,7 @@ if grep -Rni "air-gap" "$ROOT/docs" "$ROOT/README.md" >/dev/null 2>&1; then
   fail "stale 'air-gap' terminology found in docs"
 fi
 
-if command -v python3 >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import tomllib' >/dev/null 2>&1; then
   python3 - "$ROOT" <<'PY'
 import glob, sys, tomllib, os
 root = sys.argv[1]
@@ -36,6 +36,8 @@ for p in sorted(glob.glob(os.path.join(root, "examples", "*.toml"))):
     with open(p, "rb") as f:
         tomllib.load(f)
 PY
+else
+  echo "docs validation: skipping example TOML parse (python 3.11+ with tomllib not available)" >&2
 fi
 
 broken=0

@@ -463,4 +463,11 @@ mod async_racing_tests {
             .unwrap();
         assert_eq!(res, 11);
     }
+
+    #[tokio::test]
+    async fn empty_candidates_returns_default() {
+        let cands: [Transport; 0] = [];
+        let res: Result<i32, &str> = race_futures(cands, |_t| async move { Ok(1) }).await;
+        assert!(res.is_err());
+    }
 }

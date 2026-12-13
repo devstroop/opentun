@@ -80,14 +80,8 @@ pub struct Args {
 /// Wrapper error type for transport racing. Preserves the typed `anyhow::Error`
 /// source chain while satisfying the `Default` bound required by
 /// `race_futures`.
-#[derive(Debug)]
-struct RaceErr(Option<anyhow::Error>);
-
-impl Default for RaceErr {
-    fn default() -> Self {
-        RaceErr(None)
-    }
-}
+#[derive(Debug, Default)]
+pub struct RaceErr(Option<anyhow::Error>);
 
 impl RaceErr {
     fn into_anyhow(self) -> anyhow::Error {
@@ -117,6 +111,87 @@ impl From<anyhow::Error> for RaceErr {
 impl From<opentun_core::transport::TransportError> for RaceErr {
     fn from(e: opentun_core::transport::TransportError) -> Self {
         RaceErr(Some(anyhow::Error::from(e)))
+    }
+}
+
+pub fn is_supported_transport(c: &Transport) -> bool {
+    matches!(
+        c,
+        Transport::Quic
+            | Transport::QUIC
+            | Transport::Http2
+            | Transport::H2
+            | Transport::HTTP2
+            | Transport::Http
+            | Transport::Https
+            | Transport::Yamux
+            | Transport::Tcp
+            | Transport::TCP
+            | Transport::Tls
+            | Transport::TLS
+    )
+}
+
+pub fn filter_supported_candidates(candidates: &[Transport]) -> Vec<Transport> {
+    let mut filtered = Vec::new();
+    for c in candidates {
+        if is_supported_transport(c) {
+            filtered.push(*c);
+        } else {
+            tracing::warn!(transport = %c, "skipping unsupported transport candidate");
+        }
+    }
+    filtered
+}
+
+pub async fn dial_transport(
+    c: Transport,
+    addr: SocketAddr,
+    server_name: String,
+) -> Result<Box<dyn TunnelTransport>, RaceErr> {
+    if matches!(c, Transport::Quic | Transport::QUIC) {
+        let client_config = dev_client_config();
+        let quic_client_config = Arc::new(
+            QuicClientConfig::try_from(client_config.as_ref().clone()).map_err(RaceErr::from)?,
+        );
+        let conn = timeout(
+            Duration::from_secs(3),
+            connect_quic(addr, quic_client_config, server_name),
+        )
+        .await
+        .map_err(RaceErr::from)?
+        .map_err(RaceErr::from)?;
+        Ok(Box::new(QuinnTransport { conn }) as Box<dyn TunnelTransport>)
+    } else if matches!(
+        c,
+        Transport::Http2 | Transport::H2 | Transport::HTTP2 | Transport::Http | Transport::Https
+    ) {
+        let cfg = opentun_core::tls::dev_http2_client_config();
+        let t = timeout(
+            Duration::from_secs(3),
+            Http2Transport::connect_tcp(addr, cfg, &server_name),
+        )
+        .await
+        .map_err(RaceErr::from)?
+        .map_err(RaceErr::from)?;
+        Ok(Box::new(t) as Box<dyn TunnelTransport>)
+    } else if matches!(
+        c,
+        Transport::Yamux | Transport::Tcp | Transport::TCP | Transport::Tls | Transport::TLS
+    ) {
+        let cfg = dev_client_config();
+        let t = timeout(
+            Duration::from_secs(3),
+            YamuxTransport::connect_tcp(addr, cfg, &server_name),
+        )
+        .await
+        .map_err(RaceErr::from)?
+        .map_err(RaceErr::from)?;
+        Ok(Box::new(t) as Box<dyn TunnelTransport>)
+    } else {
+        Err(RaceErr::from(anyhow::anyhow!(
+            "unsupported transport candidate: {c:?}"
+        )))
     }
 }
 
@@ -190,94 +265,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tracing::info!(%addr, %server_name, "origin starting (fallback)");
 
         let candidates = opentun_core::transport::transport_order(&args.edge);
-        // Filter out unsupported transports (e.g., WebSocket, unknown) before racing.
-        let mut filtered_candidates = Vec::new();
-        for c in candidates {
-            match c {
-                Transport::Quic
-                | Transport::QUIC
-                | Transport::Http2
-                | Transport::H2
-                | Transport::HTTP2
-                | Transport::Http
-                | Transport::Https
-                | Transport::Yamux
-                | Transport::Tcp
-                | Transport::TCP
-                | Transport::Tls
-                | Transport::TLS => {
-                    filtered_candidates.push(c);
-                }
-                _ => {
-                    tracing::warn!(transport = %c, "skipping unsupported transport candidate");
-                }
-            }
-        }
+        let filtered_candidates = filter_supported_candidates(&candidates);
         if filtered_candidates.is_empty() {
             anyhow::bail!("no supported transport candidates for {}", args.edge);
         }
         let transport: Box<dyn TunnelTransport> =
             opentun_core::transport::racing::race_futures(filtered_candidates, |c| {
                 let server_name = server_name.clone();
-                async move {
-                    match c {
-                        Transport::Quic | Transport::QUIC => {
-                            let client_config = dev_client_config();
-                            let quic_client_config = Arc::new(
-                                QuicClientConfig::try_from(client_config.as_ref().clone())
-                                    .map_err(RaceErr::from)?,
-                            );
-                            let conn = timeout(
-                                Duration::from_secs(3),
-                                connect_quic(addr, quic_client_config, server_name),
-                            )
-                            .await
-                            .map_err(RaceErr::from)?
-                            .map_err(RaceErr::from)?;
-                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(QuinnTransport {
-                                conn,
-                            })
-                                as Box<dyn TunnelTransport>)
-                        }
-                        Transport::Http2
-                        | Transport::H2
-                        | Transport::HTTP2
-                        | Transport::Http
-                        | Transport::Https => {
-                            let cfg = opentun_core::tls::dev_http2_client_config();
-                            let t = timeout(
-                                Duration::from_secs(3),
-                                Http2Transport::connect_tcp(addr, cfg, &server_name),
-                            )
-                            .await
-                            .map_err(RaceErr::from)?
-                            .map_err(RaceErr::from)?;
-                            Ok::<Box<dyn TunnelTransport>, RaceErr>(
-                                Box::new(t) as Box<dyn TunnelTransport>
-                            )
-                        }
-                        Transport::Yamux
-                        | Transport::Tcp
-                        | Transport::TCP
-                        | Transport::Tls
-                        | Transport::TLS => {
-                            let cfg = dev_client_config();
-                            let t = timeout(
-                                Duration::from_secs(3),
-                                YamuxTransport::connect_tcp(addr, cfg, &server_name),
-                            )
-                            .await
-                            .map_err(RaceErr::from)?
-                            .map_err(RaceErr::from)?;
-                            Ok::<Box<dyn TunnelTransport>, RaceErr>(
-                                Box::new(t) as Box<dyn TunnelTransport>
-                            )
-                        }
-                        _ => Err(RaceErr::from(anyhow::anyhow!(
-                            "unsupported transport candidate: {c:?}"
-                        ))),
-                    }
-                }
+                dial_transport(c, addr, server_name)
             })
             .await
             .map_err(|e: RaceErr| e.into_anyhow())?;
@@ -774,5 +769,78 @@ mod tests {
         assert!(is_fallback_scheme("http2://127.0.0.1:4433"));
         assert!(is_fallback_scheme("h2://127.0.0.1:4433"));
         assert!(!is_fallback_scheme("quic://127.0.0.1:4433"));
+    }
+
+    #[test]
+    fn race_err_default_into_anyhow() {
+        let e = RaceErr::default().into_anyhow();
+        assert!(e.to_string().contains("no transport candidates"));
+    }
+
+    #[test]
+    fn race_err_from_anyhow_preserves_message() {
+        let e = RaceErr::from(anyhow::anyhow!("boom")).into_anyhow();
+        assert!(e.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn race_err_from_transport_error() {
+        let e = RaceErr::from(opentun_core::transport::TransportError::Closed).into_anyhow();
+        assert!(e.to_string().contains("closed"));
+    }
+
+    #[test]
+    fn race_err_from_no_initial_cipher_suite() {
+        let fake: quinn::crypto::rustls::NoInitialCipherSuite = unsafe { std::mem::zeroed() };
+        let e = RaceErr::from(fake).into_anyhow();
+        assert!(!e.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn race_err_from_elapsed() {
+        let elapsed = tokio::time::timeout(
+            std::time::Duration::from_nanos(0),
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap_err();
+        let e = RaceErr::from(elapsed).into_anyhow();
+        assert!(!e.to_string().is_empty());
+    }
+
+    #[test]
+    fn filter_supported_candidates_filters_unsupported() {
+        let cands = vec![Transport::Quic, Transport::Ws, Transport::Http2];
+        let filtered = filter_supported_candidates(&cands);
+        assert_eq!(filtered, vec![Transport::Quic, Transport::Http2]);
+        assert!(filter_supported_candidates(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_transport_unsupported_returns_error() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let res = dial_transport(Transport::Ws, addr, "localhost".into()).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn dial_transport_quic_closed_port() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let res = dial_transport(Transport::Quic, addr, "localhost".into()).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn dial_transport_http2_closed_port() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let res = dial_transport(Transport::Http2, addr, "localhost".into()).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn dial_transport_yamux_closed_port() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let res = dial_transport(Transport::Yamux, addr, "localhost".into()).await;
+        assert!(res.is_err());
     }
 }

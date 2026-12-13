@@ -2,7 +2,7 @@ pub mod connection;
 pub mod error;
 pub mod ingress;
 pub mod proxy;
-mod runtime;
+pub mod runtime;
 pub mod supervisor;
 
 pub use connection::OriginConnection;

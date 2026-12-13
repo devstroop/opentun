@@ -29,7 +29,13 @@ fn bin(name: &str) -> std::path::PathBuf {
 async fn dial_transport_all_variants_succeed() {
     // Skip when the edge binary was built without dev-tls support.
     let mut probe = match Command::new(bin("opentun-edge"))
-        .args(["--dev-mode", "--listen", "127.0.0.1:0", "--admin-listen", "127.0.0.1:0"])
+        .args([
+            "--dev-mode",
+            "--listen",
+            "127.0.0.1:0",
+            "--admin-listen",
+            "127.0.0.1:0",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

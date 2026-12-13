@@ -15,12 +15,12 @@ bins=(opentun-edge opentun-origin opentun-client opentun-control opentun-k8s)
   echo "Auto-generated from \`--help\`. Canonical long flags are shown; many aliases exist."
   echo
   for b in "${bins[@]}"; do
-    if command -v "$b" >/dev/null 2>&1; then
-      cmd="$b"
+    if [ -x "$ROOT/target/release/$b" ]; then
+      cmd="$ROOT/target/release/$b"
     elif [ -x "$ROOT/target/debug/$b" ]; then
       cmd="$ROOT/target/debug/$b"
-    elif [ -x "$ROOT/target/release/$b" ]; then
-      cmd="$ROOT/target/release/$b"
+    elif command -v "$b" >/dev/null 2>&1; then
+      cmd="$b"
     else
       echo "warning: $b not found; skipping" >&2
       continue

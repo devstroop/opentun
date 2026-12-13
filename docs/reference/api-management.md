@@ -10,6 +10,7 @@ Base URL: `http://<admin-listen>` (default `http://127.0.0.1:20242`).
 |---|---|---|
 | GET | `/healthz` | Liveness. Returns `ok`. |
 | GET | `/readyz` | Readiness. |
+| GET | `/status` | Cordon/draining status (JSON). |
 | GET | `/metrics` | Prometheus metrics. |
 
 The edge is intentionally thin: only health/readiness/metrics.
@@ -32,8 +33,8 @@ Base URL: `http://<management-listen>` (default `http://127.0.0.1:20241`).
 | GET | `/reload` | `/reload_status`, `/reload-status` | Reload status. |
 | GET | `/diagnostic/bundle` | `/diagnostics/bundle`, `/diagnostic_bundle`, `/diagnostic`, `/bundle` | Diagnostic bundle. |
 | GET | `/debug/pprof/` | (only if diagnostics enabled) | pprof index. |
-| GET | `/debug/pprof/heap` | | Heap profile. |
-| GET | `/debug/pprof/goroutine` | | Goroutine profile. |
+| GET | `/debug/pprof/heap` | (only if diagnostics enabled) | Heap profile. |
+| GET | `/debug/pprof/goroutine` | (only if diagnostics enabled) | Goroutine profile. |
 
 ## Control plane
 

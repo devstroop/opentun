@@ -1,6 +1,6 @@
 # opentun
 
-[![codecov](https://codecov.io/gh/devstroop/opentun/branch/master/graph/badge.svg)](https://codecov.io/gh/devstroop/opentun)
+[![CI](https://github.com/devstroop/opentun/actions/workflows/ci.yml/badge.svg)](https://github.com/devstroop/opentun/actions/workflows/ci.yml) [![codecov](https://codecov.io/gh/devstroop/opentun/branch/master/graph/badge.svg)](https://codecov.io/gh/devstroop/opentun) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/devstroop/opentun)](https://github.com/devstroop/opentun/releases) [![Rust](https://img.shields.io/badge/rust-1.100%2B-orange)](https://www.rust-lang.org) [![Last commit](https://img.shields.io/github/last-commit/devstroop/opentun)](https://github.com/devstroop/opentun/commits/master)
 
 A self-hosted Rust reverse-tunnel, L4/L7 proxy, and L3 private networking stack: **QUIC** (with **HTTP/2**, **Yamux/TLS**, and **WebSocket** fallback racing) connecting private **origin** daemons (`opentun-origin`), **edge** PoPs (`opentun-edge`), and access **clients** (`opentun-client`) without opening inbound firewall ports.
 
@@ -48,8 +48,10 @@ flowchart LR
   - [05 — Multi-PoP Mesh & Kubernetes](docs/architecture/05-multipop-and-k8s.md)
   - [06 — Security, Resilience & Observability](docs/architecture/06-security-resilience-observability.md)
   - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/architecture/07-ecosystem-comparison.md)
+- [Quickstart](docs/quickstart.md)
 - [Configuration reference](docs/configuration.md)
 - [Kubernetes deployment](docs/kubernetes.md)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Examples](examples/README.md)
 
 ## Build & Test

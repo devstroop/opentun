@@ -271,13 +271,14 @@ pub struct HttpRequestHead {
     pub uri: String,
     pub headers: Vec<(String, Vec<u8>)>,
     pub has_body: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub content_length: Option<usize>,
 }
 
 // Custom Deserialize is required because postcard uses sequence-based encoding
-// and does not support #[serde(default)] on derived structs. The helper struct
-// catches missing trailing fields (older peers) and defaults them to None.
+// and does not support #[serde(default)] on derived structs. `content_length`
+// is always serialized (even when None) so that the field count is stable
+// across peers; the helper keeps a default for compatibility with older peers
+// that omit the trailing field.
 impl<'de> serde::Deserialize<'de> for HttpRequestHead {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where

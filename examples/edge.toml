@@ -2,4 +2,4 @@
 listen = "0.0.0.0:4433"
 domain = "localhost"
 service_token = "secret"
-dev_mode = true
+dev_mode = false

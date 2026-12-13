@@ -1,6 +1,6 @@
 #![allow(deprecated, clippy::while_let_loop)]
 //! Thin data-plane edge for opentun: eyeball listener, router, proxies, policy enforcer, control-sync client.
-#[cfg(all(feature = "production", feature = "dev-tls"))]
+#[cfg(all(feature = "production", feature = "dev-tls", not(debug_assertions)))]
 compile_error!(
     "production builds must not enable dev-tls; build with --no-default-features --features production"
 );

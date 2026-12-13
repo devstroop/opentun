@@ -288,3 +288,120 @@ impl Drop for BackpressureGuard {
 
 pub type Backpressure = BackpressureGuard;
 pub type FlowGuard = BackpressureGuard;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_queue_reject() {
+        let mut q = BoundedQueue::new(1, DropPolicy::Reject);
+        assert!(q.try_push(1).is_ok());
+        assert!(q.try_push(2).is_err());
+        assert_eq!(q.len(), 1);
+        assert!(q.is_full());
+        assert_eq!(q.pop().await, Some(1));
+        assert!(q.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_block_policy_push() {
+        // Verify the blocking push: when the queue is full, push waits until
+        // space becomes available.
+        let mut q = BoundedQueue::new(1, DropPolicy::Block);
+        assert!(q.push(1).await.is_ok());
+        assert!(q.is_full());
+
+        // Confirm that a push to a full queue blocks (does not return immediately).
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            // Signal that we're about to block
+            let _ = tx.send(());
+            // This push will block until space is available
+            let res = q.push(2).await;
+            res
+        });
+
+        // Wait for the spawned task to reach the blocking point
+        rx.await.unwrap();
+
+        // Give it a moment to ensure it's actually blocked
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // The spawned task should still be blocked (not completed)
+        assert!(!handle.is_finished());
+
+        // Abort the blocked task to clean up
+        handle.abort();
+        let _ = handle.await;
+
+        // Verify that push succeeds when space is available
+        let mut q = BoundedQueue::new(1, DropPolicy::Block);
+        assert!(q.push(1).await.is_ok());
+        assert!(q.is_full());
+        assert_eq!(q.pop().await, Some(1));
+        assert!(q.push(2).await.is_ok());
+        assert_eq!(q.pop().await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_drop_oldest() {
+        let mut q = BoundedQueue::new(1, DropPolicy::DropOldest);
+        assert!(q.push(1).await.is_ok());
+        assert!(q.push(2).await.is_ok());
+        assert_eq!(q.pop().await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_try_pop() {
+        let mut q = BoundedQueue::with_capacity(2);
+        q.try_push(5).unwrap();
+        assert_eq!(q.try_pop(), Some(5));
+        assert_eq!(q.try_pop(), None);
+    }
+
+    #[test]
+    fn flow_controller_basic() {
+        let fc = FlowController::new(2);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            assert!(fc.acquire(1).await.is_ok());
+            assert_eq!(fc.in_flight(), 1);
+            // exceeds max window
+            let fc2 = FlowController::new(2);
+            assert!(fc2.acquire(3).await.is_err());
+            fc.release(1);
+            assert_eq!(fc.in_flight(), 0);
+            assert!(fc.acquire(0).await.is_ok());
+            assert_eq!(fc.in_flight(), 0);
+            assert!(fc.acquire(0).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn stream_limiter_and_guard() {
+        let sl = Arc::new(StreamLimiter::new(1));
+        assert!(sl.try_acquire());
+        assert!(!sl.try_acquire());
+        assert_eq!(sl.current(), 1);
+        {
+            let g = BackpressureGuard::new(sl.clone());
+            assert!(!g.acquired());
+        }
+        sl.release();
+        assert_eq!(sl.current(), 0);
+        {
+            let g = BackpressureGuard::new(sl.clone());
+            assert!(g.acquired());
+            assert_eq!(sl.current(), 1);
+        }
+        assert_eq!(sl.current(), 0);
+    }
+
+    #[test]
+    fn bounded_channel_helper() {
+        let (tx, mut rx) = bounded_channel::<i32>(2);
+        tx.try_send(1).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 1);
+    }
+}

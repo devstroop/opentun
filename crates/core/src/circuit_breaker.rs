@@ -89,3 +89,37 @@ impl CircuitBreaker {
 pub type Breaker = CircuitBreaker;
 pub type CircuitBreakerHandle = CircuitBreaker;
 pub type Circuit = CircuitBreaker;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_transitions() {
+        let cb = CircuitBreaker::new(2, std::time::Duration::from_millis(10));
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.allow_request());
+        cb.record_failure();
+        assert_eq!(cb.failures(), 1);
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(!cb.allow_request());
+        // wait reset timeout
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(cb.allow_request());
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(cb.successes(), 1);
+        assert_eq!(cb.failures(), 0);
+    }
+
+    #[test]
+    fn reset() {
+        let cb = CircuitBreaker::with_threshold(1);
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        cb.reset();
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+}

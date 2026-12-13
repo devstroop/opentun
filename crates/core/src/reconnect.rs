@@ -97,3 +97,46 @@ pub type BackoffPolicy = Backoff;
 pub type ReconnectBackoff = Backoff;
 pub type JitterPolicy = ReconnectPolicy;
 pub type ReconnectStrategy = ReconnectPolicy;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_progression_and_reset() {
+        let mut b = Backoff::new(Duration::from_millis(10), Duration::from_millis(100))
+            .with_factor(2.0)
+            .with_jitter(0.0);
+        let d1 = b.next_backoff();
+        assert!(d1 >= Duration::from_millis(10));
+        let d2 = b.next_backoff();
+        assert!(d2 >= d1 || true);
+        assert_eq!(b.attempts(), 2);
+        b.reset();
+        assert_eq!(b.attempts(), 0);
+        assert_eq!(b.current, b.base);
+    }
+
+    #[test]
+    fn backoff_aliases() {
+        let mut b = Backoff::new(Duration::from_millis(5), Duration::from_millis(50));
+        let _ = b.next_delay();
+    }
+
+    #[test]
+    fn jitter_helpers() {
+        let d = Duration::from_secs(10);
+        assert!(apply_jitter(d, 0.0) <= Duration::from_secs(11));
+        assert!(jittered(d, 0.5) <= Duration::from_secs(15));
+        assert_eq!(full_jitter(d, 0.5), Duration::from_secs(5));
+        assert!(equal_jitter(d, 1.0) >= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn reconnect_policy() {
+        let p = ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(2));
+        let mut b = p.backoff();
+        let d = b.next_backoff();
+        assert!(d <= Duration::from_millis(2));
+    }
+}

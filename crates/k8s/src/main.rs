@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 use clap::Parser;
 use opentun_control::k8s::{K8sConfig, K8sController, K8S_HEARTBEAT_PATH};
 use opentun_control::ControlState;

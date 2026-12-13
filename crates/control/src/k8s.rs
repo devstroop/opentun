@@ -1,7 +1,7 @@
 //! Minimal Kubernetes Ingress controller slice for opentun.
 //!
 //! Watches (polls) `Ingress` resources in a namespace/all namespaces and syncs
-//! their hostnames to tunnel-id mappings into an [`crate::registry::ControlState`].
+//! their hostnames to tunnel-id mappings into an [`ControlState`].
 //!
 //! Tunnel id is resolved from an Ingress annotation (default
 //! `opentun.io/tunnel-id`, value is a 32-char hex string encoding 16 bytes).

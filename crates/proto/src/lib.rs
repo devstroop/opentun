@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 //! Wire protocol types and framing for opentun.
 //!
 //! All messages are serialized with `postcard` and framed with a
@@ -658,7 +659,7 @@ pub mod framing {
     }
 }
 
-/// Encode a QUIC/WS datagram frame: [u64 session_id (8B BE)][payload].
+/// Encode a QUIC/WS datagram frame: \[u64 session_id (8B BE)\]\[payload\].
 pub fn encode_datagram(session_id: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&session_id.to_be_bytes());

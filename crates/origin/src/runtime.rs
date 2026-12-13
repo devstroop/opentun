@@ -820,6 +820,7 @@ mod tests {
         assert!(res.is_err());
     }
 
+    #[cfg(feature = "dev-tls")]
     #[tokio::test]
     async fn dial_transport_quic_closed_port() {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -827,6 +828,7 @@ mod tests {
         assert!(res.is_err());
     }
 
+    #[cfg(feature = "dev-tls")]
     #[tokio::test]
     async fn dial_transport_http2_closed_port() {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -834,6 +836,7 @@ mod tests {
         assert!(res.is_err());
     }
 
+    #[cfg(feature = "dev-tls")]
     #[tokio::test]
     async fn dial_transport_yamux_closed_port() {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();

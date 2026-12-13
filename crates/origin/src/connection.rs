@@ -481,7 +481,6 @@ async fn control_loop(
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
                                 let config = config.clone();
-                                let http_upstream = http_upstream;
                                 tokio::spawn(async move {
                                     let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
                                         handle_http_proxy(send, recv, head, http_upstream, &config, zero_copy).await;

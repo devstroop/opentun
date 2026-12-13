@@ -1,3 +1,4 @@
+#![cfg(feature = "dev-tls")]
 use opentun_core::config::{shared_config, OriginConfig};
 use opentun_edge::spawn_edge;
 use opentun_origin::supervisor::OriginSupervisor;

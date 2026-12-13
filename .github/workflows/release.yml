@@ -102,15 +102,38 @@ jobs:
           path: sbom.spdx.json
           retention-days: 7
 
+  book:
+    name: Build docs (mdBook)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install mdBook
+        run: cargo install mdbook --locked || cargo install mdbook
+      - name: Build book
+        run: mdbook build
+      - name: Upload book artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: book
+          path: book/
+          retention-days: 7
+
   release:
     name: Create release
-    needs: [build, sbom]
+    needs: [build, sbom, book]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: 'opentun-*'
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: 'sbom'
           path: dist
           merge-multiple: true
 

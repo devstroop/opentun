@@ -122,7 +122,6 @@ hot-reload on change. `applied_version` and `remotely_managed` are preserved
 across reloads. Other binaries read config once at startup. Ingress tables can
 be swapped at runtime via `replace_ingress_table` while preserving health state.
 
-
 ### Multi-PoP mesh (edge)
 
 | Key | Type | Default | Description |

@@ -37,6 +37,6 @@ cargo run -p opentun-origin -- --edge 127.0.0.1:4433 --url http://127.0.0.1:3000
 
 ## Next steps
 
-- Configuration reference: `docs/configuration.md`
-- Kubernetes deployment: `docs/kubernetes.md`
-- Architecture book: `docs/architecture.md`
+- Configuration reference: `../reference/configuration.md`
+- Kubernetes deployment: `../how-to/deploy-kubernetes.md`
+- Architecture book: `../explanation/architecture.md`

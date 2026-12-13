@@ -59,3 +59,19 @@ kubectl apply -f k8s/rbac.yaml
   only syncs hostname allowlist mappings. It does not create or update Ingress
   status, manage TLS, or provision tunnels.
 - No cluster is available in CI; only unit tests for parsing/mapping run.
+## Co-located controller
+
+The controller can run embedded in `opentun-control`:
+
+```sh
+opentun-control --k8s --kubeconfig ~/.kube/config --namespace opentun \
+  --edge-admin-url http://control:20242 --edge-admin-token "$ADMIN_TOKEN"
+```
+
+Flags mirror `K8sConfig`: `--kubeconfig`, `--namespace`, `--poll-seconds`,
+`--ingress-class`, `--annotation`, `--edge-admin-url`, `--edge-admin-token`.
+
+## Target ACLs
+
+`OPENTUN_ALLOWED_TARGETS` takes precedence over other target allowlists for
+client target validation.

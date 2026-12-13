@@ -1,0 +1,11 @@
+[book]
+title = "opentun"
+authors = ["opentun contributors"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "rust"

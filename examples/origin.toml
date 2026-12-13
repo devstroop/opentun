@@ -1,8 +1,8 @@
 # Minimal origin configuration
-edge_url = "127.0.0.1:4433"
-account_tag = "dev"
-tunnel_secret = "secret"
-ha_connections = 1
-# local_target = "127.0.0.1:8080"
-# route = "example"
-dev_mode = true
+edge_url = "127.0.0.1:4433"      # edge address to dial
+account_tag = "dev"               # account tag for registration
+tunnel_secret = "secret"          # shared secret (edge compares hashed)
+ha_connections = 1                # concurrent HA connections
+# local_target = "127.0.0.1:8080" # client-access bridge target
+# route = "example"               # route label
+dev_mode = true                   # disable auth (loopback only)

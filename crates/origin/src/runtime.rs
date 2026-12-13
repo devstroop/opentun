@@ -352,13 +352,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 None,
             )
         };
+        let server_name = edge_server_name(&args.edge)?;
+
         let store = shared_config(cfg);
 
         let supervisor = OriginSupervisor {
             config: store,
             config_path: watch_path,
             edge_addr: args.edge,
-            server_name: "localhost".into(),
+            server_name,
             token: shutdown.clone(),
             tracker: mgmt_tracker.clone(),
             ingress: Some(mgmt_ingress.clone()),
@@ -517,32 +519,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 }
 
 fn parse_target(s: &str) -> anyhow::Result<(bool, std::net::SocketAddr, String)> {
-    // Derive a server name / SNI host from the edge URL.
-    let host_candidate = s.split("://").nth(1).unwrap_or(s);
-    let host_candidate = host_candidate.split('/').next().unwrap_or(host_candidate);
-    // Properly split a host (including bracketed IPv6 literals) from an
-    // optional port, instead of naively splitting on ':'.
-    let server_name = if host_candidate.starts_with('[') {
-        host_candidate
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or("localhost")
-            .to_string()
-    } else if let Some(idx) = host_candidate.rfind(':') {
-        let (h, p) = host_candidate.split_at(idx);
-        if !h.is_empty() && p[1..].chars().all(|c| c.is_ascii_digit()) {
-            h.to_string()
-        } else {
-            host_candidate.to_string()
-        }
-    } else {
-        if host_candidate.is_empty() {
-            "localhost".to_string()
-        } else {
-            host_candidate.to_string()
-        }
-    };
+    // Derive a server name / SNI host from the edge URL, using the same
+    // strict rules as edge_server_name so validation stays consistent.
+    let server_name = edge_server_name(s)?;
     let (quic, rest) = if let Some(r) = s.strip_prefix("quic://") {
         (true, r)
     } else if let Some(r) = s.strip_prefix("tcp://") {
@@ -860,5 +839,108 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let res = dial_transport(Transport::Yamux, addr, "localhost".into()).await;
         assert!(res.is_err());
+    }
+}
+
+/// Derive the TLS SNI server name from an edge URL.
+pub(crate) fn edge_server_name(edge_url: &str) -> anyhow::Result<String> {
+    let host_candidate = edge_url.split("://").nth(1).unwrap_or(edge_url);
+    let host_candidate = host_candidate.split('/').next().unwrap_or(host_candidate);
+    if host_candidate.starts_with('[') {
+        let close = host_candidate
+            .find(']')
+            .ok_or_else(|| anyhow::anyhow!("invalid edge URL: malformed IPv6 host"))?;
+        if close + 1 != host_candidate.len() && !host_candidate[close + 1..].starts_with(':') {
+            anyhow::bail!("invalid edge URL: malformed IPv6 host");
+        }
+        if host_candidate[close + 1..].starts_with(':') {
+            let port = &host_candidate[close + 2..];
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                anyhow::bail!("invalid edge URL: malformed IPv6 port");
+            }
+        }
+        let inner = &host_candidate[1..close];
+        if inner.is_empty() {
+            anyhow::bail!("invalid edge URL: malformed IPv6 host");
+        }
+        Ok(inner.to_string())
+    } else if let Some(idx) = host_candidate.rfind(':') {
+        let (h, p) = host_candidate.split_at(idx);
+        if p.len() <= 1 || !p[1..].chars().all(|c| c.is_ascii_digit()) {
+            anyhow::bail!("invalid edge URL: malformed port");
+        } else if h.is_empty() {
+            anyhow::bail!("invalid edge URL: missing host");
+        } else {
+            Ok(h.to_string())
+        }
+    } else if host_candidate.is_empty() {
+        anyhow::bail!("invalid edge URL: missing host");
+    } else {
+        Ok(host_candidate.to_string())
+    }
+}
+
+#[cfg(test)]
+mod edge_server_name_tests {
+    use super::edge_server_name;
+
+    #[test]
+    fn hostname_with_port() {
+        assert_eq!(
+            edge_server_name("edge.example.com:4433").unwrap(),
+            "edge.example.com"
+        );
+    }
+
+    #[test]
+    fn hostname_no_port() {
+        assert_eq!(
+            edge_server_name("edge.example.com").unwrap(),
+            "edge.example.com"
+        );
+    }
+
+    #[test]
+    fn scheme_stripped() {
+        assert_eq!(
+            edge_server_name("quic://edge.example.com:4433").unwrap(),
+            "edge.example.com"
+        );
+    }
+
+    #[test]
+    fn ipv6_literal() {
+        assert_eq!(edge_server_name("[::1]:4433").unwrap(), "::1");
+    }
+
+    #[test]
+    fn ipv6_no_port() {
+        assert_eq!(edge_server_name("[::1]").unwrap(), "::1");
+    }
+
+    #[test]
+    fn empty_host_errors() {
+        assert!(edge_server_name("").is_err());
+    }
+
+    #[test]
+    fn malformed_ipv6_errors() {
+        assert!(edge_server_name("[::1").is_err());
+        assert!(edge_server_name("[::1]extra").is_err());
+    }
+
+    #[test]
+    fn trailing_colon_errors() {
+        assert!(edge_server_name("example.com:").is_err());
+    }
+
+    #[test]
+    fn non_numeric_port_errors() {
+        assert!(edge_server_name("example.com:abc").is_err());
+    }
+
+    #[test]
+    fn empty_host_before_colon_errors() {
+        assert!(edge_server_name(":443").is_err());
     }
 }

@@ -1,3 +1,4 @@
+//! Thin data-plane edge for opentun: eyeball listener, router, proxies, policy enforcer, control-sync client.
 pub mod anycast;
 pub mod control_sync;
 pub mod cross_pop;

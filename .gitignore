@@ -30,3 +30,6 @@ fuzz/corpus/
 
 # Local deployment configs (contain secrets)
 docker/*.toml
+
+# mdBook output
+book/

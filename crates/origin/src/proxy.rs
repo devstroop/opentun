@@ -2311,3 +2311,35 @@ async fn forward_ws(
     }
     let _ = send_end(&mut framed).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_http1_head_valid() {
+        let headers = vec![("Host".to_string(), b"example.com".to_vec())];
+        assert!(validate_http1_head("GET", "/path", &headers));
+    }
+
+    #[test]
+    fn validate_http1_head_invalid_method() {
+        assert!(!validate_http1_head("", "/path", &[]));
+        assert!(!validate_http1_head("GET\r\n", "/path", &[]));
+    }
+
+    #[test]
+    fn validate_http1_head_invalid_path() {
+        assert!(!validate_http1_head("GET", "", &[]));
+        assert!(!validate_http1_head("GET", "/a b", &[]));
+        assert!(!validate_http1_head("GET", "/a\r\nb", &[]));
+    }
+
+    #[test]
+    fn validate_http1_head_invalid_header() {
+        let headers = vec![("Bad:Header".to_string(), b"v".to_vec())];
+        assert!(!validate_http1_head("GET", "/path", &headers));
+        let headers = vec![("X".to_string(), b"v\r\n".to_vec())];
+        assert!(!validate_http1_head("GET", "/path", &headers));
+    }
+}

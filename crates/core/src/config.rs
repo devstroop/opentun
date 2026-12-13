@@ -1294,3 +1294,31 @@ impl OriginConfig {
         crate::target_allowed(target, &self.effective_allowed_targets())
     }
 }
+
+#[cfg(test)]
+mod tests_target_acl {
+    use super::*;
+
+    #[test]
+    fn has_explicit_allowed_targets_default_false() {
+        let cfg = OriginConfig::default();
+        assert!(!cfg.has_explicit_allowed_targets());
+    }
+
+    #[test]
+    fn effective_allowed_targets_with_env_fallback() {
+        std::env::set_var("OPENTUN_ALLOWED_TARGETS", "10.0.0.1:80");
+        let cfg = OriginConfig::default();
+        let out = cfg.effective_allowed_targets_with_env();
+        assert!(out.contains(&"10.0.0.1:80".to_string()));
+        std::env::remove_var("OPENTUN_ALLOWED_TARGETS");
+    }
+
+    #[test]
+    fn client_config_normalizes() {
+        let mut cfg = ClientConfig::default();
+        cfg.allowed_targets = Some(vec!["::1:80".to_string()]);
+        let out = cfg.effective_allowed_targets();
+        assert!(out.contains(&"[::1]:80".to_string()));
+    }
+}

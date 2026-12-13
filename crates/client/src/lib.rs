@@ -913,4 +913,37 @@ mod tests {
         let a = resolve_edge_addr("localhost").await.unwrap();
         assert_eq!(a.port(), 4433);
     }
+
+    #[test]
+    fn session_maps_insert_and_reuse() {
+        let mut m = SessionMaps::default();
+        let next = AtomicU64::new(1);
+        let src: SocketAddr = "127.0.0.1:1000".parse().unwrap();
+        let s1 = m.get_or_insert(src, &next);
+        let s2 = m.get_or_insert(src, &next);
+        assert_eq!(s1, s2);
+        assert_eq!(m.sid_for_source.len(), 1);
+    }
+
+    #[test]
+    fn session_maps_lru_eviction() {
+        let mut m = SessionMaps::default();
+        let next = AtomicU64::new(1);
+        for i in 0..(MAX_UDP_SESSIONS + 1) {
+            let src: SocketAddr = format!("127.0.0.1:{}", 1000 + i).parse().unwrap();
+            m.get_or_insert(src, &next);
+        }
+        assert!(m.sid_for_source.len() <= MAX_UDP_SESSIONS);
+    }
+
+    #[test]
+    fn session_maps_rebuild_order() {
+        let mut m = SessionMaps::default();
+        let next = AtomicU64::new(1);
+        let src: SocketAddr = "127.0.0.1:1000".parse().unwrap();
+        m.get_or_insert(src, &next);
+        m.order.clear();
+        m.rebuild_order();
+        assert_eq!(m.order.len(), m.sid_for_source.len());
+    }
 }

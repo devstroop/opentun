@@ -855,26 +855,7 @@ async fn handle_http_proxy(
         }
     };
     // Validate request line and headers to prevent HTTP/1.1 CRLF/NUL injection.
-    let valid_token = |s: &str| {
-        !s.is_empty()
-            && !s.bytes().any(|b| {
-                b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace()
-            })
-    };
-    // URI must not contain CR, LF, NUL, or ASCII whitespace (spaces, tabs).
-    let valid_uri = |b: &[u8]| {
-        !b.iter()
-            .any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace())
-    };
-    let valid_val = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0');
-    let valid_req_line = valid_token(&head.method)
-        && !head.uri.is_empty()
-        && valid_uri(head.uri.as_bytes())
-        && head
-            .headers
-            .iter()
-            .all(|(k, v)| valid_token(k) && valid_val(v));
-    if !valid_req_line {
+    if !validate_http_request_head(&head.method, &head.uri, &head.headers) {
         let resp = HttpResponseHead {
             status: 400,
             headers: vec![],
@@ -1309,4 +1290,41 @@ async fn register_session_origin(
     tasks_guard.insert(req.session_id, handle);
     drop(tasks_guard);
     true
+}
+
+
+pub fn validate_http_request_head(method: &str, uri: &str, headers: &[(String, Vec<u8>)]) -> bool {
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && !s.bytes().any(|b| {
+                b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace()
+            })
+    };
+    let valid_uri = |b: &[u8]| {
+        !b.iter()
+            .any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace())
+    };
+    let valid_val = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0');
+    valid_token(method)
+        && !uri.is_empty()
+        && valid_uri(uri.as_bytes())
+        && headers.iter().all(|(k, v)| valid_token(k) && valid_val(v))
+}
+
+#[cfg(test)]
+mod connection_validation_tests {
+    use super::*;
+
+    #[test]
+    fn valid_request_head() {
+        let headers = vec![("Host".to_string(), b"example.com".to_vec())];
+        assert!(validate_http_request_head("GET", "/", &headers));
+    }
+
+    #[test]
+    fn invalid_request_head() {
+        assert!(!validate_http_request_head("", "/", &[]));
+        assert!(!validate_http_request_head("GET", "", &[]));
+        assert!(!validate_http_request_head("GET", "/a b", &[]));
+    }
 }

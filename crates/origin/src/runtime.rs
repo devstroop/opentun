@@ -352,13 +352,50 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 None,
             )
         };
+        // Derive the SNI server name using the same robust host extraction as
+        // parse_target (handles bracketed IPv6 literals and trailing ports).
+        let host_candidate = args.edge.split("://").nth(1).unwrap_or(&args.edge);
+        let host_candidate = host_candidate.split('/').next().unwrap_or(host_candidate);
+        let server_name = if host_candidate.starts_with('[') {
+            // IPv6 literal: require a closing bracket that terminates the host,
+            // optionally followed by a numeric port.
+            let close = host_candidate
+                .find(']')
+                .ok_or_else(|| anyhow::anyhow!("invalid edge URL: malformed IPv6 host"))?;
+            if close + 1 != host_candidate.len() && !host_candidate[close + 1..].starts_with(':') {
+                anyhow::bail!("invalid edge URL: malformed IPv6 host");
+            }
+            if host_candidate[close + 1..].starts_with(':') {
+                let port = &host_candidate[close + 2..];
+                if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                    anyhow::bail!("invalid edge URL: malformed IPv6 port");
+                }
+            }
+            let inner = &host_candidate[1..close];
+            if inner.is_empty() {
+                anyhow::bail!("invalid edge URL: malformed IPv6 host");
+            }
+            inner.to_string()
+        } else if let Some(idx) = host_candidate.rfind(':') {
+            let (h, p) = host_candidate.split_at(idx);
+            if !h.is_empty() && p.len() > 1 && p[1..].chars().all(|c| c.is_ascii_digit()) {
+                h.to_string()
+            } else {
+                host_candidate.to_string()
+            }
+        } else if host_candidate.is_empty() {
+            anyhow::bail!("invalid edge URL: missing host");
+        } else {
+            host_candidate.to_string()
+        };
+
         let store = shared_config(cfg);
 
         let supervisor = OriginSupervisor {
             config: store,
             config_path: watch_path,
             edge_addr: args.edge,
-            server_name: "localhost".into(),
+            server_name,
             token: shutdown.clone(),
             tracker: mgmt_tracker.clone(),
             ingress: Some(mgmt_ingress.clone()),

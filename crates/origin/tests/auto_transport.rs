@@ -44,7 +44,13 @@ fn bin(name: &str) -> std::path::PathBuf {
 fn origin_connects_via_auto() {
     // Skip when the edge binary was built without dev-tls support.
     let mut probe = match std::process::Command::new(bin("opentun-edge"))
-        .args(["--dev-mode", "--listen", "127.0.0.1:0", "--admin-listen", "127.0.0.1:0"])
+        .args([
+            "--dev-mode",
+            "--listen",
+            "127.0.0.1:0",
+            "--admin-listen",
+            "127.0.0.1:0",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()

@@ -63,7 +63,13 @@ fn bin(name: &str) -> std::path::PathBuf {
 fn origin_connects_via_tcp_fallback() {
     // Skip when dev-tls is unavailable.
     let mut probe = match Command::new(bin("opentun-edge"))
-        .args(["--dev-mode", "--listen", "127.0.0.1:0", "--admin-listen", "127.0.0.1:0"])
+        .args([
+            "--dev-mode",
+            "--listen",
+            "127.0.0.1:0",
+            "--admin-listen",
+            "127.0.0.1:0",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

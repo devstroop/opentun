@@ -20,7 +20,13 @@ fn run(cmd: &mut Command) {
 async fn https_upstream_custom_ca_e2e() {
     // Skip when dev-tls is unavailable (no-default-features builds).
     let mut probe = match std::process::Command::new(env!("CARGO_BIN_EXE_opentun-edge"))
-        .args(["--dev-mode", "--listen", "127.0.0.1:0", "--admin-listen", "127.0.0.1:0"])
+        .args([
+            "--dev-mode",
+            "--listen",
+            "127.0.0.1:0",
+            "--admin-listen",
+            "127.0.0.1:0",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()

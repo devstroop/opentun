@@ -1185,4 +1185,36 @@ mod tests {
         };
         assert!(engine.evaluate(&ctx).allow);
     }
+
+    #[test]
+    fn oidc_discovery_client_builds() {
+        let _ = oidc_discovery_client();
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_url_closed_port() {
+        let res =
+            OidcDiscovery::discover_url("http://127.0.0.1:1/.well-known/openid-configuration")
+                .await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_url_non_success_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{}/x", addr);
+        let res = OidcDiscovery::discover_url(&url).await;
+        assert!(res.is_err());
+        let _ = server.await;
+    }
 }

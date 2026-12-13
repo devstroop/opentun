@@ -54,11 +54,15 @@ impl EdgeServer {
     }
 }
 
+fn frame_size_ok(len: usize) -> bool {
+    len <= opentun_proto::MAX_FRAME_SIZE
+}
+
 async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
     let mut buf = vec![0u8; 4];
     recv.read_exact(&mut buf).await?;
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    if len > opentun_proto::MAX_FRAME_SIZE {
+    if !frame_size_ok(len) {
         anyhow::bail!("frame too large: {len}");
     }
     let mut payload = vec![0u8; len];
@@ -665,4 +669,20 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         }
     }
     drop(cleanup_guard);
+}
+
+#[cfg(test)]
+mod frame_size_tests {
+    use super::frame_size_ok;
+
+    #[test]
+    fn frame_size_ok_accepts_limit() {
+        assert!(frame_size_ok(0));
+        assert!(frame_size_ok(opentun_proto::MAX_FRAME_SIZE));
+    }
+
+    #[test]
+    fn frame_size_ok_rejects_oversized() {
+        assert!(!frame_size_ok(opentun_proto::MAX_FRAME_SIZE + 1));
+    }
 }

@@ -1321,4 +1321,12 @@ mod tests_target_acl {
         let out = cfg.effective_allowed_targets();
         assert!(out.contains(&"[::1]:80".to_string()));
     }
+
+    #[test]
+    fn origin_config_normalizes() {
+        let mut cfg = OriginConfig::default();
+        cfg.allowed_targets = Some(vec!["::1:80".to_string()]);
+        let out = cfg.effective_allowed_targets();
+        assert!(out.contains(&"[::1]:80".to_string()));
+    }
 }

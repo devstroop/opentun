@@ -327,4 +327,10 @@ mod tests {
         assert!(env_targets.contains(&"192.168.1.1:8080".to_string()));
         std::env::remove_var("OPENTUN_ALLOWED_TARGETS");
     }
+
+    #[test]
+    fn hostname_fallback_normalized() {
+        assert_eq!(normalize_ipv6_target("example.com"), "example.com");
+        assert_eq!(normalize_target("Example.COM"), "example.com");
+    }
 }

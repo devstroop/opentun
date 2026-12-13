@@ -854,6 +854,48 @@ async fn handle_http_proxy(
             return;
         }
     };
+    // Validate request line and headers to prevent HTTP/1.1 CRLF/NUL injection.
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && !s
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace())
+    };
+    // URI must not contain CR, LF, NUL, or ASCII whitespace (spaces, tabs).
+    let valid_uri = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace());
+    let valid_val = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0');
+    let valid_req_line = valid_token(&head.method)
+        && !head.uri.is_empty()
+        && valid_uri(head.uri.as_bytes())
+        && head
+            .headers
+            .iter()
+            .all(|(k, v)| valid_token(k) && valid_val(v));
+    if !valid_req_line {
+        let resp = HttpResponseHead {
+            status: 400,
+            headers: vec![],
+            has_body: false,
+        };
+        let _ = write_frame(
+            &mut send,
+            &Envelope::new(
+                MessageKind::HttpResponseHead,
+                opentun_proto::encode(&resp).unwrap(),
+            ),
+        )
+        .await;
+        if !zero_copy {
+            let end = BodyEnd { trailers: vec![] };
+            let _ = write_frame(
+                &mut send,
+                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+            )
+            .await;
+        }
+        let _ = send.finish();
+        return;
+    }
     // build request
     let mut req = format!("{} {} HTTP/1.1\r\n", head.method, head.uri);
     for (k, v) in &head.headers {

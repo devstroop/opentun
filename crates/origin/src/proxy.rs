@@ -1747,6 +1747,22 @@ fn apply_response_headers(
     }
 }
 
+fn validate_http1_head(method: &str, path: &str, headers: &[(String, Vec<u8>)]) -> bool {
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && !s
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || b == b':' || b.is_ascii_whitespace())
+    };
+    // Path/URI must not contain CR, LF, NUL, or ASCII whitespace (spaces, tabs).
+    let valid_path = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0' || c.is_ascii_whitespace());
+    let valid_val = |b: &[u8]| !b.iter().any(|&c| c == b'\r' || c == b'\n' || c == b'\0');
+    valid_token(method)
+        && !path.is_empty()
+        && valid_path(path.as_bytes())
+        && headers.iter().all(|(k, v)| valid_token(k) && valid_val(v))
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn forward_unix(
@@ -1811,6 +1827,11 @@ async fn forward_unix(
         hdrs.push(("connection".to_string(), b"close".to_vec()));
     }
 
+    if !validate_http1_head(method, &fwd_path, &hdrs) {
+        send_simple_error(framed, 400, b"invalid http request").await;
+        return;
+    }
+
     let mut req = format!("{} {} HTTP/1.1\r\n", method, fwd_path);
     for (k, v) in &hdrs {
         req.push_str(k);
@@ -1842,11 +1863,17 @@ async fn forward_unix(
         status = parts[1].parse().unwrap_or(502);
     }
     let mut resp_headers: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_hdr_bytes = status_line.len();
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line).await {
             Ok(0) => break,
-            Ok(_) => {
+            Ok(n) => {
+                total_hdr_bytes += n;
+                if total_hdr_bytes > 65536 {
+                    send_simple_error(framed, 502, b"response headers too large").await;
+                    return;
+                }
                 if line == "\r\n" || line == "\n" || line.trim().is_empty() {
                     break;
                 }
@@ -1898,7 +1925,10 @@ async fn forward_unix(
                 return;
             }
             body.resize(cl, 0);
-            let _ = reader.read_exact(&mut body).await;
+            if reader.read_exact(&mut body).await.is_err() {
+                send_simple_error(framed, 502, b"truncated upstream response").await;
+                return;
+            }
         } else {
             let mut buf = [0u8; 8192];
             loop {
@@ -2053,7 +2083,6 @@ async fn forward_ws(
     };
 
     // Write HTTP request.
-    let mut req = format!("{} {} HTTP/1.1\r\n", method, request_path);
     let mut hdrs: Vec<(String, Vec<u8>)> = upstream_headers.to_vec();
     let has_host = hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
     if !has_host {
@@ -2078,6 +2107,11 @@ async fn forward_ws(
     if !has_upgrade {
         hdrs.push(("upgrade".to_string(), b"websocket".to_vec()));
     }
+    if !validate_http1_head(method, &request_path, &hdrs) {
+        send_simple_error(&mut framed, 400, b"invalid http request").await;
+        return;
+    }
+    let mut req = format!("{} {} HTTP/1.1\r\n", method, request_path);
     for (k, v) in &hdrs {
         req.push_str(k);
         req.push_str(": ");
@@ -2108,11 +2142,17 @@ async fn forward_ws(
         status = parts[1].parse().unwrap_or(502);
     }
     let mut resp_headers: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_hdr_bytes = status_line.len();
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line).await {
             Ok(0) => break,
-            Ok(_) => {
+            Ok(n) => {
+                total_hdr_bytes += n;
+                if total_hdr_bytes > 65536 {
+                    send_simple_error(&mut framed, 502, b"response headers too large").await;
+                    return;
+                }
                 if line == "\r\n" || line == "\n" || line.trim().is_empty() {
                     break;
                 }
@@ -2242,7 +2282,10 @@ async fn forward_ws(
                 return;
             }
             body.resize(cl, 0);
-            let _ = reader.read_exact(&mut body).await;
+            if reader.read_exact(&mut body).await.is_err() {
+                send_simple_error(&mut framed, 502, b"truncated upstream response").await;
+                return;
+            }
         } else {
             let mut buf = [0u8; 8192];
             loop {

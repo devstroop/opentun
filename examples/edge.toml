@@ -1,5 +1,5 @@
 # Minimal edge configuration (dev-friendly; set dev_mode = false + hashed tokens for prod)
-listen = "0.0.0.0:4433"          # edge listen address (TCP+UDP)
+listen = "127.0.0.1:4433"        # edge listen address (loopback for dev)
 domain = "localhost"              # domain/SNI hint
-service_token = "secret"          # shared service token (plaintext; hashed in prod)
+service_token_hash = "$argon2id$v=19$m=..."  # replace with a real hash (service_token plaintext also accepted)
 dev_mode = false                  # auth enabled; use true only for loopback dev

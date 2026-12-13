@@ -255,17 +255,19 @@ mod tests {
         assert!(!c.signing_key.is_empty());
     }
 
-    /// Test that unsigned control sync is allowed in debug builds or when
-    /// explicit dev-mode environment variables are set. In release builds
-    /// without these flags, unsigned mode is rejected (see run_once()).
+    /// Test that unsigned control sync follows build mode: allowed in debug
+    /// builds, rejected in release builds without explicit opt-in.
     #[test]
     fn unsigned_allowed_dev_env() {
         let st = Arc::new(crate::registry::EdgeState::default());
         let c = ControlSyncClient::new("127.0.0.1:1", st);
-        // In debug builds (cargo test), unsigned is allowed by default.
-        // This is intentional for local development. Release builds require
-        // explicit opt-in via allow_unsigned=true or OPENTUN_DEV_MODE=1.
-        assert!(c.unsigned_allowed());
+        #[cfg(debug_assertions)]
+        assert!(c.unsigned_allowed(), "debug builds allow unsigned by default");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            !c.unsigned_allowed(),
+            "release builds require explicit opt-in for unsigned"
+        );
     }
 
     /// Test that explicit allow_unsigned flag works regardless of build mode.

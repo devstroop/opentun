@@ -469,6 +469,19 @@ pub struct OidcDiscovery {
     pub end_session_endpoint: Option<String>,
 }
 
+fn oidc_discovery_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()
+            // If client construction fails, propagate the error rather than
+            // silently falling back to an unbounded default client.
+            .expect("failed to build OIDC discovery HTTP client with timeouts")
+    })
+}
+
 impl OidcDiscovery {
     pub fn new() -> Self {
         Self::default()
@@ -481,12 +494,17 @@ impl OidcDiscovery {
             "{}/.well-known/openid-configuration",
             issuer.trim_end_matches('/')
         );
-        let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
-        let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        Self::from_value(&v)
+        Self::discover_url(&url).await
     }
     pub async fn discover_url(url: &str) -> Result<Self, String> {
-        let resp = reqwest::get(url).await.map_err(|e| e.to_string())?;
+        let resp = oidc_discovery_client()
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("oidc discovery failed with status {}", resp.status()));
+        }
         let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         Self::from_value(&v)
     }

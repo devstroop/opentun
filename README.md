@@ -14,7 +14,7 @@ flowchart LR
   Origin --> Upstream["Private Services<br/>http:// · tcp:// · udp://"]
 ```
 
-> Full visual overview: [01-overview-topology.svg](docs/architecture/diagrams/01-overview-topology.svg) · Complete guide: [Architecture Book](docs/architecture.md)
+> Full visual overview: [01-overview-topology.svg](docs/explanation/architecture/diagrams/01-overview-topology.svg) · Complete guide: [Architecture Book](docs/explanation/architecture.md)
 
 ## Features
 
@@ -40,18 +40,18 @@ flowchart LR
 
 ## Documentation & Architecture Book
 
-- [Architecture Index](docs/architecture.md)
-  - [01 — System Overview & Transports](docs/architecture/01-overview-and-transports.md)
-  - [02 — Control Plane, HA & Wire Protocol](docs/architecture/02-control-plane-and-ha.md)
-  - [03 — Data Plane, Routing & L7 Ingress](docs/architecture/03-data-plane-and-ingress.md)
-  - [04 — L3 Mesh, Split-DNS & Quick Tunnels](docs/architecture/04-l3-mesh-and-split-dns.md)
-  - [05 — Multi-PoP Mesh & Kubernetes](docs/architecture/05-multipop-and-k8s.md)
-  - [06 — Security, Resilience & Observability](docs/architecture/06-security-resilience-observability.md)
-  - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/architecture/07-ecosystem-comparison.md)
-- [Quickstart](docs/quickstart.md)
-- [Configuration reference](docs/configuration.md)
-- [Kubernetes deployment](docs/kubernetes.md)
-- [Troubleshooting](docs/troubleshooting.md)
+- [Architecture Index](docs/explanation/architecture.md)
+  - [01 — System Overview & Transports](docs/explanation/architecture/01-overview-and-transports.md)
+  - [02 — Control Plane, HA & Wire Protocol](docs/explanation/architecture/02-control-plane-and-ha.md)
+  - [03 — Data Plane, Routing & L7 Ingress](docs/explanation/architecture/03-data-plane-and-ingress.md)
+  - [04 — L3 Mesh, Split-DNS & Quick Tunnels](docs/explanation/architecture/04-l3-mesh-and-split-dns.md)
+  - [05 — Multi-PoP Mesh & Kubernetes](docs/explanation/architecture/05-multipop-and-k8s.md)
+  - [06 — Security, Resilience & Observability](docs/explanation/architecture/06-security-resilience-observability.md)
+  - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/explanation/architecture/07-ecosystem-comparison.md)
+- [Quickstart](docs/tutorials/quickstart.md)
+- [Configuration reference](docs/reference/configuration.md)
+- [Kubernetes deployment](docs/how-to/deploy-kubernetes.md)
+- [Troubleshooting](docs/how-to/troubleshooting.md)
 - [Examples](examples/README.md)
 
 ## Build & Test

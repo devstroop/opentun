@@ -337,20 +337,16 @@ impl<'de> serde::Deserialize<'de> for HttpRequestHead {
                         "uri" => uri = Some(map.next_value()?),
                         "headers" => headers = Some(map.next_value()?),
                         "has_body" => has_body = Some(map.next_value()?),
-                        "content_length" => {
-                            content_length = map.next_value::<Option<usize>>()?
-                        }
+                        "content_length" => content_length = map.next_value::<Option<usize>>()?,
                         _ => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
                 Ok(HttpRequestHead {
-                    method: method
-                        .ok_or_else(|| serde::de::Error::custom("missing method"))?,
+                    method: method.ok_or_else(|| serde::de::Error::custom("missing method"))?,
                     uri: uri.ok_or_else(|| serde::de::Error::custom("missing uri"))?,
-                    headers: headers
-                        .ok_or_else(|| serde::de::Error::custom("missing headers"))?,
+                    headers: headers.ok_or_else(|| serde::de::Error::custom("missing headers"))?,
                     has_body: has_body
                         .ok_or_else(|| serde::de::Error::custom("missing has_body"))?,
                     content_length,

@@ -4,11 +4,11 @@ opentun uses rustls for TLS. Certificates are provided via CLI flags or config k
 
 ## Flags
 
-- Edge: `--cert`, `--key`, `--certs-dir` (SNI), `--ca`, `--pinned-cert`, `--tls-min`.
-- Origin: `--cert`, `--key`, `--certs-dir`, `--ca`, `--pinned-cert`, `--tls-min`.
+- Edge (server TLS): `--cert`, `--key`, `--certs-dir` (SNI), `--ca`, `--pinned-cert`, `--tls-min`.
+- Origin: does not accept server-cert flags; its edge connection uses the built-in/dev client TLS.
 - Control sync (mTLS): `--sync-cert`, `--sync-key`, `--sync-ca` (plus aliases).
 
-Config equivalents: `cert_path`, `key_path`, `certs_dir`, `ca_path`, `pinned_cert`, `tls_min_version`.
+Config equivalents (edge): `cert_path`, `key_path`, `certs_dir`, `ca_path`, `pinned_cert`, `tls_min_version`. Origin config has these keys but they are not consumed by the origin binary.
 
 ## Post-quantum
 

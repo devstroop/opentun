@@ -91,7 +91,8 @@ impl Default for RaceErr {
 
 impl RaceErr {
     fn into_anyhow(self) -> anyhow::Error {
-        self.0.unwrap_or_else(|| anyhow::anyhow!("no transport candidates"))
+        self.0
+            .unwrap_or_else(|| anyhow::anyhow!("no transport candidates"))
     }
 }
 
@@ -215,9 +216,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         if filtered_candidates.is_empty() {
             anyhow::bail!("no supported transport candidates for {}", args.edge);
         }
-        let transport: Box<dyn TunnelTransport> = opentun_core::transport::racing::race_futures(
-            filtered_candidates,
-            |c| {
+        let transport: Box<dyn TunnelTransport> =
+            opentun_core::transport::racing::race_futures(filtered_candidates, |c| {
                 let server_name = server_name.clone();
                 async move {
                     match c {
@@ -234,7 +234,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                             .await
                             .map_err(RaceErr::from)?
                             .map_err(RaceErr::from)?;
-                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(QuinnTransport { conn }) as Box<dyn TunnelTransport>)
+                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(QuinnTransport {
+                                conn,
+                            })
+                                as Box<dyn TunnelTransport>)
                         }
                         Transport::Http2
                         | Transport::H2
@@ -249,7 +252,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                             .await
                             .map_err(RaceErr::from)?
                             .map_err(RaceErr::from)?;
-                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(t) as Box<dyn TunnelTransport>)
+                            Ok::<Box<dyn TunnelTransport>, RaceErr>(
+                                Box::new(t) as Box<dyn TunnelTransport>
+                            )
                         }
                         Transport::Yamux
                         | Transport::Tcp
@@ -264,17 +269,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                             .await
                             .map_err(RaceErr::from)?
                             .map_err(RaceErr::from)?;
-                            Ok::<Box<dyn TunnelTransport>, RaceErr>(Box::new(t) as Box<dyn TunnelTransport>)
+                            Ok::<Box<dyn TunnelTransport>, RaceErr>(
+                                Box::new(t) as Box<dyn TunnelTransport>
+                            )
                         }
                         _ => Err(RaceErr::from(anyhow::anyhow!(
                             "unsupported transport candidate: {c:?}"
                         ))),
                     }
                 }
-            },
-        )
-        .await
-        .map_err(|e: RaceErr| e.into_anyhow())?;
+            })
+            .await
+            .map_err(|e: RaceErr| e.into_anyhow())?;
 
         tracing::info!("connected to edge");
         register_transport(&*transport).await?;

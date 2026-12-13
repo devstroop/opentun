@@ -688,7 +688,7 @@ impl IngressTable {
         Self::new_with_limit(rules, max_streams)
     }
 
-    /// Build an [`IngressTable`] from an [`OriginConfig`], deriving rules and
+    /// Build an [`IngressTable`] from an [`opentun_core::config::OriginConfig`], deriving rules and
     /// the stream limit from configuration.
     pub fn from_config(config: &opentun_core::config::OriginConfig) -> Self {
         let cfg = config;
@@ -776,7 +776,7 @@ impl IngressTable {
         Self::from_config(config)
     }
 
-    /// Derive the configured stream limit from an [`OriginConfig`].
+    /// Derive the configured stream limit from an [`opentun_core::config::OriginConfig`].
     pub fn stream_limit_from_config(config: &opentun_core::config::OriginConfig) -> usize {
         config.stream_limit()
     }

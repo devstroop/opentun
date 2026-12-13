@@ -7,19 +7,19 @@ real secrets are required; dev mode is loopback-only.
 
 Terminal 1 (edge):
 
-```
+```sh
 cargo run -p opentun-edge -- --config examples/edge.toml
 ```
 
 Terminal 2 (origin):
 
-```
+```sh
 cargo run -p opentun-origin -- --config examples/origin.toml
 ```
 
 Terminal 3 (client):
 
-```
+```sh
 cargo run -p opentun-client -- --config examples/client.toml
 ```
 

@@ -172,4 +172,3 @@ Options:
       --edge-admin-token <EDGE_ADMIN_TOKEN>  
   -h, --help                                 Print help
 ```
-

@@ -600,11 +600,21 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let mut quic_handle = Some(quic_handle);
     let mut tcp_handle = Some(tcp_handle);
     tokio::select! {
-        r = quic_handle.as_mut().unwrap(), if quic_handle.is_some() => {
+        r = async {
+            match quic_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        }, if quic_handle.is_some() => {
             tracing::error!(?r, "QUIC accept loop terminated");
             quic_handle = None;
         }
-        r = tcp_handle.as_mut().unwrap(), if tcp_handle.is_some() => {
+        r = async {
+            match tcp_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        }, if tcp_handle.is_some() => {
             tracing::error!(?r, "TCP accept loop terminated");
             tcp_handle = None;
         }

@@ -1191,3 +1191,210 @@ pub fn dev_http2_client_config() -> Arc<ClientConfig> {
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     Arc::new(cfg)
 }
+
+#[cfg(test)]
+mod comprehensive_tls_tests {
+    use super::*;
+    use rustls::pki_types::ServerName;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "opentun-tls-test-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(feature = "dev-tls")]
+    #[test]
+    fn dev_configs_set_expected_alpn() {
+        let c1 = dev_client_config();
+        assert_eq!(c1.alpn_protocols, vec![b"opentun/1".to_vec()]);
+        let c2 = dev_http2_client_config();
+        assert_eq!(c2.alpn_protocols, vec![b"h2".to_vec()]);
+        let s = dev_server_config();
+        assert_eq!(
+            s.alpn_protocols,
+            vec![b"h2".to_vec(), b"opentun/1".to_vec()]
+        );
+    }
+
+    #[test]
+    fn supported_versions_parses_variants() {
+        assert_eq!(supported_versions(Some("1.3")).len(), 1);
+        assert_eq!(supported_versions(Some("TLS1.3")).len(), 1);
+        assert_eq!(supported_versions(Some(" tls1.3 ")).len(), 1);
+        assert_eq!(supported_versions(Some("1.2")).len(), 2);
+        assert_eq!(supported_versions(Some("TLS1.2")).len(), 2);
+        assert_eq!(supported_versions(None).len(), 2);
+        assert_eq!(supported_versions(Some("unknown")).len(), 2);
+    }
+
+    #[test]
+    fn client_configs_ca_pinned_and_aliases() {
+        let dir = temp_dir("ca-pinned");
+        let cert = rcgen::generate_simple_self_signed(vec!["svc.local".into()]).unwrap();
+        let pem_path = dir.join("ca.pem");
+        let der_path = dir.join("pinned.der");
+        std::fs::write(&pem_path, cert.cert.pem()).unwrap();
+        std::fs::write(&der_path, cert.cert.der().as_ref()).unwrap();
+
+        assert!(client_config_with_ca(Some(&dir.join("missing.pem")), None).is_err());
+        assert!(client_config_with_ca(Some(&pem_path), Some("1.3")).is_ok());
+        assert!(prod_client_config(Some(&pem_path), None).is_ok());
+        assert!(client_config(Some(&pem_path), None).is_ok());
+        assert!(build_client_config(Some(&pem_path), None).is_ok());
+        assert!(make_client_config(Some(&pem_path), None).is_ok());
+
+        assert!(client_config_pinned(cert.cert.der().as_ref(), Some("1.3")).is_ok());
+        assert!(client_config_with_ca_or_pinned(None, Some(&pem_path), None).is_ok());
+        assert!(client_config_with_ca_or_pinned(None, Some(&der_path), None).is_ok());
+        assert!(client_config_with_ca_or_pinned(Some(&pem_path), None, None).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sni_resolver_pem_aliases_and_client_hello_parsing() {
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "app.example.com".into(),
+            "*.wild.example.com".into(),
+        ])
+        .unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+
+        let resolver = Arc::new(SniCertResolver::new());
+        assert_eq!(resolver.reload().unwrap(), 0);
+        resolver
+            .load_pem(&cert_pem, &key_pem, &["app.example.com".into()])
+            .unwrap();
+        resolver
+            .insert_pem(&cert_pem, &key_pem, &["*.wild.example.com".into()])
+            .unwrap();
+        resolver
+            .install_cert(&cert_pem, &key_pem, &["other.example.com".into()])
+            .unwrap();
+        resolver
+            .provision_cert(&cert_pem, &key_pem, &["prov.example.com".into()])
+            .unwrap();
+
+        let srv_cfg = make_server_config(resolver.clone(), Some("1.3"));
+        let cli_cfg = client_config_pinned(cert.cert.der().as_ref(), Some("1.3")).unwrap();
+
+        let sni = ServerName::try_from("app.example.com".to_string()).unwrap();
+        let mut client = rustls::ClientConnection::new(cli_cfg, sni).unwrap();
+        let mut server = rustls::ServerConnection::new(srv_cfg).unwrap();
+
+        let mut hello_bytes = Vec::new();
+        client.write_tls(&mut hello_bytes).unwrap();
+
+        assert_eq!(
+            parse_sni_from_client_hello(&hello_bytes).as_deref(),
+            Some("app.example.com")
+        );
+        assert_eq!(
+            extract_sni(&hello_bytes).as_deref(),
+            Some("app.example.com")
+        );
+        assert_eq!(
+            sni_from_client_hello(&hello_bytes).as_deref(),
+            Some("app.example.com")
+        );
+        assert_eq!(
+            client_hello_sni(&hello_bytes).as_deref(),
+            Some("app.example.com")
+        );
+        assert_eq!(parse_sni(&hello_bytes).as_deref(), Some("app.example.com"));
+        assert_eq!(
+            sni_from_bytes(&hello_bytes).as_deref(),
+            Some("app.example.com")
+        );
+        assert_eq!(peek_sni(&hello_bytes).as_deref(), Some("app.example.com"));
+
+        assert!(parse_sni_from_client_hello(&[]).is_none());
+        assert!(parse_sni_from_client_hello(&[0x17, 0x03, 0x03, 0x00, 0x01, 0x00]).is_none());
+        assert!(parse_sni_from_client_hello(&hello_bytes[..10]).is_none());
+
+        let mut c_to_s = hello_bytes;
+        let mut s_to_c = Vec::new();
+        for _ in 0..8 {
+            if !c_to_s.is_empty() {
+                let mut cur = std::io::Cursor::new(&c_to_s);
+                server.read_tls(&mut cur).unwrap();
+                server.process_new_packets().unwrap();
+                c_to_s.clear();
+            }
+            server.write_tls(&mut s_to_c).unwrap();
+            if !s_to_c.is_empty() {
+                let mut cur = std::io::Cursor::new(&s_to_c);
+                client.read_tls(&mut cur).unwrap();
+                client.process_new_packets().unwrap();
+                s_to_c.clear();
+            }
+            client.write_tls(&mut c_to_s).unwrap();
+        }
+        assert!(!client.is_handshaking());
+        assert!(!server.is_handshaking());
+    }
+
+    #[test]
+    fn mtls_client_resolver_rotation_and_pem_helpers() {
+        let dir = temp_dir("mtls");
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let cert_path = dir.join("client.crt");
+        let key_path = dir.join("client.key");
+        std::fs::write(&cert_path, &cert_pem).unwrap();
+        std::fs::write(&key_path, &key_pem).unwrap();
+
+        let resolver = Arc::new(ClientCertResolver::with_paths(
+            cert_path.clone(),
+            key_path.clone(),
+        ));
+        assert_eq!(resolver.cert_path().as_deref(), Some(cert_path.as_path()));
+        assert_eq!(resolver.key_path().as_deref(), Some(key_path.as_path()));
+        assert_eq!(reload_client_cert(&resolver).unwrap(), 1);
+        assert!(resolver.has_certs());
+        assert!(resolver.current().is_some());
+
+        rotate_client_cert(&resolver, &cert_path, &key_path).unwrap();
+        resolver.rotate_cert(&cert_path, &key_path).unwrap();
+        resolver.load_cert(&cert_path, &key_path).unwrap();
+        resolver.set_paths(cert_path.clone(), key_path.clone());
+
+        assert!(client_config_with_cert_resolver(Some(&cert_path), resolver, Some("1.3")).is_ok());
+        assert!(mtls_client_config(Some(&cert_path), &cert_path, &key_path, None).is_ok());
+        assert!(client_config_mtls(Some(&cert_path), &cert_path, &key_path, None).is_ok());
+        assert!(client_config_with_cert(Some(&cert_path), &cert_path, &key_path, None).is_ok());
+        assert!(
+            prod_client_config_with_mtls(Some(&cert_path), &cert_path, &key_path, None).is_ok()
+        );
+        assert!(
+            build_client_config_with_mtls(Some(&cert_path), &cert_path, &key_path, None).is_ok()
+        );
+        assert!(
+            make_client_config_with_mtls(Some(&cert_path), &cert_path, &key_path, None).is_ok()
+        );
+
+        assert!(prod_server_config(&cert_path, &key_path, Some("1.3")).is_ok());
+        assert!(server_config(&cert_path, &key_path, None).is_ok());
+
+        assert!(mtls_client_config_from_pem(&cert_pem, &cert_pem, &key_pem).is_ok());
+        assert!(mtls_server_config_from_pem(&cert_pem, &cert_pem, &key_pem).is_ok());
+        assert!(control_sync_client_config(&cert_pem, &cert_pem, &key_pem).is_ok());
+        assert!(control_sync_server_config(&cert_pem, &cert_pem, &key_pem).is_ok());
+        assert!(mtls_client_config_from_pem_str(&cert_pem, &cert_pem, &key_pem).is_ok());
+        assert!(mtls_server_config_from_pem_str(&cert_pem, &cert_pem, &key_pem).is_ok());
+        assert!(control_sync_mtls_client_config(&cert_pem, &cert_pem, &key_pem).is_ok());
+        assert!(control_sync_mtls_server_config(&cert_pem, &cert_pem, &key_pem).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

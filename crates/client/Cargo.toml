@@ -25,7 +25,7 @@ tokio-tungstenite = "0.24"
 quinn.workspace = true
 
 [features]
-default = ["dev-tls", "webpki-roots"]
+default = ["webpki-roots"]
 dev-tls = ["opentun-core/dev-tls"]
 webpki-roots = ["opentun-core/webpki-roots"]
 otlp = ["opentun-core/otlp"]

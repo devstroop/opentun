@@ -13,6 +13,10 @@ pub fn validate_hostname(host: &str) -> Result<(), ProtoError> {
     if host.is_empty() {
         return Err(ProtoError::InvalidHostname("empty hostname".into()));
     }
+    // Explicitly reject "*." - wildcard with empty suffix
+    if host == "*." {
+        return Err(ProtoError::InvalidHostname("empty wildcard suffix".into()));
+    }
     if host.len() > MAX_HOSTNAME_LEN + 2 {
         // allow a little slack for wildcard prefix
         return Err(ProtoError::InvalidHostname("hostname too long".into()));

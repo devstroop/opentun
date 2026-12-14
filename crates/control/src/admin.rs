@@ -830,13 +830,17 @@ async fn ready(
     } else {
         "ok"
     };
-    Json(json!({
+    let mut resp = Json(json!({
         "ready": ready,
         "status": status,
         "cordoned": cordoned,
         "draining_tunnels": state.registry.draining_tunnels(),
     }))
-    .into_response()
+    .into_response();
+    if !ready {
+        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    }
+    resp
 }
 
 async fn version(

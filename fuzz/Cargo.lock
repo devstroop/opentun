@@ -2077,7 +2077,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "webpki-roots",
  "wintun",
  "yamux",
 ]

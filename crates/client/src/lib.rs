@@ -178,7 +178,7 @@ async fn run_quic(
                 address: std::env::var("OPENTUN_L3_IP")
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(|| "10.0.0.2".parse().unwrap()),
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2))),
                 prefix_len: 24,
                 mtu: 1500,
                 enabled: true,

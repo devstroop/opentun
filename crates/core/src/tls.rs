@@ -995,6 +995,18 @@ pub fn peek_sni(data: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
+mod install_crypto_tests {
+    use super::*;
+
+    #[test]
+    fn install_crypto_runs() {
+        install_crypto();
+        // Calling again is a no-op and must not panic.
+        install_crypto();
+    }
+}
+
+#[cfg(test)]
 mod cert_reload_tests {
     use super::*;
 

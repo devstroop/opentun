@@ -1265,5 +1265,101 @@ mod connection_validation_tests {
         assert!(!validate_http_request_head("GET", "/", &headers));
         let headers = vec![("".to_string(), b"v".to_vec())];
         assert!(!validate_http_request_head("GET", "/", &headers));
+        assert!(!validate_http_request_head("GET\n", "/", &[]));
+        assert!(!validate_http_request_head("GET", "/\0", &[]));
+        assert!(!validate_http_request_head(
+            "GET",
+            "/",
+            &[("X".into(), b"a\0b".to_vec())]
+        ));
+    }
+
+    #[test]
+    fn parse_tunnel_id_and_apply_remote_config_behavior() {
+        let a = parse_tunnel_id("tun-1:0");
+        let b = parse_tunnel_id("tun-1:1");
+        assert_eq!(a, parse_tunnel_id("tun-1:0"));
+        assert_ne!(a, b);
+
+        let initial = OriginConfig {
+            edge_url: "127.0.0.1:4433".into(),
+            ha_connections: 4,
+            account_tag: "local-acct".into(),
+            tunnel_secret: "local-sec".into(),
+            tunnel_id: "local-tid".into(),
+            applied_version: 5,
+            remotely_managed: false,
+            ..Default::default()
+        };
+        let shared = opentun_core::config::shared_config(initial);
+        let reload_status = Arc::new(std::sync::Mutex::new(ReloadStatus::default()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let ing: SharedIngress = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::ingress::IngressTable::from_config(&shared.load()),
+        ));
+
+        let bad_utf8 = UpdateConfiguration {
+            version: 6,
+            config: vec![0xff, 0xfe],
+        };
+        assert!(apply_remote_config(
+            &shared,
+            &bad_utf8,
+            Some(&ing),
+            Some(&reload_status),
+            Some(&notify)
+        )
+        .is_err());
+        assert_eq!(
+            reload_status.lock().unwrap().last_error.as_deref(),
+            Some("remote config parse failed")
+        );
+
+        let bad_toml = UpdateConfiguration {
+            version: 6,
+            config: b"ha_connections = [not_valid".to_vec(),
+        };
+        assert!(apply_remote_config(&shared, &bad_toml, None, Some(&reload_status), None).is_err());
+
+        let stale = UpdateConfiguration {
+            version: 5,
+            config: b"route = 'r1'".to_vec(),
+        };
+        assert!(apply_remote_config(&shared, &stale, None, Some(&reload_status), None).is_err());
+        assert_eq!(
+            reload_status.lock().unwrap().last_error.as_deref(),
+            Some("stale remote config version")
+        );
+
+        let good = UpdateConfiguration {
+            version: 7,
+            config: b"route = 'r2'\naccount_tag = 'remote-acct'\n".to_vec(),
+        };
+        apply_remote_config(
+            &shared,
+            &good,
+            Some(&ing),
+            Some(&reload_status),
+            Some(&notify),
+        )
+        .unwrap();
+        let cur = shared.load();
+        assert_eq!(cur.applied_version, 7);
+        assert_eq!(cur.route.as_deref(), Some("r2"));
+        assert_eq!(cur.edge_url, "127.0.0.1:4433");
+        assert_eq!(cur.ha_connections, 4);
+        assert_eq!(cur.account_tag, "local-acct");
+        let st = reload_status.lock().unwrap();
+        assert_eq!(st.applied_version, 7);
+        assert_eq!(st.reload_count, 1);
+        assert!(st.last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_edge_addr_parses_ip_and_localhost() {
+        let ip = resolve_edge_addr("127.0.0.1:4433").await.unwrap();
+        assert_eq!(ip, "127.0.0.1:4433".parse::<SocketAddr>().unwrap());
+        let host = resolve_edge_addr("localhost:4433").await.unwrap();
+        assert_eq!(host.port(), 4433);
     }
 }

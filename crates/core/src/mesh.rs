@@ -650,4 +650,63 @@ mod tests {
         assert!(mesh.select_peer().is_some());
         assert!(mesh.route("host").is_some());
     }
+
+    #[test]
+    fn peer_effective_health_and_load() {
+        let p = Peer::new("p", "a")
+            .with_load(3)
+            .with_latency(5)
+            .with_health(true);
+        assert!(p.effective_health());
+        assert_eq!(p.effective_load(), 3);
+        assert_eq!(p.effective_latency(), 5);
+        let mut p2 = Peer::new("p2", "b").with_load(0);
+        p2.connections = 4;
+        assert_eq!(p2.effective_load(), 4);
+    }
+
+    #[test]
+    fn peer_health_unknown_is_healthy() {
+        assert!(PeerHealth::Unknown.is_healthy());
+        assert!(PeerHealth::Healthy.is_healthy());
+        assert!(!PeerHealth::Unhealthy.is_healthy());
+    }
+
+    #[test]
+    fn mesh_anycast_and_region() {
+        let mesh = Mesh::with_anycast("10.0.0.1");
+        assert_eq!(mesh.anycast_address(), Some("10.0.0.1".to_string()));
+        mesh.set_region("us-east");
+        assert_eq!(mesh.region(), Some("us-east".to_string()));
+        mesh.set_local_id("edge-1");
+        assert_eq!(mesh.local_id(), Some("edge-1".to_string()));
+    }
+
+    #[test]
+    fn mesh_add_remove_peers() {
+        let mesh = Mesh::new();
+        mesh.add_peer(Peer::new("p1", "a"));
+        mesh.add_peer(Peer::new("p2", "b"));
+        assert_eq!(mesh.len(), 2);
+        assert!(mesh.remove_peer("p1"));
+        assert_eq!(mesh.len(), 1);
+        assert!(!mesh.remove_peer("nope"));
+    }
+
+    #[test]
+    fn mesh_healthy_peers_filters_unhealthy() {
+        let mesh = Mesh::new();
+        mesh.add_peer(Peer::new("healthy", "a").with_health(true));
+        mesh.add_peer(Peer::new("dead", "b").with_health(false));
+        assert_eq!(mesh.healthy_peers().len(), 1);
+        assert_eq!(mesh.healthy_peers()[0].id, "healthy");
+    }
+
+    #[test]
+    fn mesh_with_peers_and_aliases() {
+        let mesh = Mesh::with_peers(vec![Peer::new("p1", "a")]);
+        assert_eq!(mesh.all_peers().len(), 1);
+        assert_eq!(mesh.peer_list().len(), 1);
+        assert_eq!(mesh.list_peers().len(), 1);
+    }
 }

@@ -544,10 +544,12 @@ mod tests {
         let rl = RateLimiter::new(1, std::time::Duration::from_secs(60));
         assert!(rl.check("k"));
         assert!(!rl.check("k"));
+        // pruning must not evict a still-live entry
         rl.prune();
         rl.sweep();
         rl.gc();
         rl.trim();
+        assert!(!rl.check("k"));
         rl.reset("k");
         assert!(rl.check("k"));
     }

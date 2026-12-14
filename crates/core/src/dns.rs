@@ -108,6 +108,11 @@ fn parse_dns_name_at(packet: &[u8], pos: usize) -> Option<(String, usize)> {
     if packet.len() < 12 {
         return None;
     }
+    // A DNS question section only exists when QDCOUNT > 0.
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    if qdcount == 0 {
+        return None;
+    }
     let mut labels: Vec<String> = Vec::new();
     let mut visited = std::collections::HashSet::new();
     let mut jumped = false;

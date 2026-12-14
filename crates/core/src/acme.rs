@@ -415,4 +415,69 @@ mod tests {
         let t = p.http01_token("example.com");
         assert!(t.starts_with("opentun-example-com-"));
     }
+
+    #[test]
+    fn acme_aliases_and_accessors() {
+        let resolver = Arc::new(CertResolver::new());
+        let p = AcmeProvisioner::new(AcmeConfig::new(), resolver.clone());
+        assert!(!p.is_enabled());
+        assert_eq!(p.config().challenge, AcmeChallenge::Http01);
+        let r = p.resolver();
+        assert!(Arc::ptr_eq(&r, &resolver));
+        let _ = p.challenge_type();
+        let _ = p.http01_token("a.b");
+    }
+
+    #[test]
+    fn acme_provision_cert_alias() {
+        let resolver = Arc::new(CertResolver::new());
+        let p = AcmeProvisioner::new(AcmeConfig::new(), resolver.clone());
+        let cert = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
+        p.provision_cert(
+            &cert.cert.pem(),
+            &cert.key_pair.serialize_pem(),
+            &["example.com".to_string()],
+        )
+        .unwrap();
+        assert!(resolver.reload().is_ok());
+    }
+
+    #[test]
+    fn acme_tls_alpn_stores_challenge() {
+        let resolver = Arc::new(CertResolver::new());
+        let p = AcmeProvisioner::new(AcmeConfig::new(), resolver);
+        let ch = p.create_tls_alpn01_cert("example.com").unwrap();
+        assert_eq!(ch.domain, "example.com");
+        assert!(ch.cert_pem.contains("BEGIN CERTIFICATE"));
+    }
+
+    #[test]
+    fn acme_challenge_parse_tls_alpn() {
+        assert_eq!(
+            AcmeChallenge::from_str("tls-alpn-01"),
+            AcmeChallenge::TlsAlpn01
+        );
+        assert_eq!(AcmeChallenge::TlsAlpn01.as_str(), "tls-alpn-01");
+    }
+
+    #[test]
+    fn acme_from_core_config() {
+        let cfg = crate::config::AcmeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let resolver = Arc::new(CertResolver::new());
+        let p = AcmeProvisioner::from_core_config(&cfg, resolver);
+        assert!(p.is_enabled());
+    }
+
+    #[test]
+    fn acme_type_aliases_compile() {
+        let _ = std::mem::size_of::<Acme>();
+        let _ = std::mem::size_of::<AcmeProvider>();
+        let _ = std::mem::size_of::<AcmeClient>();
+        let _ = std::mem::size_of::<AcmeManager>();
+        let _ = std::mem::size_of::<CertProvisioner>();
+        let _ = std::mem::size_of::<Provisioner>();
+    }
 }

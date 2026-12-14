@@ -37,6 +37,8 @@ spec:
             - "/etc/opentun/tls/tls.crt"
             - "--control-sync-key"
             - "/etc/opentun/tls/tls.key"
+            - "--control-sync-signing-key"
+            - "$(OPENTUN_SYNC_SIGNING_KEY)"
           env:
             - name: OPENTUN_TUNNEL_SECRET
               valueFrom:
@@ -48,6 +50,11 @@ spec:
                 secretKeyRef:
                   name: opentun-secrets
                   key: admin-token
+            - name: OPENTUN_SYNC_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: opentun-secrets
+                  key: sync-signing-key
           ports:
             - containerPort: 4433
               protocol: TCP

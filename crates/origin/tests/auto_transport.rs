@@ -70,6 +70,8 @@ fn origin_connects_via_auto() {
         }
         Err(e) => {
             eprintln!("PROBE ERROR: {}", e);
+            let _ = probe.kill();
+            let _ = probe.wait();
             return;
         }
     }

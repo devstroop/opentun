@@ -666,6 +666,15 @@ mod tests {
         c.mark_draining();
         assert!(c.is_draining());
     }
+
+    #[test]
+    fn get_and_listing_methods_cover_lock_recovery() {
+        let r = EdgeRegistry::new();
+        let c = r.register(ActiveConn::new([5u8; 16], 4));
+        assert!(r.get(c.conn_uuid).is_some());
+        assert_eq!(r.active_connections().len(), 1);
+        assert!(r.draining_connections().is_empty());
+    }
 }
 
 // Implement the control crate's unified-registry abstraction so the admin

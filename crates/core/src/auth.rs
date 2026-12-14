@@ -538,4 +538,61 @@ mod tests {
         assert!(ct_eq_str("abc", "abc"));
         assert!(!ct_eq_str("abc", "abd"));
     }
+
+    #[test]
+    fn rate_limiter_aliases_and_prune() {
+        let rl = RateLimiter::new(1, std::time::Duration::from_secs(60));
+        assert!(rl.check("k"));
+        assert!(!rl.check("k"));
+        // pruning must not evict a still-live entry
+        rl.prune();
+        rl.sweep();
+        rl.gc();
+        rl.trim();
+        assert!(!rl.check("k"));
+        rl.reset("k");
+        assert!(rl.check("k"));
+    }
+
+    #[test]
+    fn rate_limiter_allow_alias() {
+        let rl = RateLimiter::new(2, std::time::Duration::from_secs(60));
+        assert!(rl.allow("k"));
+        assert!(rl.allow("k"));
+        assert!(!rl.allow("k"));
+    }
+
+    #[test]
+    fn secret_rotation_previous_valid() {
+        let h1 = hash_password("old").unwrap();
+        let h2 = hash_password("new").unwrap();
+        let mut r = SecretRotation::new(Some(h2.clone()));
+        r.rotate(h1.clone());
+        // after rotate, current is the new value and previous retains the old one
+        assert!(r.verify(b"old"));
+        assert!(r.verify(b"new"));
+    }
+
+    #[test]
+    fn verify_secret_auto_sha256_hex_path() {
+        let legacy = hex_encode(&hash_secret(b"pw"));
+        assert!(verify_secret_auto(b"pw", &legacy));
+        assert!(!verify_secret_auto(b"wrong", &legacy));
+    }
+
+    #[test]
+    fn verify_secret_rotation_bytes_previous() {
+        let cur = hash_secret(b"cur");
+        let prev = hash_secret(b"prev");
+        assert!(verify_secret_rotation_bytes(
+            b"prev",
+            Some(&cur),
+            Some(&prev)
+        ));
+        assert!(!verify_secret_rotation_bytes(
+            b"nope",
+            Some(&cur),
+            Some(&prev)
+        ));
+    }
 }

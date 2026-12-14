@@ -244,4 +244,58 @@ mod tests {
         assert!(t.lookup("2001:db8::1234".parse().unwrap()).is_some());
         assert!(t.lookup("2001:db9::1".parse().unwrap()).is_none());
     }
+
+    #[test]
+    fn parse_cidr_variants() {
+        assert_eq!(
+            parse_cidr("10.0.0.0/8"),
+            Some(("10.0.0.0".parse().unwrap(), 8))
+        );
+        assert_eq!(
+            parse_cidr("10.0.0.1"),
+            Some(("10.0.0.1".parse().unwrap(), 32))
+        );
+        assert!(parse_cidr("10.0.0.0/33").is_none());
+        assert!(parse_cidr("bad/8").is_none());
+        assert!(parse_cidr("10.0.0.0/x").is_none());
+    }
+
+    #[test]
+    fn contains_and_mask_address() {
+        let net: std::net::IpAddr = "10.0.0.0".parse().unwrap();
+        assert!(contains(net, 8, "10.5.5.5".parse().unwrap()));
+        assert!(!contains(net, 8, "11.0.0.1".parse().unwrap()));
+        assert!(contains(net, 0, "192.168.1.1".parse().unwrap()));
+        let m = mask_address("10.1.2.3".parse().unwrap(), 16);
+        assert_eq!(m.to_string(), "10.1.0.0");
+    }
+
+    #[test]
+    fn mesh_routes_and_destination() {
+        let mut t = RouteTable::new();
+        let gw: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        t.add_mesh_route("10.1.0.0/16", gw, 5);
+        assert_eq!(t.mesh_routes().len(), 1);
+        assert!(t.is_mesh_destination("10.1.2.3".parse().unwrap()));
+        assert!(!t.is_mesh_destination("192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn tie_break_by_metric() {
+        let mut t = RouteTable::new();
+        t.add_route(Route {
+            destination: "10.0.0.0/8".into(),
+            gateway: None,
+            interface: Some("a".into()),
+            metric: 100,
+        });
+        t.add_route(Route {
+            destination: "10.0.0.0/8".into(),
+            gateway: None,
+            interface: Some("b".into()),
+            metric: 10,
+        });
+        let r = t.lookup("10.1.2.3".parse().unwrap()).unwrap();
+        assert_eq!(r.metric, 10);
+    }
 }

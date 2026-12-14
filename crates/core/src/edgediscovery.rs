@@ -866,4 +866,80 @@ mod tests {
             assert_eq!(sel.target, "b");
         }
     }
+
+    #[test]
+    fn score_functions_finite() {
+        let rec = SrvRecord::new(1, 2, 443, "t");
+        assert!(score_srv_record(&rec, 10, true).is_finite());
+        let mut c = PopCandidate::new("t", 443);
+        c.rtt_ms = 10;
+        c.priority = 1;
+        c.weight = 2;
+        assert!(score_candidate(&c).is_finite());
+        let peer = Peer::new("p", "a").with_latency(10);
+        assert!(score_peer(&peer).is_finite());
+    }
+
+    #[test]
+    fn health_status_variants() {
+        assert!(HealthStatus::Unknown.is_healthy());
+        assert!(HealthStatus::Healthy.is_healthy());
+        assert!(!HealthStatus::Unhealthy.is_healthy());
+    }
+
+    #[test]
+    fn pop_candidate_effective_rtt_and_health() {
+        let mut c = PopCandidate::new("t", 443);
+        c.latency_ms = 7;
+        assert_eq!(c.effective_rtt(), 7);
+        c.rtt_ms = 5;
+        assert_eq!(c.effective_rtt(), 5);
+        c.healthy = false;
+        assert!(!c.effective_health());
+    }
+
+    #[test]
+    fn srv_record_accessors() {
+        let r = SrvRecord::new(1, 2, 443, "host.example.com");
+        assert_eq!(r.host(), "host.example.com");
+        assert_eq!(r.hostname(), "host.example.com");
+    }
+
+    #[test]
+    fn rank_srv_records_sorted() {
+        let recs = vec![
+            SrvRecord::new(2, 1, 443, "b"),
+            SrvRecord::new(1, 1, 443, "a"),
+        ];
+        let ranked = rank_srv_records(&recs);
+        assert_eq!(ranked[0].target, "a");
+        let mut v = recs.clone();
+        sort_srv_records(&mut v);
+        assert_eq!(v[0].target, "a");
+        let s = sorted_srv_records(&recs);
+        assert_eq!(s[0].target, "a");
+    }
+
+    #[test]
+    fn rank_candidates_aliases() {
+        let c = PopCandidate::new("t", 443);
+        let ranked = rank_candidates(vec![c.clone()]);
+        assert_eq!(ranked.len(), 1);
+        let r2 = rank_pop_candidates(vec![c.clone()]);
+        assert_eq!(r2.len(), 1);
+        let r3 = rank_edges(vec![c.clone()]);
+        assert_eq!(r3.len(), 1);
+        let r4 = rank_pops(vec![c]);
+        assert_eq!(r4.len(), 1);
+    }
+
+    #[test]
+    fn score_aliases_and_ranks() {
+        let rec = SrvRecord::new(1, 1, 443, "t");
+        let _ = score_srv_record(&rec, 5, true);
+        let c = PopCandidate::new("t", 443);
+        let _ = score_candidate(&c);
+        let peer = Peer::new("p", "a");
+        let _ = score_peer(&peer);
+    }
 }

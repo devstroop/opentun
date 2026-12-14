@@ -471,3 +471,60 @@ mod async_racing_tests {
         assert!(res.is_err());
     }
 }
+
+#[cfg(test)]
+mod sync_racing_tests {
+    use super::*;
+
+    #[test]
+    fn parse_transport_variants() {
+        assert_eq!(parse_transport("quic").unwrap(), Transport::Quic);
+        assert_eq!(parse_transport("http2").unwrap(), Transport::Http2);
+        assert_eq!(parse_transport("ws").unwrap(), Transport::Ws);
+        assert_eq!(parse_transport("auto").unwrap(), Transport::Auto);
+        assert!(parse_transport("bogus").is_err());
+    }
+
+    #[test]
+    fn transport_aliases_agree() {
+        let v = transport_order("auto://example");
+        assert_eq!(v, vec![Transport::Quic, Transport::Http2, Transport::Yamux]);
+        assert_eq!(transport_chain("ws://x"), vec![Transport::Ws]);
+        assert_eq!(transport_list("tcp://x"), vec![Transport::Yamux]);
+        assert_eq!(transports_for("quic://x"), vec![Transport::Quic]);
+    }
+
+    #[test]
+    fn transport_schemes_and_strings() {
+        assert_eq!(
+            transport_schemes("auto://x"),
+            vec!["quic", "http2", "yamux"]
+        );
+        assert_eq!(fallback_schemes("http://x"), vec!["http2"]);
+        let s = scheme_list("quic://x");
+        assert_eq!(s, vec!["quic"]);
+    }
+
+    #[test]
+    fn is_fallback_and_racing() {
+        assert!(is_fallback_scheme("http://x"));
+        assert!(is_racing_scheme("auto://x"));
+        assert!(!is_fallback_scheme("bogus"));
+    }
+
+    #[test]
+    fn parse_transports_and_aliases() {
+        let v = parse_transports("auto");
+        assert!(!v.is_empty());
+        let v2 = parse_transport_list("auto");
+        assert_eq!(v, v2);
+        let v3 = fallback_transports("auto");
+        assert_eq!(v, v3);
+    }
+
+    #[test]
+    fn transport_as_str_and_display() {
+        assert_eq!(Transport::Quic.as_str(), "quic");
+        assert_eq!(Transport::Auto.to_string(), "auto");
+    }
+}

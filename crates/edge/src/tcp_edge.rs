@@ -1115,6 +1115,11 @@ async fn handle_http_proxy_inner(
                         }
                     };
                     if n == 0 {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
                         return Ok(());
                     }
                     let c = BodyChunk {

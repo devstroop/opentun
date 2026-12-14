@@ -1161,7 +1161,10 @@ pub fn dev_client_config() -> Arc<ClientConfig> {
 #[cfg(not(feature = "dev-tls"))]
 pub fn dev_http2_client_config() -> Arc<ClientConfig> {
     install_crypto();
+    #[cfg(feature = "webpki-roots")]
     let mut roots = rustls::RootCertStore::empty();
+    #[cfg(not(feature = "webpki-roots"))]
+    let roots = rustls::RootCertStore::empty();
     #[cfg(feature = "webpki-roots")]
     {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

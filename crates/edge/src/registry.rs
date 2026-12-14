@@ -1128,8 +1128,8 @@ impl EdgeState {
             .unwrap_or_else(|e| e.into_inner());
         // Idempotent: if this tunnel is already tracked, adjust tenant
         // ownership without double-counting.
-        if let Some(existing) = self.connection_tenants.get(&tunnel_id) {
-            let existing = existing.clone();
+        let existing = self.connection_tenants.get(&tunnel_id).map(|v| v.clone());
+        if let Some(existing) = existing {
             if existing == tenant {
                 let mut present = false;
                 if let Some(v) = self.tenant_connections.get(&tenant) {

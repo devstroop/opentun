@@ -762,4 +762,59 @@ mod tests {
         assert!(PeerHealth::Healthy.is_healthy());
         assert!(!PeerHealth::Unhealthy.is_healthy());
     }
+
+    #[test]
+    fn peer_aliases_handles_and_fallbacks() {
+        let mut p = Peer::default().with_region("eu-west");
+        assert_eq!(p.region, "eu-west");
+        p.in_flight = 7;
+        assert_eq!(p.effective_load(), 7);
+        p.active_connections = 9;
+        assert_eq!(p.effective_load(), 9);
+        p.rtt_ms = 12;
+        assert_eq!(p.effective_latency(), 12);
+
+        let mesh = Mesh::new();
+        mesh.set_anycast_address("203.0.113.1");
+        assert_eq!(mesh.anycast(), Some("203.0.113.1".to_string()));
+        assert_eq!(
+            *mesh.anycast_handle().lock().unwrap(),
+            Some("203.0.113.1".to_string())
+        );
+        assert_eq!(
+            *mesh.anycast_arc().lock().unwrap(),
+            Some("203.0.113.1".to_string())
+        );
+
+        mesh.register_peer(Peer::new("p1", "10.0.0.1:443"));
+        mesh.insert_peer(Peer::new("p2", "10.0.0.2:443"));
+        mesh.upsert_peer(Peer::new("p2", "10.0.0.2:8443"));
+        assert_eq!(mesh.peers_handle().lock().unwrap().len(), 2);
+        assert_eq!(mesh.peers_arc().lock().unwrap().len(), 2);
+        assert_eq!(mesh.available_peers().len(), 2);
+
+        mesh.mark_unhealthy("p1");
+        assert_eq!(mesh.available_peers().len(), 1);
+        mesh.gossip_health("p1", true);
+        assert_eq!(mesh.available_peers().len(), 2);
+        assert!(mesh.delete_peer("p1"));
+        assert_eq!(mesh.len(), 1);
+
+        let mut dead = vec![Peer::new("d1", "a").with_health(false)];
+        gossip_update(
+            &mut dead,
+            &GossipMessage {
+                peer_id: "d1".into(),
+                healthy: false,
+                load: 3,
+                latency_ms: 25,
+            },
+        );
+        assert_eq!(dead[0].load, 3);
+        assert_eq!(dead[0].latency_ms, 25);
+        assert_eq!(peer_selection(&dead).unwrap().id, "d1");
+        assert_eq!(peer_routing("k", &dead).unwrap().id, "d1");
+        assert!(route_to_peer("k", &[]).is_none());
+        assert!(peers_by_id(&dead).contains_key("d1"));
+    }
 }

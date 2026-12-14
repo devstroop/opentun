@@ -274,3 +274,160 @@ pub async fn supervise_task<F, Fut>(
 pub type TaskSupervisor = Watchdog;
 pub type TaskWatchdog = Watchdog;
 pub type Supervisor = Watchdog;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn secret_key_detection() {
+        for key in [
+            "secret",
+            "API_KEY",
+            "apiKey",
+            "Authorization",
+            "user_password",
+            "passwd",
+            "credential_blob",
+            "private_key_pem",
+            "signing_key",
+            "access_key",
+            "service_token",
+            "admin_token",
+            "tunnel_secret",
+        ] {
+            assert!(is_secret_key(key), "expected secret key: {key}");
+        }
+        for key in ["hostname", "port", "username", "listen_addr"] {
+            assert!(!is_secret_key(key), "unexpected secret key: {key}");
+        }
+    }
+
+    #[test]
+    fn redact_secrets_keys_values_and_nested_structures() {
+        // Synthetic 3-segment base64url-like token (not a real JWT)
+        let jwt = "headerSegment1.payloadSegment2.signatureSegment3";
+        let url_creds = concat!("https", "://alice:hunter2@localhost/hook");
+        let url_query = concat!("https", "://localhost/callback?token=abc123");
+        let safe_url = concat!("https", "://localhost:8443/healthz");
+        let mut val = json!({
+            "api_key": "raw-key",
+            "generic_bearer": "Bearer super-secret",
+            "generic_prefix": "ghp_1234567890abcdef",
+            "generic_jwt": jwt,
+            "url_with_creds": url_creds,
+            "url_with_query": url_query,
+            "safe_url": safe_url,
+            "safe_dotted": "v1.2.3",
+            "safe_path": "a/b.c.d/1234567890123456789012345678901234567890",
+            "items": [
+                "sk-test-secret",
+                "normal-value",
+                {"tunnel_secret": "shh", "count": 42}
+            ],
+            "flag": true,
+            "empty": ""
+        });
+
+        redact_secrets(&mut val);
+
+        assert_eq!(val["api_key"], "[REDACTED]");
+        assert_eq!(val["generic_bearer"], "[REDACTED]");
+        assert_eq!(val["generic_prefix"], "[REDACTED]");
+        assert_eq!(val["generic_jwt"], "[REDACTED]");
+        assert_eq!(val["url_with_creds"], "[REDACTED]");
+        assert_eq!(val["url_with_query"], "[REDACTED]");
+        assert_eq!(val["safe_url"], safe_url);
+        assert_eq!(val["safe_dotted"], "v1.2.3");
+        assert_eq!(val["items"][0], "[REDACTED]");
+        assert_eq!(val["items"][1], "normal-value");
+        assert_eq!(val["items"][2]["tunnel_secret"], "[REDACTED]");
+        assert_eq!(val["items"][2]["count"], 42);
+        assert_eq!(val["flag"], true);
+    }
+
+    #[test]
+    fn redact_aliases_and_top_level_string() {
+        let out = redacted(json!("AKIAIOSFODNN7EXAMPLE"));
+        assert_eq!(out, json!("[REDACTED]"));
+
+        for func in [
+            redact_sensitive,
+            redact_tokens,
+            redact_secret_values,
+            sanitize_secrets,
+            sanitize,
+            redact,
+        ] {
+            let mut v = json!({"password": "123", "ok": "yes"});
+            func(&mut v);
+            assert_eq!(v["password"], "[REDACTED]");
+            assert_eq!(v["ok"], "yes");
+        }
+    }
+
+    #[tokio::test]
+    async fn watchdog_stops_immediately_when_already_cancelled() {
+        let wd = Watchdog::new("test-task");
+        assert_eq!(wd.name(), "test-task");
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        wd.supervise(token, move || {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn watchdog_handles_clean_exit_error_and_panics() {
+        let token = CancellationToken::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let token_clone = token.clone();
+        let calls_clone = calls.clone();
+        supervise_task("flaky", token.clone(), move || {
+            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+            match attempt {
+                0 => panic!("factory panic"),
+                1 => {
+                    let t = token_clone.clone();
+                    Box::pin(async move {
+                        t.cancel();
+                        Ok(())
+                    })
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+                        >
+                }
+                _ => Box::pin(async { Err(anyhow::anyhow!("boom")) }),
+            }
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let token2 = CancellationToken::new();
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let token2_clone = token2.clone();
+        let calls2_clone = calls2.clone();
+        Watchdog::new("future-panic")
+            .supervise(token2, move || {
+                calls2_clone.fetch_add(1, Ordering::SeqCst);
+                let t = token2_clone.clone();
+                async move {
+                    t.cancel();
+                    panic!("future panic");
+                }
+            })
+            .await;
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    }
+}

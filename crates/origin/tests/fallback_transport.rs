@@ -78,9 +78,17 @@ fn origin_connects_via_tcp_fallback() {
         Err(_) => return,
     };
     std::thread::sleep(Duration::from_millis(3000));
-    if let Ok(Some(_)) = probe.try_wait() {
+    if let Ok(Some(status)) = probe.try_wait() {
+        use std::io::Read;
+        let mut stderr = String::new();
+        if let Some(mut e) = probe.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
         let _ = probe.wait();
-        return;
+        if stderr.contains("dev-tls") || stderr.contains("dev tls") {
+            return;
+        }
+        panic!("edge probe exited unexpectedly ({status}): {stderr}");
     }
     let _ = probe.kill();
     let _ = probe.wait();

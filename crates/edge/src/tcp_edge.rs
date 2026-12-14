@@ -680,6 +680,60 @@ async fn handle_http_proxy_inner(
     let mut has_body = false;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let cl_count = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .count();
+    if cl_count > 1 {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-length") && String::from_utf8_lossy(v).contains(',')
+    }) {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    let te_count = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .count();
+    if te_count > 1 {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && String::from_utf8_lossy(v).contains(',')
+    }) {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
+    let te_present = te_count > 0;
+    // A request carrying both Content-Length and Transfer-Encoding is ambiguous.
+    if cl_count > 0 && te_present {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Ok(());
+    }
     for (k, v) in &headers {
         if k.eq_ignore_ascii_case("content-length") {
             // Strict parse: malformed values are ignored (no body implied),
@@ -831,19 +885,60 @@ async fn handle_http_proxy_inner(
         const CHUNK_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         const MAX_TRAILER_LINES: usize = 64;
         const MAX_TRAILER_BYTES: usize = 65536;
+        let body_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         if chunked {
             loop {
+                if tokio::time::Instant::now() > body_deadline {
+                    tracing::warn!("overall timeout reading chunked request body");
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return Ok(());
+                }
                 let mut line = Vec::new();
                 let mut tmp = [0u8; 1];
                 let mut line_overflow = false;
                 loop {
-                    let n = match tokio::time::timeout(CHUNK_READ_TIMEOUT, client.read(&mut tmp))
-                        .await
-                    {
+                    if tokio::time::Instant::now() > body_deadline {
+                        tracing::warn!("overall timeout reading chunked request body");
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                    let per_read = CHUNK_READ_TIMEOUT
+                        .min(body_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                    if per_read.is_zero() {
+                        tracing::warn!("overall timeout reading chunked request body");
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                    let n = match tokio::time::timeout(per_read, client.read(&mut tmp)).await {
                         Ok(Ok(n)) => n,
-                        _ => return Ok(()),
+                        _ => {
+                            tracing::warn!("timeout reading request body");
+                            let _ = client
+                                .write_all(
+                                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return Ok(());
+                        }
                     };
                     if n == 0 {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
                         return Ok(());
                     }
                     if line.len() >= 8192 {
@@ -893,16 +988,48 @@ async fn handle_http_proxy_inner(
                         let mut tmp = [0u8; 1];
                         let mut tline_overflow = false;
                         loop {
-                            let n = match tokio::time::timeout(
-                                CHUNK_READ_TIMEOUT,
-                                client.read(&mut tmp),
-                            )
-                            .await
+                            if tokio::time::Instant::now() > body_deadline {
+                                tracing::warn!("overall timeout reading chunked request body");
+                                let _ = client
+                                    .write_all(
+                                        b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                return Ok(());
+                            }
+                            let per_read = CHUNK_READ_TIMEOUT.min(
+                                body_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now()),
+                            );
+                            if per_read.is_zero() {
+                                tracing::warn!("overall timeout reading chunked request body");
+                                let _ = client
+                                    .write_all(
+                                        b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                return Ok(());
+                            }
+                            let n = match tokio::time::timeout(per_read, client.read(&mut tmp))
+                                .await
                             {
                                 Ok(Ok(n)) => n,
-                                _ => return Ok(()),
+                                _ => {
+                                    tracing::warn!("timeout reading request body");
+                                    let _ = client
+                                        .write_all(
+                                            b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                    return Ok(());
+                                }
                             };
                             if n == 0 {
+                                let _ = client
+                                    .write_all(
+                                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
                                 return Ok(());
                             }
                             if tline.len() >= 8192
@@ -951,12 +1078,48 @@ async fn handle_http_proxy_inner(
                 let mut remaining = size;
                 let mut buf = vec![0u8; 8192];
                 while remaining > 0 {
+                    if tokio::time::Instant::now() > body_deadline {
+                        tracing::warn!("overall timeout reading chunked request body");
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return Ok(());
+                    }
                     let to_read = remaining.min(buf.len());
-                    let n = match client.read(&mut buf[..to_read]).await {
-                        Ok(n) => n,
-                        Err(_) => return Ok(()),
+                    let n = match tokio::time::timeout(
+                        CHUNK_READ_TIMEOUT,
+                        client.read(&mut buf[..to_read]),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(e)) => {
+                            tracing::warn!(%e, "error reading request body");
+                            let _ = client
+                                .write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            tracing::warn!("timeout reading request body");
+                            let _ = client
+                                .write_all(
+                                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return Ok(());
+                        }
                     };
                     if n == 0 {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
                         return Ok(());
                     }
                     let c = BodyChunk {
@@ -998,13 +1161,58 @@ async fn handle_http_proxy_inner(
             }
         } else if let Some(mut remaining) = content_length {
             let mut buf = vec![0u8; 8192];
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
             while remaining > 0 {
+                let now = tokio::time::Instant::now();
+                if now > deadline {
+                    tracing::warn!("overall timeout reading request body");
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return Ok(());
+                }
+                let per_read =
+                    std::time::Duration::from_secs(30).min(deadline.saturating_duration_since(now));
+                if per_read.is_zero() {
+                    tracing::warn!("overall timeout reading request body");
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return Ok(());
+                }
                 let to_read = remaining.min(buf.len());
-                let n = match client.read(&mut buf[..to_read]).await {
-                    Ok(n) => n,
-                    Err(_) => return Ok(()),
+                let n = match tokio::time::timeout(per_read, client.read(&mut buf[..to_read])).await
+                {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        tracing::warn!(%e, "error reading request body");
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        tracing::warn!("timeout reading request body");
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return Ok(());
+                    }
                 };
                 if n == 0 {
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
                     return Ok(());
                 }
                 let c = BodyChunk {
@@ -1108,6 +1316,44 @@ pub fn parse_http_request_head_bytes(input: &[u8]) -> Option<HttpRequestHead> {
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
     let mut has_body = false;
     let mut content_length: Option<usize> = None;
+    // Reject conflicting duplicate Content-Length headers.
+    let cl_count = lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        .count();
+    if cl_count > 1 {
+        return None;
+    }
+    if lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("content-length") && v.contains(','))
+    {
+        return None;
+    }
+    // Reject ambiguous requests carrying both Content-Length and
+    // Transfer-Encoding (request smuggling).
+    let has_cl = cl_count > 0;
+    let te_count = lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("transfer-encoding"))
+        .count();
+    if te_count > 1 {
+        return None;
+    }
+    if lines
+        .clone()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && v.contains(','))
+    {
+        return None;
+    }
+    let has_te = te_count > 0;
+    if has_cl && has_te {
+        return None;
+    }
     for line in lines {
         if line.is_empty() {
             break;

@@ -942,4 +942,121 @@ mod tests {
         let peer = Peer::new("p", "a");
         let _ = score_peer(&peer);
     }
+
+    #[tokio::test]
+    async fn resolve_srv_target_and_discovery_helpers() {
+        assert_eq!(
+            resolve_srv_target("127.0.0.1:443", 8443),
+            vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolve_srv_target("127.0.0.1", 443),
+            vec!["127.0.0.1:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolve_srv_target("::1", 443),
+            vec!["[::1]:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(resolve_srv_target("::1", 0).is_empty());
+
+        let rec = SrvRecord::new(1, 10, 443, "127.0.0.1");
+        assert!(!srv_record_addrs(&rec).is_empty());
+        assert!(!resolve_srv_record(&rec).is_empty());
+        assert_eq!(resolve_srv_records(&[rec.clone(), rec.clone()]).len(), 1);
+
+        let empty_mock = MockSrvResolver::default();
+        assert!(matches!(
+            discover_srv(&empty_mock, "s", "t", "n"),
+            Err(DiscoveryError::NoRecords)
+        ));
+
+        let fn_res = FnSrvResolver::new(|_, _, _| Ok(vec![rec.clone()])).clone();
+        assert_eq!(
+            discover_srv_records(&fn_res, "s", "t", "n").unwrap().len(),
+            1
+        );
+        assert_eq!(discover_edges(&fn_res, "s", "t", "n").unwrap().len(), 1);
+        assert_eq!(
+            discover_pop_candidates(&fn_res, "s", "t", "n")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(discover_srv_async("s", "t", "n").await.is_err());
+    }
+
+    #[test]
+    fn candidate_ranking_maps_peers_and_transport_urls() {
+        let mut c1 = PopCandidate::new("edge-a", 443);
+        c1.rtt = 30;
+        let mut c2 = PopCandidate::new("edge-b", 0);
+        c2.latency = 10;
+        c2.url = "quic://edge-b:8443".into();
+
+        assert_eq!(c1.edge_url(), "edge-a:443");
+        assert_eq!(c2.edge_url(), "quic://edge-b:8443");
+        assert_eq!(candidate_to_transport_url(&c1), "quic://edge-a:443");
+        assert_eq!(candidate_to_transport_url(&c2), "quic://edge-b:8443");
+        assert_eq!(
+            candidate_transport_order(&c1),
+            vec![Transport::Quic, Transport::Http2, Transport::Yamux]
+        );
+
+        let mut slice = [c1.clone(), c2.clone()];
+        sort_pop_candidates(&mut slice);
+        assert_eq!(slice[0].target, "edge-b");
+
+        let mut rtt_map = HashMap::new();
+        rtt_map.insert("edge-a".into(), 5);
+        let mut health_map = HashMap::new();
+        health_map.insert("edge-b".into(), false);
+
+        let ranked_rtt = rank_candidates_with_rtt(vec![c1.clone(), c2.clone()], &rtt_map);
+        assert_eq!(ranked_rtt[0].target, "edge-a");
+        let ranked_health = rank_candidates_with_health(vec![c1.clone(), c2.clone()], &health_map);
+        assert_eq!(ranked_health[0].target, "edge-a");
+        let ranked_scored =
+            rank_candidates_scored(vec![c1.clone(), c2.clone()], &rtt_map, &health_map);
+        assert_eq!(ranked_scored[0].target, "edge-a");
+        assert_eq!(best_pop(&ranked_scored).unwrap().target, "edge-a");
+        assert_eq!(select_candidate(&ranked_scored).unwrap().target, "edge-a");
+        assert_eq!(select_best_pop(&ranked_scored).unwrap().target, "edge-a");
+        assert_eq!(filter_healthy(&ranked_scored).len(), 1);
+        assert_eq!(pops_to_urls(&[c1.clone()]), vec!["edge-a:443"]);
+        assert_eq!(candidates_to_edge_urls(&[c1.clone()]), vec!["edge-a:443"]);
+        assert_eq!(
+            transport_candidates_from_pops(&[c1.clone()]),
+            vec!["quic://edge-a:443"]
+        );
+
+        let recs = vec![
+            SrvRecord::new(1, 1, 443, "edge-a"),
+            SrvRecord::new(1, 1, 443, "edge-b"),
+        ];
+        assert_eq!(
+            rank_srv_records_scored(&recs, &rtt_map, &health_map)[0].target,
+            "edge-a"
+        );
+        assert_eq!(rank_records(&recs).len(), 2);
+        assert_eq!(rank_records_with_rtt(&recs, &rtt_map)[0].target, "edge-b");
+
+        // Zero weights fall back to uniform selection
+        let zero_recs = vec![
+            SrvRecord::new(1, 0, 443, "z1"),
+            SrvRecord::new(1, 0, 443, "z2"),
+        ];
+        assert!(weighted_select(&zero_recs).is_some());
+        assert!(weighted_select(&[]).is_none());
+        assert!(weighted_random_index(&[]).is_none());
+
+        // Peer ranking
+        let p1 = Peer::new("p1", "a").with_latency(50);
+        let p2 = Peer::new("p2", "b").with_latency(10);
+        let p3 = Peer::new("p3", "c").with_latency(1).with_health(false);
+        assert_eq!(
+            rank_peers(&[p1.clone(), p2.clone(), p3.clone()])[0].id,
+            "p2"
+        );
+        assert_eq!(rank_peers_by_health_and_rtt(&[p1, p2, p3])[0].id, "p2");
+    }
 }

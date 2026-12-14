@@ -599,10 +599,6 @@ pub fn peers_by_id(peers: &[Peer]) -> BTreeMap<String, Peer> {
     peers.iter().cloned().map(|p| (p.id.clone(), p)).collect()
 }
 
-// Keep Arc import used.
-#[allow(dead_code)]
-fn _use_arc(_a: Arc<Mutex<Vec<Peer>>>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

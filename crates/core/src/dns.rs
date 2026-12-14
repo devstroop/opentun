@@ -753,4 +753,106 @@ mod tests {
     fn ephemeral_ids_differ() {
         assert_ne!(ephemeral_tunnel_id(), ephemeral_tunnel_id());
     }
+
+    #[test]
+    fn normalize_domain_trims_and_lowercases() {
+        assert_eq!(normalize_domain("  Example.COM. "), "example.com");
+        assert_eq!(normalize_domain("example.com"), "example.com");
+        assert_eq!(normalize_domain(""), "");
+    }
+
+    #[test]
+    fn domain_matches_exact_and_subdomain() {
+        assert!(domain_matches("example.com", "example.com"));
+        assert!(domain_matches("api.example.com", "example.com"));
+        assert!(!domain_matches("notexample.com", "example.com"));
+        assert!(!domain_matches("example.org", "example.com"));
+    }
+
+    #[test]
+    fn domain_matches_wildcard_and_dot_rules() {
+        assert!(domain_matches("a.example.com", "*.example.com"));
+        assert!(domain_matches("example.com", "*.example.com"));
+        assert!(domain_matches("sub.example.com", ".example.com"));
+        assert!(!domain_matches("example.com", ".example.com"));
+        assert!(!domain_matches("", "example.com"));
+        assert!(!domain_matches("example.com", ""));
+    }
+
+    #[test]
+    fn split_dns_allowed_empty_rules() {
+        let rules: Vec<String> = vec![];
+        assert!(!split_dns_allowed("example.com", &rules));
+    }
+
+    #[test]
+    fn split_dns_allowed_multiple_rules() {
+        let rules = vec!["example.com".to_string(), "other.org".to_string()];
+        assert!(split_dns_allowed("x.example.com", &rules));
+        assert!(split_dns_allowed("other.org", &rules));
+        assert!(!split_dns_allowed("nope.net", &rules));
+    }
+
+    #[test]
+    fn dns_query_name_malformed_packets() {
+        assert!(dns_query_name(&[]).is_none());
+        assert!(dns_query_name(&[0u8; 11]).is_none());
+        // packet with qdcount 0 but no question section
+        let pkt = vec![0u8; 12];
+        assert!(dns_query_name(&pkt).is_none());
+    }
+
+    #[test]
+    fn dns_query_name_roundtrips() {
+        let mut pkt = vec![0u8; 12];
+        pkt[4] = 0;
+        pkt[5] = 1;
+        for label in ["example", "com"] {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(dns_query_name(&pkt), Some("example.com".to_string()));
+    }
+
+    #[test]
+    fn dns_query_name_pointer_loop_rejected() {
+        // header with QDCOUNT=1
+        let mut pkt = vec![0u8; 12];
+        pkt[4] = 0;
+        pkt[5] = 1;
+        // self-referential compression pointer at the start of the question
+        pkt.push(0xC0);
+        pkt.push(12);
+        assert!(dns_query_name(&pkt).is_none());
+    }
+
+    #[test]
+    fn tunnel_id_hex_length() {
+        let id = [3u8; 16];
+        let h = tunnel_id_hex(&id);
+        assert_eq!(h.len(), 32);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn aliases_agree() {
+        assert_eq!(
+            matches_domain("a.com", "a.com"),
+            domain_matches("a.com", "a.com")
+        );
+        assert_eq!(
+            match_domain("a.com", "a.com"),
+            domain_matches("a.com", "a.com")
+        );
+        assert_eq!(
+            is_domain_match("a.com", "a.com"),
+            domain_matches("a.com", "a.com")
+        );
+        assert_eq!(
+            route_domain("a.com", "a.com"),
+            domain_matches("a.com", "a.com")
+        );
+    }
 }

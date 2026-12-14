@@ -12,8 +12,9 @@ Config equivalents (edge): `cert_path`, `key_path`, `certs_dir`, `ca_path`, `tls
 
 ## Post-quantum
 
-Post-quantum ML-KEM is always enabled via the aws-lc-rs crypto provider. No
-configuration or environment variable is required.
+Post-quantum ML-KEM is enabled when the installed crypto provider supports it
+(aws-lc-rs by default). If an embedding process has already installed a
+provider without ML-KEM, `install_crypto()` keeps that provider and only warns.
 
 ## Dev mode
 

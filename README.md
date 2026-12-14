@@ -22,7 +22,7 @@ flowchart LR
 - **L4/L7 Proxy Modes**: HTTP/HTTPS edge termination, WebSocket, raw TCP, HTTP CONNECT, SOCKS5, Bastion, and UDP datagrams
 - **L7 Ingress & Middleware**: `ArcSwap<IngressTable>` with host/wildcard/path/method matching, weighted tiers, active health checks, rate limiting, header rewrites, CORS, and JWT checks
 - **L3 Private Routing & DNS**: Linux TUN / macOS `utun` (`sid=0`), `ClientIpAllocator`, longest-prefix IPv4/IPv6 CIDR routing, ICMP echo/TTL, split-DNS proxy, and Quick Tunnels (`--url`)
-- **Zero-Trust Security**: ML-KEM post-quantum TLS (aws-lc-rs, always enabled), rotatable mTLS, Argon2id auth, JWT policy engine (`policy.rs`), and multi-tenant isolation
+- **Zero-Trust Security**: ML-KEM post-quantum TLS (aws-lc-rs, when the installed provider supports it), rotatable mTLS, Argon2id auth, JWT policy engine (`policy.rs`), and multi-tenant isolation
 - **Resilience & Operations**: Dynamic HA `ConnTracker`, `CircuitBreaker`, `StreamLimiter` backpressure, Prometheus metrics, and Kubernetes `Ingress` sync (`opentun-k8s`)
 - **Control Plane**: Separate `opentun-control` binary owns the Admin Control API (`/admin/tunnels`, `/drain`, `/cordon`, `/audit`), tenant/token authority, OIDC/RBAC/ACME, centralized `AuditLog`, and K8s sync; thin `opentun-edge` keeps only `/healthz`, `/readyz`, and `/metrics`
 

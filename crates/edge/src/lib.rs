@@ -1,4 +1,8 @@
 #![allow(deprecated, clippy::while_let_loop)]
+#![cfg_attr(
+    not(feature = "dev-tls"),
+    allow(dead_code, unused_imports, unused_mut, unused_variables)
+)]
 //! Thin data-plane edge for opentun: eyeball listener, router, proxies, policy enforcer, control-sync client.
 #[cfg(all(feature = "production", feature = "dev-tls", not(debug_assertions)))]
 compile_error!(

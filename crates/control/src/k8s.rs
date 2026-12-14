@@ -366,6 +366,7 @@ pub struct K8sController {
     config: K8sConfig,
     state: Arc<ControlState>,
     managed: Arc<Mutex<HashSet<String>>>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
     edge_client: Option<Arc<EdgePushClient>>,
 }
 
@@ -376,6 +377,7 @@ impl K8sController {
             config,
             state,
             managed: Arc::new(Mutex::new(HashSet::new())),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             edge_client,
         }
     }
@@ -459,6 +461,7 @@ impl K8sController {
 
     /// Perform a single sync pass. Returns number of host mappings applied.
     pub async fn sync_once(&self) -> anyhow::Result<usize> {
+        let _guard = self.sync_lock.lock().await;
         let client = self.build_client().await?;
         let ingresses = self.list_ingresses(&client).await?;
         let filtered: Vec<Ingress> = ingresses
@@ -493,6 +496,7 @@ impl K8sController {
 
     /// Sync from an explicit list of ingresses (offline/test friendly).
     pub async fn sync_ingresses(&self, ingresses: &[Ingress]) -> usize {
+        let _guard = self.sync_lock.lock().await;
         let filtered: Vec<Ingress> = ingresses
             .iter()
             .filter(|&i| ingress_class_matches(i, &self.config))

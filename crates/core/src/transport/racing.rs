@@ -526,5 +526,94 @@ mod sync_racing_tests {
     fn transport_as_str_and_display() {
         assert_eq!(Transport::Quic.as_str(), "quic");
         assert_eq!(Transport::Auto.to_string(), "auto");
+        assert_eq!(Transport::Http2.as_str(), "http2");
+        assert_eq!(Transport::Yamux.as_str(), "yamux");
+        assert_eq!(Transport::Ws.as_str(), "ws");
+    }
+
+    #[test]
+    fn transport_from_str_and_scheme_helpers() {
+        use std::str::FromStr;
+        assert_eq!(Transport::from_str("QUIC").unwrap(), Transport::Quic);
+        assert_eq!(Transport::from_str("h2").unwrap(), Transport::Http2);
+        assert_eq!(Transport::from_str("tls").unwrap(), Transport::Yamux);
+        assert_eq!(Transport::from_str("wss").unwrap(), Transport::Ws);
+        assert_eq!(Transport::from_str("auto").unwrap(), Transport::Auto);
+        assert!(Transport::from_str("invalid").is_err());
+
+        assert_eq!(parse_transport("").unwrap(), Transport::Quic);
+        assert_eq!(
+            parse_transport_scheme("h2://edge").unwrap(),
+            Transport::Http2
+        );
+        assert_eq!(
+            parse_transport_kind("yamux://edge").unwrap(),
+            Transport::Yamux
+        );
+        assert_eq!(parse_scheme("wss://edge").unwrap(), Transport::Ws);
+        assert_eq!(scheme_transport("auto://edge").unwrap(), Transport::Auto);
+        assert_eq!(
+            transport_from_scheme("quic://edge").unwrap(),
+            Transport::Quic
+        );
+        assert_eq!(transport_from_url("tls://edge").unwrap(), Transport::Yamux);
+
+        assert_eq!(
+            default_transport_order(),
+            vec![Transport::Quic, Transport::Http2, Transport::Yamux]
+        );
+        assert_eq!(default_transport_chain(), default_transport_order());
+        assert_eq!(default_fallback_order(), default_transport_order());
+
+        assert_eq!(transport_preference("h2://x"), vec![Transport::Http2]);
+        assert_eq!(transport_candidates("tls://x"), vec![Transport::Yamux]);
+        assert_eq!(fallback_chain("wss://x"), vec![Transport::Ws]);
+        assert_eq!(racing_order("quic://x"), vec![Transport::Quic]);
+        assert_eq!(race_order("unknown"), vec![Transport::Quic]);
+        assert_eq!(transport_sequence("auto://x"), default_transport_order());
+        assert_eq!(transport_plan("auto://x"), default_transport_order());
+        assert_eq!(transport_scheme_list("ws://x"), vec!["ws"]);
+        assert_eq!(racing_schemes("tls://x"), vec!["yamux"]);
+        assert_eq!(parse_transport_strings("h2://x"), vec!["http2"]);
+        assert_eq!(fallback_transport_strings("quic://x"), vec!["quic"]);
+
+        assert!(is_fallback_scheme("tls://x"));
+        assert!(is_fallback_scheme("h2://x"));
+        assert!(is_racing_scheme("quic"));
+        assert!(is_racing_scheme("quic://x"));
+        assert!(!is_racing_scheme(""));
+    }
+
+    #[tokio::test]
+    async fn race_reports_first_candidate_error_and_aliases_work() {
+        let err = race_futures([Transport::Quic, Transport::Http2], |t| async move {
+            if t == Transport::Quic {
+                Err::<(), _>("first-err")
+            } else {
+                Err::<(), _>("second-err")
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err, "first-err");
+
+        assert_eq!(
+            dial_with_fallback([Transport::Quic], |_| async { Ok::<_, &str>(1) })
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            race_transports([Transport::Http2], |_| async { Ok::<_, &str>(2) })
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            first_ok([Transport::Ws], |_| async { Ok::<_, &str>(3) })
+                .await
+                .unwrap(),
+            3
+        );
     }
 }

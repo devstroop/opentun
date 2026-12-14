@@ -407,8 +407,10 @@ mod tests {
     fn parse_algorithms_defaults_and_errors() {
         let cfg = JwtConfig::default();
         assert_eq!(parse_algorithms(&cfg).unwrap(), vec![Algorithm::HS256]);
-        let mut bad = JwtConfig::default();
-        bad.algorithms = vec!["NOPE".into()];
+        let bad = JwtConfig {
+            algorithms: vec!["NOPE".into()],
+            ..Default::default()
+        };
         assert!(parse_algorithms(&bad).is_err());
     }
 

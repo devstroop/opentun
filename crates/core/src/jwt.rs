@@ -402,4 +402,82 @@ mod tests {
         assert!(jp.evaluate(&token));
         assert!(!jp.evaluate("bad"));
     }
+
+    #[test]
+    fn parse_algorithms_defaults_and_errors() {
+        let cfg = JwtConfig::default();
+        assert_eq!(parse_algorithms(&cfg).unwrap(), vec![Algorithm::HS256]);
+        let mut bad = JwtConfig::default();
+        bad.algorithms = vec!["NOPE".into()];
+        assert!(parse_algorithms(&bad).is_err());
+    }
+
+    #[test]
+    fn verify_jwt_missing_key_errors() {
+        let cfg = JwtConfig::default();
+        let err = verify_jwt("a.b.c", &cfg).unwrap_err();
+        assert!(matches!(err, JwtError::Invalid(_)));
+    }
+
+    #[test]
+    fn verify_jwt_mix_algorithms_errors() {
+        let cfg = JwtConfig {
+            secret: Some("s".into()),
+            algorithms: vec!["HS256".into(), "RS256".into()],
+            public_key_pem: Some("pem".into()),
+            ..Default::default()
+        };
+        let err = verify_jwt("a.b.c", &cfg).unwrap_err();
+        assert!(matches!(err, JwtError::Invalid(_)));
+    }
+
+    #[test]
+    fn jwt_policy_constructors() {
+        let cfg = JwtConfig::default();
+        let p1 = JwtPolicy::new(cfg.clone());
+        let p2 = JwtPolicy::from_config(cfg.clone());
+        let p3 = JwtPolicy::with_config(cfg.clone());
+        let p4 = JwtPolicy::from_issuer_audience_secret(
+            Some("iss".into()),
+            Some("aud".into()),
+            Some("s".into()),
+        );
+        assert_eq!(p1.config.issuer, None);
+        assert_eq!(p2.config.issuer, None);
+        assert_eq!(p3.config.issuer, None);
+        assert_eq!(p4.config.issuer.as_deref(), Some("iss"));
+        assert_eq!(p4.config.audience.as_deref(), Some("aud"));
+        assert_eq!(p4.config.secret.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn validate_jwt_alias() {
+        let cfg = JwtConfig::default();
+        assert!(validate_jwt("bad", &cfg).is_err());
+    }
+
+    #[test]
+    fn decode_jwt_unverified_works() {
+        let claims = serde_json::json!({"sub":"u","exp": 4102444800u64});
+        let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        let key = jsonwebtoken::EncodingKey::from_secret(b"secret").unwrap();
+        let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        let out = decode_jwt_unverified(&token).unwrap();
+        assert_eq!(out.sub.as_deref(), Some("u"));
+    }
+
+    #[test]
+    fn jwt_config_builders() {
+        let cfg = JwtConfig::new()
+            .with_issuer("iss")
+            .with_audience("aud")
+            .with_secret("s")
+            .with_hmac_secret("h")
+            .with_public_key_pem("pem");
+        assert_eq!(cfg.issuer.as_deref(), Some("iss"));
+        assert_eq!(cfg.audience.as_deref(), Some("aud"));
+        assert_eq!(cfg.secret.as_deref(), Some("s"));
+        assert_eq!(cfg.hmac_secret.as_deref(), Some("h"));
+        assert_eq!(cfg.public_key_pem.as_deref(), Some("pem"));
+    }
 }

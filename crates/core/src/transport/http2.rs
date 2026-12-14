@@ -216,7 +216,10 @@ impl Http2Transport {
                             }
                         } else {
                             let _ = respond.send_response(
-                                Response::builder().status(405).body(()).unwrap(),
+                                Response::builder()
+                                    .status(405)
+                                    .body(())
+                                    .expect("static 405 response is infallible"),
                                 true,
                             );
                         }

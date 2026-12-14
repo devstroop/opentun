@@ -150,7 +150,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
     // QUIC endpoint
     use quinn::crypto::rustls::QuicServerConfig;
     let server_config = dev_server_config();
-    let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone()).unwrap();
+    let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone())?;
     let server_config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
     let endpoint = quinn::Endpoint::server(server_config, listen)?;
     info!(%listen, "edge listening (QUIC)");

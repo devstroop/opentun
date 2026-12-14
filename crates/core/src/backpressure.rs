@@ -194,21 +194,44 @@ impl FlowController {
                 "request size exceeds limit".into(),
             ));
         }
-        let _ = self
+        let permit = self
             .sem
             .acquire_many(n as u32)
             .await
             .map_err(|_| crate::error::CoreError::Closed)?;
+        permit.forget();
         self.window.fetch_add(n, Ordering::Relaxed);
         Ok(())
     }
     pub fn release(&self, n: usize) {
-        self.sem.add_permits(n);
-        self.window
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
-                Some(w.saturating_sub(n))
-            })
-            .ok();
+        if n == 0 {
+            return;
+        }
+        // Use a CAS loop to ensure the window is always updated and permits
+        // are returned even under contention. try_update fails silently on
+        // contention, which would leak permits permanently.
+        loop {
+            let current = self.window.load(Ordering::Relaxed);
+            let new_val = current.saturating_sub(n);
+            match self.window.compare_exchange(
+                current,
+                new_val,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(prev) => {
+                    let released = n.min(prev);
+                    if released > 0 {
+                        self.sem.add_permits(released);
+                    }
+                    break;
+                }
+                Err(_) => {
+                    // Contention - retry the update
+                    continue;
+                }
+            }
+        }
     }
     pub fn in_flight(&self) -> usize {
         self.window.load(Ordering::Relaxed)
@@ -248,11 +271,21 @@ impl StreamLimiter {
         }
     }
     pub fn release(&self) {
-        self.current
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .ok();
+        // Use a CAS loop to ensure the counter is always decremented even
+        // under contention. try_update fails silently on contention.
+        loop {
+            let current = self.current.load(Ordering::Relaxed);
+            let new_val = current.saturating_sub(1);
+            match self.current.compare_exchange(
+                current,
+                new_val,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(_) => continue,
+            }
+        }
     }
     pub fn current(&self) -> usize {
         self.current.load(Ordering::Relaxed)
@@ -403,5 +436,70 @@ mod tests {
         let (tx, mut rx) = bounded_channel::<i32>(2);
         tx.try_send(1).unwrap();
         assert_eq!(rx.try_recv().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_metadata_drop_newest_and_split() {
+        let mut q = BoundedQueue::new(0, DropPolicy::DropNewest);
+        assert_eq!(q.capacity(), 1);
+        assert_eq!(q.policy(), DropPolicy::DropNewest);
+        assert!(q.push(10).await.is_ok());
+        assert_eq!(q.push(20).await, Err(20));
+        assert_eq!(q.len(), 1);
+
+        let sender = q.sender();
+        assert!(sender.try_send(30).is_err());
+        assert_eq!(q.pop().await, Some(10));
+
+        let (tx, mut rx) = q.split();
+        assert!(tx.try_send(42).is_ok());
+        assert_eq!(rx.recv().await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_drop_oldest_keeps_len_accurate() {
+        let mut q = BoundedQueue::new(1, DropPolicy::DropOldest);
+        assert!(q.push(1).await.is_ok());
+        assert!(q.push(2).await.is_ok());
+        assert!(q.push(3).await.is_ok());
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.try_pop(), Some(3));
+        assert_eq!(q.len(), 0);
+        assert!(q.is_empty());
+
+        let (tx, rx) = bounded_channel_with_policy::<i32>(0, DropPolicy::Reject);
+        drop(rx);
+        assert_eq!(tx.try_send(99).unwrap_err().into_inner(), 99);
+    }
+
+    #[tokio::test]
+    async fn flow_controller_clamps_and_waits_for_permits() {
+        let fc = Arc::new(FlowController::new(0));
+        assert_eq!(fc.capacity(), 1);
+        assert!(fc.acquire(1).await.is_ok());
+        assert_eq!(fc.in_flight(), 1);
+
+        let fc_clone = fc.clone();
+        let waiter = tokio::spawn(async move { fc_clone.acquire(1).await });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        assert!(!waiter.is_finished());
+
+        fc.release(1);
+        assert!(waiter.await.unwrap().is_ok());
+        assert_eq!(fc.in_flight(), 1);
+        fc.release(5);
+        assert_eq!(fc.in_flight(), 0);
+    }
+
+    #[test]
+    fn stream_limiter_clamps_zero_and_saturates_release() {
+        let sl = StreamLimiter::new(0);
+        assert_eq!(sl.max(), 1);
+        sl.release();
+        assert_eq!(sl.current(), 0);
+        assert!(sl.try_acquire());
+        assert_eq!(sl.current(), 1);
+        sl.release();
+        assert_eq!(sl.current(), 0);
     }
 }

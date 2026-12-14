@@ -13,6 +13,10 @@ pub fn validate_hostname(host: &str) -> Result<(), ProtoError> {
     if host.is_empty() {
         return Err(ProtoError::InvalidHostname("empty hostname".into()));
     }
+    // Explicitly reject "*." - wildcard with empty suffix
+    if host == "*." {
+        return Err(ProtoError::InvalidHostname("empty wildcard suffix".into()));
+    }
     if host.len() > MAX_HOSTNAME_LEN + 2 {
         // allow a little slack for wildcard prefix
         return Err(ProtoError::InvalidHostname("hostname too long".into()));
@@ -598,5 +602,423 @@ mod tests {
             target_port: 0,
         };
         assert!(t3.validate().is_err());
+    }
+
+    #[test]
+    fn hostname_and_alias_edge_cases() {
+        assert!(validate_host("192.0.2.1").is_ok());
+        assert!(validate_host("[2001:db8::1]").is_ok());
+        assert!(check_hostname("sub.example.com.").is_ok());
+        assert!(validate_hostname(&"a".repeat(MAX_HOSTNAME_LEN + 3)).is_err());
+        assert!(validate_hostname("*.").is_err());
+        assert!(validate_hostname(&format!("{}.com", "a".repeat(MAX_LABEL_LEN + 1))).is_err());
+        assert!(validate_hostname("bad-.com").is_err());
+        assert!(validate_hostname("bad_char.com").is_err());
+    }
+
+    #[test]
+    fn path_frame_and_header_validation() {
+        assert!(validate_uri("/ok/path").is_ok());
+        assert!(check_path("/ok").is_ok());
+        assert!(is_valid_uri("/ok"));
+        assert!(validate_path(&"a".repeat(MAX_PATH_LEN + 1)).is_err());
+        assert!(validate_path("/bad\x7fpath").is_err());
+
+        assert!(check_frame_size(128).is_ok());
+        assert!(check_frame_size(crate::MAX_FRAME_SIZE + 1).is_err());
+
+        assert!(validate_header_name("content-type").is_ok());
+        assert!(validate_header_name("").is_err());
+        assert!(validate_header_name(&"x".repeat(MAX_HEADER_NAME_LEN + 1)).is_err());
+        assert!(validate_header_name("bad:name").is_err());
+        assert!(validate_header_name("bad name").is_err());
+        assert!(validate_header_name("bad\tname").is_err());
+        assert!(validate_header_name("bad\x7fname").is_err());
+    }
+
+    #[test]
+    fn validate_control_and_auth_messages() {
+        let mut env = crate::Envelope::new(crate::MessageKind::Heartbeat, vec![]);
+        env.version = 0;
+        assert!(env.validate().is_err());
+        env.version = crate::PROTOCOL_VERSION;
+        env.payload = vec![0u8; crate::MAX_FRAME_SIZE + 1];
+        assert!(env.validate().is_err());
+
+        let auth = crate::TunnelAuth {
+            account_tag: "acct".into(),
+            tunnel_secret: vec![1],
+        };
+        assert!(auth.validate().is_ok());
+        assert!(crate::TunnelAuth {
+            account_tag: String::new(),
+            tunnel_secret: vec![],
+        }
+        .validate()
+        .is_err());
+        assert!(crate::TunnelAuth {
+            account_tag: "a".repeat(257),
+            tunnel_secret: vec![],
+        }
+        .validate()
+        .is_err());
+
+        let ok_err = crate::ProtoErrorPayload {
+            code: 1,
+            message: "ok".into(),
+            retryable: false,
+        };
+        assert!(ok_err.validate().is_ok());
+        assert!(crate::ProtoErrorPayload {
+            code: 1,
+            message: "e".repeat(4097),
+            retryable: true,
+        }
+        .validate()
+        .is_err());
+
+        let mut reg = crate::RegisterConnection {
+            auth: auth.clone(),
+            tunnel_id: [1u8; 16],
+            conn_index: 0,
+            config_hash: 0,
+            options: crate::ConnectionOptions {
+                client_version: "1".into(),
+                os_arch: "linux/amd64".into(),
+                replace_existing: false,
+                compression_quality: 0,
+                num_previous_attempts: 0,
+            },
+            capabilities: 0,
+            min_protocol_version: crate::PROTOCOL_VERSION,
+        };
+        assert!(reg.validate().is_ok());
+        reg.min_protocol_version = 0;
+        assert!(reg.validate().is_err());
+        reg.min_protocol_version = crate::PROTOCOL_VERSION + 1;
+        assert!(reg.validate().is_err());
+
+        let mut reg_resp = crate::RegisterConnectionResponse {
+            conn_uuid: [2u8; 16],
+            location: "iad".into(),
+            remotely_managed: false,
+            sync_config: false,
+            capabilities: 0,
+            min_protocol_version: crate::PROTOCOL_VERSION,
+        };
+        assert!(reg_resp.validate().is_ok());
+        reg_resp.min_protocol_version = 0;
+        assert!(reg_resp.validate().is_err());
+    }
+
+    #[test]
+    fn validate_http_client_and_l3_messages() {
+        let dgram_ok = crate::RegisterDatagramSession {
+            session_id: 1,
+            dst_ip: vec![127, 0, 0, 1],
+            dst_port: 53,
+            close_after_idle_ms: 0,
+        };
+        assert!(dgram_ok.validate().is_ok());
+        assert!(crate::RegisterDatagramSession {
+            session_id: 1,
+            dst_ip: vec![0u8; 16],
+            dst_port: 53,
+            close_after_idle_ms: 10,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::RegisterDatagramSession {
+            session_id: 1,
+            dst_ip: vec![1, 2, 3],
+            dst_port: 53,
+            close_after_idle_ms: 10,
+        }
+        .validate()
+        .is_err());
+        assert!(crate::RegisterDatagramSession {
+            session_id: 1,
+            dst_ip: vec![127, 0, 0, 1],
+            dst_port: 53,
+            close_after_idle_ms: -1,
+        }
+        .validate()
+        .is_err());
+
+        let req = crate::HttpRequestHead {
+            method: "GET".into(),
+            uri: "/".into(),
+            headers: vec![("host".into(), b"example.com".to_vec())],
+            has_body: false,
+            content_length: None,
+        };
+        assert!(req.validate().is_ok());
+        assert!(crate::HttpRequestHead {
+            method: String::new(),
+            ..req.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(crate::HttpRequestHead {
+            headers: vec![("bad:hdr".into(), vec![])],
+            ..req.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(crate::HttpRequestHead {
+            headers: vec![("x-big".into(), vec![0u8; crate::MAX_FRAME_SIZE + 1])],
+            ..req
+        }
+        .validate()
+        .is_err());
+
+        let resp = crate::HttpResponseHead {
+            status: 200,
+            headers: vec![("content-type".into(), b"text/plain".to_vec())],
+            has_body: true,
+        };
+        assert!(resp.validate().is_ok());
+        assert!(crate::HttpResponseHead {
+            status: 99,
+            ..resp.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(crate::HttpResponseHead {
+            status: 600,
+            ..resp.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(crate::HttpResponseHead {
+            headers: vec![("x-big".into(), vec![0u8; crate::MAX_FRAME_SIZE + 1])],
+            ..resp
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::BodyChunk { bytes: vec![1, 2] }.validate().is_ok());
+        assert!(crate::BodyChunk {
+            bytes: vec![0u8; crate::MAX_FRAME_SIZE + 1],
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::BodyEnd {
+            trailers: vec![("x-trailer".into(), b"ok".to_vec())],
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::BodyEnd {
+            trailers: vec![("bad trailer".into(), vec![])],
+        }
+        .validate()
+        .is_err());
+        assert!(crate::BodyEnd {
+            trailers: vec![("x-big".into(), vec![0u8; crate::MAX_FRAME_SIZE + 1])],
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::ClientOpen {
+            service_token: "tok".into(),
+            target: "127.0.0.1:80".into(),
+            udp: false,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::ClientOpen {
+            service_token: String::new(),
+            target: "127.0.0.1:80".into(),
+            udp: false,
+        }
+        .validate()
+        .is_err());
+        assert!(crate::ClientOpen {
+            service_token: "tok".into(),
+            target: String::new(),
+            udp: false,
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::UnregisterConnection {
+            conn_uuid: [0u8; 16],
+            reason: "shutdown".into(),
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::UnregisterConnection {
+            conn_uuid: [0u8; 16],
+            reason: "r".repeat(1025),
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::UpdateConfiguration {
+            version: 1,
+            config: vec![1, 2],
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::SendLocalConfiguration {
+            config_hash: 1,
+            routes: vec![1, 2],
+        }
+        .validate()
+        .is_ok());
+
+        assert!(crate::L3Register {
+            client_ip: vec![10, 0, 0, 2],
+            prefix_len: 24,
+            mtu: 1400,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::L3Register {
+            client_ip: vec![0u8; 16],
+            prefix_len: 128,
+            mtu: 576,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::L3Register {
+            client_ip: vec![1, 2],
+            prefix_len: 24,
+            mtu: 1400,
+        }
+        .validate()
+        .is_err());
+        assert!(crate::L3Register {
+            client_ip: vec![10, 0, 0, 2],
+            prefix_len: 33,
+            mtu: 1400,
+        }
+        .validate()
+        .is_err());
+        assert!(crate::L3Register {
+            client_ip: vec![10, 0, 0, 2],
+            prefix_len: 24,
+            mtu: 575,
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::L3Packet {
+            bytes: vec![0u8; 100],
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::L3Packet {
+            bytes: vec![0u8; 65536],
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn validate_ack_and_response_error_lengths() {
+        let too_long = Some("e".repeat(1025));
+        assert!(crate::UpdateConfigurationResponse {
+            latest_applied_version: 1,
+            err: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::UpdateConfigurationResponse {
+            latest_applied_version: 1,
+            err: too_long.clone(),
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::TcpAck {
+            ok: true,
+            error: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::TcpAck {
+            ok: false,
+            error: too_long.clone(),
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::ClientOpenAck {
+            ok: true,
+            error: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::ClientOpenAck {
+            ok: false,
+            error: too_long.clone(),
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::RegisterDatagramSessionResponse {
+            ok: true,
+            error: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::RegisterDatagramSessionResponse {
+            ok: false,
+            error: too_long.clone(),
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::UnregisterDatagramSessionResponse {
+            ok: true,
+            error: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::UnregisterDatagramSessionResponse {
+            ok: false,
+            error: too_long.clone(),
+        }
+        .validate()
+        .is_err());
+
+        assert!(crate::L3RegisterAck {
+            ok: true,
+            assigned_ip: vec![10, 0, 0, 2],
+            gateway_ip: vec![10, 0, 0, 1],
+            prefix_len: 24,
+            error: None,
+        }
+        .validate()
+        .is_ok());
+        assert!(crate::L3RegisterAck {
+            ok: false,
+            assigned_ip: vec![1, 2],
+            gateway_ip: vec![],
+            prefix_len: 0,
+            error: None,
+        }
+        .validate()
+        .is_err());
+        assert!(crate::L3RegisterAck {
+            ok: false,
+            assigned_ip: vec![],
+            gateway_ip: vec![1, 2, 3],
+            prefix_len: 0,
+            error: None,
+        }
+        .validate()
+        .is_err());
+        assert!(crate::L3RegisterAck {
+            ok: false,
+            assigned_ip: vec![],
+            gateway_ip: vec![],
+            prefix_len: 0,
+            error: too_long,
+        }
+        .validate()
+        .is_err());
     }
 }

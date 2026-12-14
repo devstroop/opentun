@@ -97,7 +97,7 @@ pub async fn run(edge: SocketAddr) -> Result<()> {
                     address: std::env::var("OPENTUN_L3_IP")
                         .ok()
                         .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(|| "10.0.0.1".parse().unwrap()),
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1))),
                     prefix_len: 24,
                     mtu: 1500,
                     enabled: true,
@@ -273,7 +273,7 @@ pub async fn run(edge: SocketAddr) -> Result<()> {
 async fn connect(edge: SocketAddr) -> Result<Connection> {
     use quinn::crypto::rustls::QuicClientConfig;
     let client_config = dev_client_config();
-    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone()).unwrap();
+    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone())?;
     let client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     endpoint.set_default_client_config(client_config);

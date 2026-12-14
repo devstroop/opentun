@@ -1898,4 +1898,211 @@ mod tests {
         );
         srv.abort();
     }
+
+    struct MockUnifiedRegistry {
+        tunnels: std::sync::Mutex<HashSet<String>>,
+        drained: std::sync::Mutex<HashSet<String>>,
+    }
+
+    impl UnifiedEdgeRegistry for MockUnifiedRegistry {
+        fn lookup_connection(&self, _tunnel_id: [u8; 16]) -> Option<(String, String, String)> {
+            Some(("acct-u".into(), "tenant-u".into(), "10.0.0.5:443".into()))
+        }
+        fn len(&self) -> usize {
+            self.tunnels.lock().unwrap().len()
+        }
+        fn contains_tunnel(&self, tunnel_id_hex: &str) -> bool {
+            self.tunnels
+                .lock()
+                .unwrap()
+                .contains(&tunnel_id_hex.to_ascii_lowercase())
+        }
+        fn drain_tunnel(&self, tunnel_id: &str) -> bool {
+            self.drained
+                .lock()
+                .unwrap()
+                .insert(tunnel_id.to_ascii_lowercase())
+        }
+        fn undrain_tunnel(&self, tunnel_id: &str) -> bool {
+            self.drained
+                .lock()
+                .unwrap()
+                .remove(&tunnel_id.to_ascii_lowercase())
+        }
+    }
+
+    #[test]
+    fn registry_lifecycle_tenants_local_configs_and_unified_fallback() {
+        let tid = [0x12; 16];
+        let tid_hex = hex_encode(&tid);
+        let mut reg = Registry::new();
+
+        let conn = ConnectionInfo {
+            conn_uuid: "c1".into(),
+            tunnel_id: tid_hex.clone(),
+            account_tag: "acct-tag".into(),
+            tenant_id: String::new(),
+            tenant: "t-fallback".into(),
+            account_id: String::new(),
+            account: String::new(),
+            remote: "127.0.0.1:5000".into(),
+        };
+        reg.register_connection(tid, conn.clone());
+        reg.add_connection(tid, conn.clone());
+        reg.add(tid, conn.clone());
+        reg.insert(tid, conn);
+        assert_eq!(reg.connection_count(), 4);
+        assert_eq!(reg.tenants(), vec!["t-fallback"]);
+        assert_eq!(reg.list_tenants().len(), 1);
+        assert_eq!(reg.usage_by_tenant().len(), 1);
+        assert_eq!(reg.tenant_connection_count("t-fallback"), 4);
+
+        reg.unregister_connection(tid, "c1");
+        assert_eq!(reg.connection_count(), 0);
+        reg.unregister_tunnel(tid);
+
+        let lcfg = opentun_proto::SendLocalConfiguration {
+            config_hash: 1,
+            routes: b"{}".to_vec(),
+        };
+        reg.store_local_configuration(tid, lcfg);
+        assert!(reg.local_configuration(tid).is_some());
+        assert_eq!(reg.local_configurations().len(), 1);
+        reg.remove_local_configuration(tid);
+        assert!(reg.local_configuration(tid).is_none());
+
+        let mut set = HashSet::new();
+        set.insert(tid_hex.clone());
+        let mock = Arc::new(MockUnifiedRegistry {
+            tunnels: std::sync::Mutex::new(set),
+            drained: std::sync::Mutex::new(HashSet::new()),
+        });
+        reg.edge_registry = Some(mock);
+        assert_eq!(reg.connection_count(), 1);
+        assert!(reg.drain_tunnel(&tid_hex));
+        assert!(reg.is_tunnel_draining(&tid_hex));
+        assert_eq!(reg.draining_tunnels(), vec![tid_hex.clone()]);
+        assert!(reg.undrain_tunnel(&tid_hex));
+        assert!(!reg.is_tunnel_draining(&tid_hex));
+        assert!(!reg.drain_tunnel("00000000000000000000000000000000"));
+    }
+
+    #[tokio::test]
+    async fn admin_hostname_mappings_ready_503_local_cfg_and_bundle_aliases() {
+        let registry = Registry::new();
+        let tid = [0xcd; 16];
+        let tid_hex = hex_encode(&tid);
+        registry.store_local_configuration(
+            tid,
+            opentun_proto::SendLocalConfiguration {
+                config_hash: 2,
+                routes: b"{\"ok\":true}".to_vec(),
+            },
+        );
+        let edge_state = Arc::new(ControlState::default());
+        let state = Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: Some(edge_state.clone()),
+        });
+
+        assert!(diagnostic_bundle_build(&state).get("status").is_some());
+        assert!(generate_diagnostic_bundle(&state).get("status").is_some());
+        assert!(make_diagnostic_bundle(&state).get("status").is_some());
+        assert!(create_diagnostic_bundle(&state).get("status").is_some());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let resp = send_http(
+            addr,
+            "GET /admin/local-configuration?token=secret-tok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(resp.contains(&tid_hex), "resp={resp}");
+
+        let resp = send_http(
+            addr,
+            "POST /admin/tunnels/00000000000000000000000000000000/drain HTTP/1.1\r\nHost: localhost\r\nx-admin-token: secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "resp={resp}");
+
+        let body = format!(
+            r#"{{"replace":true,"mappings":[{{"host":"a.local","tunnel_id":"{tid_hex}"}}],"hosts":{{"b.local":"{tid_hex}"}}}}"#
+        );
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert_eq!(
+            edge_state.hostname_to_tunnel.get("a.local").map(|v| *v),
+            Some(tid)
+        );
+        assert_eq!(
+            edge_state.hostname_to_tunnel.get("b.local").map(|v| *v),
+            Some(tid)
+        );
+
+        let rm_body = r#"{"remove":["a.local"]}"#;
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                rm_body.len(),
+                rm_body
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(edge_state.hostname_to_tunnel.get("a.local").is_none());
+
+        registry.set_cordoned(true);
+        let resp = send_http(
+            addr,
+            "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 503"), "resp={resp}");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn serve_admin_with_shutdown_starts_and_exits_cleanly() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let cfg = AdminConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            admin_token: Some("tok".into()),
+        };
+        let t2 = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            t2.cancel();
+        });
+        let res = serve_admin_with_shutdown(cfg, Registry::new(), token).await;
+        assert!(res.is_ok());
+    }
 }

@@ -121,5 +121,40 @@ mod tests {
         assert_eq!(cb.state(), CircuitState::Open);
         cb.reset();
         assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(cb.failures(), 0);
+        assert_eq!(cb.successes(), 0);
+    }
+
+    #[test]
+    fn getters_clamp_zero_threshold_and_half_open_failure_reopens() {
+        let cb = CircuitBreaker::new(0, Duration::from_millis(10));
+        assert_eq!(cb.failure_threshold(), 1);
+        assert_eq!(cb.reset_timeout(), Duration::from_millis(10));
+
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(!cb.allow_request());
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(cb.allow_request());
+
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(!cb.allow_request());
+    }
+
+    #[test]
+    fn success_in_closed_resets_failure_count() {
+        let cb = CircuitBreaker::new(3, Duration::from_secs(5));
+        cb.record_failure();
+        cb.record_failure();
+        assert_eq!(cb.failures(), 2);
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        cb.record_success();
+        assert_eq!(cb.failures(), 0);
+        assert_eq!(cb.successes(), 1);
+        assert_eq!(cb.state(), CircuitState::Closed);
     }
 }

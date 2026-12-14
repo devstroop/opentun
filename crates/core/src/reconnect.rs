@@ -140,4 +140,35 @@ mod tests {
         let d = b.next_backoff();
         assert!(d <= Duration::from_millis(2));
     }
+
+    #[test]
+    fn backoff_clamps_factor_jitter_and_caps_at_max() {
+        let mut b = Backoff::new(Duration::from_millis(10), Duration::from_millis(25))
+            .with_factor(0.5)
+            .with_jitter(-1.0);
+        assert_eq!(b.factor, 1.0);
+        assert_eq!(b.jitter, 0.0);
+        assert_eq!(b.next_backoff(), Duration::from_millis(10));
+
+        let mut exp = Backoff::new(Duration::from_millis(10), Duration::from_millis(25))
+            .with_factor(2.0)
+            .with_jitter(2.0);
+        assert_eq!(exp.jitter, 1.0);
+        let _ = exp.next_backoff();
+        let _ = exp.next_backoff();
+        let d3 = exp.next_backoff();
+        assert!(d3 <= Duration::from_millis(25));
+        assert_eq!(exp.attempts(), 3);
+    }
+
+    #[test]
+    fn jitter_variants_clamp_fractions() {
+        let d = Duration::from_secs(10);
+        let j = jitter(d, 0.0);
+        assert_eq!(j, d);
+        assert_eq!(full_jitter(d, -0.5), Duration::ZERO);
+        assert_eq!(full_jitter(d, 2.0), d);
+        assert_eq!(equal_jitter(d, -1.0), Duration::from_secs(5));
+        assert_eq!(equal_jitter(d, 3.0), d);
+    }
 }

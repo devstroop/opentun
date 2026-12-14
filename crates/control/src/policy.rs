@@ -51,7 +51,6 @@ pub trait PolicyHook: Send + Sync {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[allow(unreachable_patterns)]
 pub struct RbacRule {
     // Host matching
     #[serde(default)]
@@ -281,23 +280,19 @@ impl RbacRule {
 
     pub fn evaluate(&self, claims: Option<&JwtClaims>) -> PolicyDecision {
         // anonymous
-        if claims.is_none() {
-            if self.is_anonymous_allowed() {
-                // still enforce email/role? anonymous has none
-                if self.all_roles().is_empty()
-                    && self.all_groups().is_empty()
-                    && self.all_emails().is_empty()
-                    && self.all_users().is_empty()
-                    && self.claim_rules.is_empty()
-                    && self.required_claims.is_empty()
-                {
-                    return PolicyDecision::allow();
-                }
-                return PolicyDecision::deny("authentication required");
+        let Some(c) = claims else {
+            if self.is_anonymous_allowed()
+                && self.all_roles().is_empty()
+                && self.all_groups().is_empty()
+                && self.all_emails().is_empty()
+                && self.all_users().is_empty()
+                && self.claim_rules.is_empty()
+                && self.required_claims.is_empty()
+            {
+                return PolicyDecision::allow();
             }
             return PolicyDecision::deny("authentication required");
-        }
-        let c = claims.unwrap();
+        };
 
         // roles check
         let roles = Self::claim_strings(c, "roles");
@@ -383,7 +378,6 @@ impl RbacRule {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[allow(unreachable_patterns)]
 pub struct OidcConfig {
     #[serde(default, alias = "issuer_url", alias = "issuer")]
     pub issuer: Option<String>,
@@ -453,7 +447,6 @@ pub type OidcProviderConfig = OidcConfig;
 pub type OidcClient = OidcConfig;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[allow(unreachable_patterns)]
 pub struct OidcDiscovery {
     #[serde(default, alias = "issuer")]
     pub issuer: String,
@@ -517,7 +510,6 @@ pub type OidcProvider = OidcDiscovery;
 pub type DiscoveryDocument = OidcDiscovery;
 
 #[derive(Debug, Clone, Default)]
-#[allow(unreachable_patterns)]
 pub struct OidcAuthRequest {
     pub state: String,
     pub nonce: String,
@@ -543,7 +535,13 @@ pub fn issue_session_token(claims: &JwtClaims, secret: &str) -> String {
     let _jp = JwtPolicy::new(cfg);
     // encode
     let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-    let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap();
+    let key = match jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to create session token encoding key");
+            return String::new();
+        }
+    };
     let mut c = claims.clone();
     if c.exp.is_none() {
         c.exp = Some(
@@ -554,7 +552,13 @@ pub fn issue_session_token(claims: &JwtClaims, secret: &str) -> String {
                 + 3600,
         );
     }
-    jsonwebtoken::encode(&header, &c, &key).unwrap_or_default()
+    match jsonwebtoken::encode(&header, &c, &key) {
+        Ok(tok) => tok,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to encode session token");
+            String::new()
+        }
+    }
 }
 
 pub fn verify_session_cookie(token: &str, secret: &str) -> Result<JwtClaims, JwtError> {
@@ -1216,5 +1220,166 @@ mod tests {
         let res = OidcDiscovery::discover_url(&url).await;
         assert!(res.is_err());
         let _ = server.await;
+    }
+
+    #[test]
+    fn rbac_rule_matching_and_claim_evaluation() {
+        let mut rule = RbacRule::new();
+        rule.host_pattern = Some("*.example.com".into());
+        rule.path_prefix = Some("/api".into());
+        rule.required_role = Some("editor".into());
+        rule.allowed_users = vec!["alice".into()];
+        rule.required_claims.insert("tenant".into(), "acme".into());
+        rule.claim_rules
+            .insert("env".into(), vec!["prod".into(), "staging".into()]);
+
+        assert!(rule.matches("sub.example.com", "/api/v1"));
+        assert!(rule.matches("example.com", "/api"));
+        assert!(!rule.matches("other.org", "/api/v1"));
+        assert!(!rule.matches("sub.example.com", "/apiary"));
+
+        let mut extra = HashMap::new();
+        extra.insert("tenant".into(), serde_json::json!("acme"));
+        extra.insert("env".into(), serde_json::json!("prod"));
+        let claims = JwtClaims {
+            sub: Some("alice".into()),
+            roles: Some(serde_json::json!(["editor"])),
+            extra,
+            ..Default::default()
+        };
+        assert!(rule.evaluate(Some(&claims)).allow);
+
+        let mut wrong_env = claims.clone();
+        wrong_env
+            .extra
+            .insert("env".into(), serde_json::json!("dev"));
+        assert!(!rule.evaluate(Some(&wrong_env)).allow);
+
+        let mut wrong_tenant = claims.clone();
+        wrong_tenant.extra.remove("tenant");
+        assert!(!rule.evaluate(Some(&wrong_tenant)).allow);
+
+        let mut wrong_user = claims;
+        wrong_user.sub = Some("bob".into());
+        assert!(!rule.evaluate(Some(&wrong_user)).allow);
+    }
+
+    #[test]
+    fn oidc_config_discovery_and_session_cookie_helpers() {
+        let base = ["https:", "//idp.local"].concat();
+        let cfg = OidcConfig {
+            issuer: Some(format!("{base}/")),
+            scope: Some("openid groups".into()),
+            session_secret: Some("oidc-sec".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.scopes_list(), vec!["openid", "groups"]);
+        assert_eq!(
+            cfg.discovery_endpoint().as_deref(),
+            Some(format!("{base}/.well-known/openid-configuration").as_str())
+        );
+
+        let custom = OidcConfig {
+            scopes: vec!["custom".into()],
+            discovery_url: Some(format!("{base}/custom")),
+            ..Default::default()
+        };
+        assert_eq!(custom.scopes_list(), vec!["custom"]);
+        assert_eq!(
+            custom.discovery_endpoint().as_deref(),
+            Some(format!("{base}/custom").as_str())
+        );
+
+        let val = serde_json::json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/auth"),
+            "token_endpoint": format!("{base}/token")
+        });
+        let disc = OidcDiscovery::from_value(&val).unwrap();
+        assert_eq!(disc.token_endpoint, format!("{base}/token"));
+
+        let headers = vec![(
+            "Cookie".into(),
+            "other=1; opentun_session=tok123; custom_sess=abc".into(),
+        )];
+        assert_eq!(extract_session_cookie(&headers).as_deref(), Some("tok123"));
+        assert_eq!(
+            parse_session_cookie(&headers, "custom_sess").as_deref(),
+            Some("abc")
+        );
+        assert!(parse_session_cookie(&headers, "missing").is_none());
+    }
+
+    #[test]
+    fn policy_engine_snapshots_jwt_audit_and_hooks() {
+        let jwt_cfg = JwtConfig {
+            secret: Some("jwt-sec".into()),
+            algorithms: vec!["HS256".into()],
+            ..Default::default()
+        };
+        let audit = Arc::new(AuditLog::new(16));
+        let mut engine = PolicyEngine::with_jwt_config(jwt_cfg).with_audit_log(audit.clone());
+        engine.set_oidc_config(OidcConfig {
+            cookie_name: Some("custom_sess".into()),
+            session_secret: Some("sess-sec".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            engine.effective_session_secret().as_deref(),
+            Some("sess-sec")
+        );
+        assert!(engine.read_only());
+
+        let tok = create_session_cookie(
+            &JwtClaims {
+                sub: Some("alice".into()),
+                roles: Some(serde_json::json!("admin")),
+                exp: Some(4102444800),
+                ..Default::default()
+            },
+            "sess-sec",
+        );
+        engine.add_hook(Arc::new(RoleHook {
+            required_role: "admin".into(),
+        }));
+        engine.add_hook(Arc::new(AllowAllHook));
+        let ctx = PolicyContext {
+            host: "app.example.com".into(),
+            path: "/".into(),
+            headers: vec![("Cookie".into(), format!("custom_sess={tok}"))],
+            ..Default::default()
+        };
+        assert!(engine.evaluate(&ctx).allow);
+        assert!(!audit.list(None).is_empty());
+
+        let valid_rules = vec![RbacRule {
+            host: Some("only.example.com".into()),
+            allow_anonymous: true,
+            ..Default::default()
+        }];
+        let snap = opentun_proto::CompiledPolicy {
+            rules: serde_json::to_vec(&valid_rules).unwrap(),
+            ..Default::default()
+        };
+        assert!(engine.consume_snapshot(&snap));
+        assert_eq!(engine.rbac_rules.len(), 1);
+
+        let bad_snap = opentun_proto::CompiledPolicy {
+            rules: b"not-json".to_vec(),
+            ..Default::default()
+        };
+        assert!(!engine.consume_snapshot(&bad_snap));
+        assert_eq!(engine.rbac_rules.len(), 1);
+
+        let edge_snap = opentun_proto::EdgeSnapshot {
+            policy: bad_snap,
+            compiled_policy: snap,
+            ..Default::default()
+        };
+        assert!(engine.consume_edge_snapshot(&edge_snap));
+
+        let empty_edge = opentun_proto::EdgeSnapshot::default();
+        assert!(engine.consume_edge_snapshot(&empty_edge));
+        assert!(engine.rbac_rules.is_empty());
     }
 }

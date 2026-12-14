@@ -1009,15 +1009,16 @@ pub async fn run_origin(
             }
         };
         let client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
-        let mut endpoint = match quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()) {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::error!(%e, "create quic client endpoint");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-                continue;
-            }
-        };
+        let mut endpoint =
+            match quinn::Endpoint::client(std::net::SocketAddr::from(([0, 0, 0, 0], 0))) {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::error!(%e, "create quic client endpoint");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            };
         endpoint.set_default_client_config(client_config);
 
         let conn = match endpoint.connect(edge_addr, "localhost") {

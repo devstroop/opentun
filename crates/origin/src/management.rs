@@ -54,7 +54,7 @@ pub struct ManagementConfig {
 impl Default for ManagementConfig {
     fn default() -> Self {
         Self {
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             connector_id: uuid::Uuid::nil(),
             label: String::new(),
             service_ip: String::new(),

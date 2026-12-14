@@ -259,8 +259,8 @@ pub struct EdgeConfig {
 impl Default for EdgeConfig {
     fn default() -> Self {
         Self {
-            quic_listen: "127.0.0.1:0".parse().unwrap(),
-            eyeball_listen: "127.0.0.1:0".parse().unwrap(),
+            quic_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            eyeball_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             access_token: None,
             access_token_hash: None,
         }

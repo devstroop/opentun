@@ -1128,8 +1128,8 @@ impl EdgeState {
             .unwrap_or_else(|e| e.into_inner());
         // Idempotent: if this tunnel is already tracked, adjust tenant
         // ownership without double-counting.
-        if let Some(existing) = self.connection_tenants.get(&tunnel_id) {
-            let existing = existing.clone();
+        let existing = self.connection_tenants.get(&tunnel_id).map(|v| v.clone());
+        if let Some(existing) = existing {
             if existing == tenant {
                 let mut present = false;
                 if let Some(v) = self.tenant_connections.get(&tenant) {
@@ -1583,5 +1583,148 @@ impl EdgeState {
         key: &[u8],
     ) -> Result<(), opentun_core::ControlSyncError> {
         self.apply_control_snapshot(incoming, key)
+    }
+}
+
+#[cfg(test)]
+mod edge_state_and_registry_tests {
+    use super::*;
+    use opentun_control::admin::UnifiedEdgeRegistry;
+
+    #[tokio::test]
+    async fn tunnel_key_conversions_and_registry_lifecycle() {
+        let uuid = [0xab; 16];
+        let tk_bytes = TunnelKey::from(&uuid);
+        assert_eq!(tk_bytes.to_bytes(), Some(uuid));
+        let hex = tk_bytes.to_hex();
+        assert_eq!(hex.len(), 32);
+        assert_eq!(TunnelKey::from(hex.as_str()).to_bytes(), Some(uuid));
+        assert_eq!(TunnelKey::from(hex.clone()).to_bytes(), Some(uuid));
+        assert!(TunnelKey::from("short").to_bytes().is_none());
+
+        let reg = EdgeRegistry::new();
+        assert!(reg.is_empty());
+        let conn = ActiveConn::new_with_tenant(uuid, 0, "t1").with_capabilities(0b101);
+        assert_eq!(conn.capabilities(), 0b101);
+        reg.register_connection(conn);
+        assert_eq!(reg.connections_for_tenant("t1").len(), 1);
+        assert_eq!(reg.tenant_connection_count("t1"), 1);
+        assert_eq!(reg.tenants(), vec!["t1"]);
+        assert_eq!(reg.list_tenants(), vec!["t1"]);
+        assert!(reg.find(uuid).is_some());
+        assert_eq!(reg.list().len(), 1);
+        assert_eq!(reg.connections_vec().len(), 1);
+
+        reg.track_stream(uuid);
+        assert_eq!(reg.in_flight_streams_total(), 1);
+        assert_eq!(reg.total_in_flight(), 1);
+        assert!(!reg.drain(Duration::from_millis(100)).await);
+        reg.release_stream(uuid);
+        assert!(reg.drain(Duration::from_millis(100)).await);
+
+        assert!(reg.drain_tunnel(uuid));
+        assert!(reg.is_tunnel_draining(uuid));
+        assert_eq!(reg.draining(), vec![hex.clone()]);
+        assert!(reg.is_draining());
+        assert!(reg.undrain_tunnel(uuid));
+        assert!(!reg.is_draining());
+
+        assert!(!reg.set_cordoned(true));
+        assert!(reg.is_cordoned());
+        assert!(reg.is_draining());
+
+        // UnifiedEdgeRegistry trait methods
+        assert!(UnifiedEdgeRegistry::contains_tunnel(&reg, &hex));
+        assert!(UnifiedEdgeRegistry::lookup_connection(&reg, uuid).is_some());
+        assert_eq!(UnifiedEdgeRegistry::len(&reg), 1);
+        assert!(UnifiedEdgeRegistry::drain_tunnel(&reg, &hex));
+        assert!(UnifiedEdgeRegistry::undrain_tunnel(&reg, &hex));
+
+        reg.remove_when_drained(uuid);
+        assert!(reg.is_empty());
+        assert!(!reg.drain_tunnel(uuid));
+    }
+
+    #[test]
+    fn edge_state_from_config_tenants_hostnames_and_mesh() {
+        let cfg = opentun_core::config::EdgeConfig {
+            max_connections_per_tenant: Some(2),
+            default_tenant_max_connections: Some(1),
+            tenant_limits: Some([("vip".to_string(), 1)].into_iter().collect()),
+            tls_routing_mode: opentun_core::config::TlsRoutingMode::Passthrough,
+            sni_passthrough_hosts: vec!["sni.example.com".into()],
+            allowed_targets: Some(vec!["127.0.0.1:8080".into()]),
+            peers: vec![
+                ["https", "://10.0.0.2:443/"].concat(),
+                ["http", "://10.0.0.3:443"].concat(),
+            ],
+            pop_id: Some("pop-1".into()),
+            region: Some("us-east".into()),
+            anycast_address: Some("198.51.100.1".into()),
+            ..Default::default()
+        };
+
+        let state = EdgeState::from_config(&cfg);
+        assert!(state.tls_routing_mode.is_passthrough());
+        assert!(state.sni_passthrough_hosts.contains_key("sni.example.com"));
+        assert!(state.target_allowed("127.0.0.1:8080"));
+        assert!(!state.target_allowed("10.0.0.1:80"));
+        assert_eq!(state.peers_vec().len(), 2);
+        assert!(state.select_pop().is_some());
+        assert!(state.route_cross_pop("k").is_some());
+        state.propagate_health("10.0.0.2:443", false);
+        assert_eq!(state.healthy_peers().len(), 1);
+        assert!(state.remove_peer("10.0.0.2:443"));
+
+        // Per-tenant connection caps and idempotent move
+        let t1 = [1u8; 16];
+        let t2 = [2u8; 16];
+        assert!(state.register_connection_tenant(t1, "vip"));
+        assert!(!state.register_connection_tenant(t2, "vip")); // vip cap = 1
+        assert!(state.register_connection_tenant(t1, "vip")); // idempotent
+        assert!(state.register_connection_tenant(t1, "other")); // move to other
+        assert_eq!(state.connection_count_for_tenant("vip"), 0);
+        assert_eq!(state.tenant_for_connection(t1).as_deref(), Some("other"));
+        state.unregister_connection_tenant(t1);
+        assert!(state.tenant_for_connection(t1).is_none());
+
+        // Hostname ownership & release
+        assert!(state.claim_hostname("acme", "app.example.com", t1));
+        assert!(!state.claim_hostname("beta", "app.example.com", t2));
+        assert!(state.owns_hostname("acme", "app.example.com"));
+        assert_eq!(
+            state.tunnel_for_tenant_hostname("acme", "app.example.com"),
+            Some(t1)
+        );
+        assert_eq!(state.hostname_owner_by_tunnel(t1).as_deref(), Some("acme"));
+        state.unclaim_hostnames(t1);
+        assert!(!state.owns_hostname("acme", "app.example.com"));
+
+        // Draining via registry connection + cordon
+        state.registry.register(ActiveConn::new(t1, 0));
+        assert!(state.drain_tunnel(t1));
+        assert!(state.is_tunnel_draining_bytes(t1));
+        assert!(state.is_draining());
+        assert!(state.undrain_tunnel(t1));
+        assert!(!state.is_draining());
+        assert!(!state.set_cordoned(true));
+        assert!(state.is_draining());
+
+        // ControlState sharing
+        let ctrl = state.to_control_state();
+        assert!(Arc::ptr_eq(
+            &ctrl.hostname_to_tunnel,
+            &state.hostname_to_tunnel
+        ));
+
+        // Signed snapshot application
+        let key = b"test-signing-key";
+        let mut snap = opentun_proto::EdgeSnapshot {
+            version: 1,
+            ..Default::default()
+        };
+        snap.signature = opentun_core::sign_snapshot(&snap, key).expect("sign");
+        assert!(state.apply_snapshot(snap, key).is_ok());
+        assert_eq!(state.control_snapshot_load().version, 1);
     }
 }

@@ -859,5 +859,144 @@ mod tests {
             route_domain("a.com", "a.com"),
             domain_matches("a.com", "a.com")
         );
+        assert!(matches_suffix("sub.a.com", "a.com"));
+        assert!(suffix_match("sub.a.com", "a.com"));
+        assert!(domain_matches_suffix("sub.a.com", "a.com"));
+        assert!(domain_match("sub.a.com", "a.com"));
+        assert!(split_dns_match("sub.a.com", "a.com"));
+        assert!(split_dns_matches("sub.a.com", "a.com"));
+        assert!(suffix_matches("sub.a.com", "a.com"));
+        assert!(domain_suffix_match("sub.a.com", "a.com"));
+        assert!(is_subdomain_of("sub.a.com", "a.com"));
+        assert!(!domain_matches("sub.a.com", "."));
+    }
+
+    #[test]
+    fn dns_query_name_compression_and_malformed_edges() {
+        // Valid compression pointer: label "sub" followed by pointer to "com" at offset 16.
+        // Header (12 bytes): QDCOUNT = 1
+        let mut pkt = vec![0u8; 12];
+        pkt[4] = 0;
+        pkt[5] = 1;
+        // offset 12: "sub" (1 + 3 = 4 bytes) -> offset 16
+        pkt.push(3);
+        pkt.extend_from_slice(b"sub");
+        // offset 16: pointer to offset 20 (Wait: let's put "com\0" at offset 18 after 2-byte pointer? No, pointer at 16 -> offset 20? Let's put "com\0" at 18!)
+        pkt.push(0xC0);
+        pkt.push(18);
+        pkt.push(3);
+        pkt.extend_from_slice(b"com");
+        pkt.push(0);
+        assert_eq!(parse_dns_query_name(&pkt), Some("sub.com".to_string()));
+        assert_eq!(extract_query_name(&pkt), Some("sub.com".to_string()));
+        assert_eq!(dns_question_name(&pkt), Some("sub.com".to_string()));
+
+        // Truncated pointer
+        let mut trunc_ptr = vec![0u8; 12];
+        trunc_ptr[5] = 1;
+        trunc_ptr.push(0xC0);
+        assert!(dns_query_name(&trunc_ptr).is_none());
+
+        // Pointer out of bounds
+        let mut oob_ptr = vec![0u8; 12];
+        oob_ptr[5] = 1;
+        oob_ptr.extend_from_slice(&[0xC0, 200]);
+        assert!(dns_query_name(&oob_ptr).is_none());
+
+        // Invalid label length > 63 (non-pointer, e.g. 64)
+        let mut bad_len = vec![0u8; 12];
+        bad_len[5] = 1;
+        bad_len.push(64);
+        assert!(dns_query_name(&bad_len).is_none());
+
+        // Truncated label
+        let mut trunc_label = vec![0u8; 12];
+        trunc_label[5] = 1;
+        trunc_label.extend_from_slice(&[10, b'a', b'b']);
+        assert!(dns_query_name(&trunc_label).is_none());
+
+        // Missing null terminator
+        let mut no_null = vec![0u8; 12];
+        no_null[5] = 1;
+        no_null.extend_from_slice(&[1, b'a']);
+        assert!(dns_query_name(&no_null).is_none());
+    }
+
+    #[test]
+    fn dns_rule_types_and_configs_route_properly() {
+        let default_addr: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let corp_addr: SocketAddr = "10.0.0.53:53".parse().unwrap();
+
+        let sr = SplitDnsRule::new("corp.local", corp_addr);
+        assert_eq!(sr.resolver(), corp_addr);
+        assert!(sr.matches_rule("api.corp.local"));
+        assert_eq!(sr.rule_resolver(), corp_addr);
+
+        let dr = DomainRule::new("internal.test", corp_addr);
+        assert_eq!(dr.resolver(), corp_addr);
+        assert!(dr.matches_rule("db.internal.test"));
+        assert_eq!(dr.rule_resolver(), corp_addr);
+
+        let pr = PatternRule::new("*.vpn.local", corp_addr);
+        assert_eq!(pr.resolver(), corp_addr);
+        assert!(pr.matches_rule("host.vpn.local"));
+        assert_eq!(pr.rule_resolver(), corp_addr);
+
+        let s_rules = SplitDnsRules::from_suffixes(&["corp.local"], corp_addr);
+        assert!(s_rules.matches("a.corp.local"));
+        assert_eq!(s_rules.resolver_for("a.corp.local"), Some(corp_addr));
+        assert_eq!(s_rules.route("a.corp.local", default_addr), corp_addr);
+        assert_eq!(s_rules.route("example.com", default_addr), default_addr);
+        let s_pairs = SplitDnsRules::from_pairs(vec![("pair.local".into(), corp_addr)]);
+        assert_eq!(
+            SplitDnsRules::new(s_pairs.rules).route("pair.local", default_addr),
+            corp_addr
+        );
+
+        let d_rules = DomainRules::from_domains(&["internal.test"], corp_addr);
+        assert!(d_rules.matches("internal.test"));
+        assert_eq!(d_rules.route("internal.test", default_addr), corp_addr);
+        assert_eq!(d_rules.route("public.org", default_addr), default_addr);
+        let d_pairs = DomainRules::from_pairs(vec![("svc.local".into(), corp_addr)]);
+        assert_eq!(
+            DomainRules::new(d_pairs.rules).resolver_for("svc.local"),
+            Some(corp_addr)
+        );
+
+        let p_rules = PatternRules::new(vec![pr]);
+        assert!(p_rules.matches("a.vpn.local"));
+        assert_eq!(p_rules.resolver_for("a.vpn.local"), Some(corp_addr));
+        assert_eq!(p_rules.route("other.com", default_addr), default_addr);
+
+        let split_cfg = SplitDnsConfig::new(vec!["corp.local".into()], corp_addr);
+        assert_eq!(split_cfg.resolver_for("a.corp.local"), Some(corp_addr));
+        assert_eq!(split_cfg.resolver_for("other.com"), None);
+        assert_eq!(split_cfg.route("a.corp.local", default_addr), corp_addr);
+        assert_eq!(split_cfg.route("other.com", default_addr), default_addr);
+
+        let mut dns_split = DnsSplitConfig::new(vec!["corp.local".into()], corp_addr);
+        dns_split.default_resolver = Some("8.8.8.8:53".parse().unwrap());
+        assert_eq!(dns_split.resolver_for("a.corp.local"), Some(corp_addr));
+        assert_eq!(dns_split.resolver_for("other.com"), None);
+        assert_eq!(dns_split.route("a.corp.local", default_addr), corp_addr);
+        assert_eq!(
+            dns_split.route("other.com", default_addr),
+            "8.8.8.8:53".parse::<SocketAddr>().unwrap()
+        );
+
+        let dns_cfg = DnsConfig {
+            suffixes: vec!["suf.local".into()],
+            domains: vec!["dom.local".into()],
+            resolver: Some(corp_addr),
+            tunnel_resolver: None,
+            default_resolver: Some("9.9.9.9:53".parse().unwrap()),
+        };
+        assert_eq!(dns_cfg.resolver_for("a.suf.local"), Some(corp_addr));
+        assert_eq!(dns_cfg.resolver_for("other.com"), None);
+        assert_eq!(dns_cfg.route("a.dom.local", default_addr), corp_addr);
+        assert_eq!(
+            dns_cfg.route("other.com", default_addr),
+            "9.9.9.9:53".parse::<SocketAddr>().unwrap()
+        );
     }
 }

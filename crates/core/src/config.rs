@@ -1339,4 +1339,107 @@ mod tests_target_acl {
         let out = cfg.effective_allowed_targets();
         assert!(out.contains(&"[::1]:80".to_string()));
     }
+
+    #[test]
+    fn stream_limits_and_tls_routing_mode() {
+        let mut origin = OriginConfig::default();
+        assert_eq!(origin.stream_limit(), 4096);
+        origin.max_streams_per_tunnel = Some(1024);
+        assert_eq!(origin.resolved_stream_limit(), 1024);
+        origin.max_streams_per_connection = Some(512);
+        assert_eq!(origin.effective_stream_limit(), 512);
+        assert_eq!(origin.max_streams(), 512);
+        assert_eq!(origin.max_streams_limit(), 512);
+
+        let mut edge = EdgeConfig::default();
+        assert_eq!(edge.stream_limit(), 4096);
+        edge.max_streams_per_tunnel = Some(2048);
+        assert_eq!(edge.resolved_stream_limit(), 2048);
+        edge.max_streams_per_connection = Some(256);
+        assert_eq!(edge.effective_stream_limit(), 256);
+        assert_eq!(edge.max_streams(), 256);
+        assert_eq!(edge.max_streams_limit(), 256);
+
+        assert!(TlsRoutingMode::default().is_terminate());
+        assert!(!TlsRoutingMode::default().is_passthrough());
+        assert!(TlsRoutingMode::Passthrough.is_passthrough());
+        assert!(!TlsRoutingMode::Passthrough.is_terminate());
+    }
+
+    #[test]
+    fn target_acl_allow_all_fail_closed_and_dedup() {
+        let default_client = ClientConfig::default();
+        assert_eq!(default_client.effective_allowed_targets(), vec!["*"]);
+        assert!(default_client.target_allowed("10.0.0.1:80"));
+
+        let fail_closed_edge = EdgeConfig {
+            allowed_targets: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(fail_closed_edge.effective_allowed_targets().is_empty());
+        assert!(!fail_closed_edge.target_allowed("10.0.0.1:80"));
+
+        let dedup_origin = OriginConfig {
+            allowed_targets: Some(vec!["10.0.0.1:80".into()]),
+            target_allowlist: Some(vec!["10.0.0.1:80".into(), "10.0.0.2:443".into()]),
+            ..Default::default()
+        };
+        assert!(dedup_origin.has_explicit_allowed_targets());
+        assert_eq!(
+            dedup_origin.effective_allowed_targets(),
+            vec!["10.0.0.1:80", "10.0.0.2:443"]
+        );
+        assert!(dedup_origin.target_allowed("10.0.0.2:443"));
+        assert!(!dedup_origin.target_allowed("10.0.0.3:80"));
+    }
+
+    #[test]
+    fn toml_load_shared_config_and_try_reload_preserves_remote_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentun-config-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("origin.toml");
+        std::fs::write(
+            &path,
+            "edge_url = \"https://edge.local\"\ntunnel_id = \"t1\"\nmax_streams = 128\n",
+        )
+        .unwrap();
+
+        let shared: SharedConfig<OriginConfig> = load_shared_config(&path).unwrap();
+        assert_eq!(shared.load().edge_url, "https://edge.local");
+        assert_eq!(shared.load().stream_limit(), 128);
+
+        // Simulate remote config application before file reload.
+        let mut current = (*shared.load_full()).clone();
+        current.applied_version = 7;
+        current.remotely_managed = true;
+        shared.store(Arc::new(current));
+
+        std::fs::write(
+            &path,
+            "edge_url = \"https://edge2.local\"\ntunnel_id = \"t1\"\n",
+        )
+        .unwrap();
+        let watcher = ConfigWatcher::new(
+            path.clone(),
+            shared.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        watcher.reload().unwrap();
+        assert_eq!(shared.load().edge_url, "https://edge2.local");
+        assert_eq!(shared.load().applied_version, 7);
+        assert!(shared.load().remotely_managed);
+
+        // Invalid TOML leaves previous config intact.
+        std::fs::write(&path, "edge_url = [unclosed").unwrap();
+        assert!(reload_config(&shared, &path).is_err());
+        assert_eq!(shared.load().edge_url, "https://edge2.local");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

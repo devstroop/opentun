@@ -947,4 +947,219 @@ mod tests {
         m.rebuild_order();
         assert_eq!(m.order.len(), m.sid_for_source.len());
     }
+
+    #[test]
+    fn session_maps_lru_touch_preserves_recent_entry() {
+        let mut m = SessionMaps::default();
+        let next = AtomicU64::new(1);
+        let first: SocketAddr = "127.0.0.1:1000".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:1001".parse().unwrap();
+        for i in 0..MAX_UDP_SESSIONS {
+            let src: SocketAddr = format!("127.0.0.1:{}", 1000 + i).parse().unwrap();
+            m.get_or_insert(src, &next);
+        }
+        // Touch `first` so `second` becomes the LRU entry.
+        let sid_first = m.get_or_insert(first, &next);
+        let extra: SocketAddr = format!("127.0.0.1:{}", 1000 + MAX_UDP_SESSIONS)
+            .parse()
+            .unwrap();
+        m.get_or_insert(extra, &next);
+        assert_eq!(m.sid_for_source.len(), MAX_UDP_SESSIONS);
+        assert_eq!(m.sid_for_source.get(&first), Some(&sid_first));
+        assert!(!m.sid_for_source.contains_key(&second));
+    }
+
+    #[test]
+    fn crate_name_and_acl_enforcement() {
+        assert_eq!(crate_name(), "client");
+        assert!(enforce_target_acl("app.internal:8080", &[]).is_err());
+        assert!(enforce_target_acl("app.internal:8080", &["other:80".into()]).is_err());
+        assert!(enforce_target_acl("app.internal:8080", &["app.internal:8080".into()]).is_ok());
+        assert!(enforce_target_acl("app.internal:8080", &["*".into()]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_entrypoints_fail_fast_on_denied_acl_and_auth() {
+        let loopback: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.1:4433".parse().unwrap();
+        let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let denied: Vec<String> = vec!["allowed.local:80".into()];
+
+        assert!(run_with_allowed_targets(
+            loopback,
+            listen,
+            "denied.local:80".into(),
+            false,
+            denied.clone(),
+            "tok".into()
+        )
+        .await
+        .is_err());
+        assert!(run_with_target_acl(
+            loopback,
+            listen,
+            "denied.local:80".into(),
+            true,
+            denied.clone(),
+            "tok".into()
+        )
+        .await
+        .is_err());
+        assert!(run_with_target_acls(
+            loopback,
+            listen,
+            "denied.local:80".into(),
+            false,
+            denied.clone(),
+            "tok".into()
+        )
+        .await
+        .is_err());
+        assert!(run_with_acl(
+            loopback,
+            listen,
+            "denied.local:80".into(),
+            false,
+            denied.clone(),
+            "tok".into()
+        )
+        .await
+        .is_err());
+        assert!(run_udp_with_allowed_targets(
+            loopback,
+            listen,
+            "denied.local:80".into(),
+            false,
+            denied.clone(),
+            "tok".into()
+        )
+        .await
+        .is_err());
+        assert!(run_auto_with_allowed_targets(
+            loopback,
+            listen,
+            "denied.local:80".into(),
+            denied.clone(),
+            "tok".into()
+        )
+        .await
+        .is_err());
+
+        // TCP variants: missing token without dev_mode, non-loopback dev_mode, and denied ACL.
+        let err = run_tcp_with_allowed_targets(
+            loopback,
+            "127.0.0.1:0",
+            "allowed.local:80".into(),
+            String::new(),
+            false,
+            denied.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no service token"));
+
+        let err = run_tcp_with_target_acl(
+            remote,
+            "127.0.0.1:0",
+            "allowed.local:80".into(),
+            String::new(),
+            true,
+            denied.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("non-loopback"));
+
+        assert!(run_tcp_with_acl(
+            loopback,
+            "127.0.0.1:0",
+            "denied.local:80".into(),
+            "tok".into(),
+            false,
+            denied.clone(),
+        )
+        .await
+        .is_err());
+        assert!(run_bridge_with_allowed_targets(
+            loopback,
+            "127.0.0.1:0",
+            "denied.local:80".into(),
+            "tok".into(),
+            true,
+            denied.clone(),
+        )
+        .await
+        .is_err());
+        assert!(run_client_with_allowed_targets(
+            loopback,
+            "127.0.0.1:0",
+            "denied.local:80".into(),
+            "tok".into(),
+            true,
+            denied,
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn args_parsing_and_run_with_args_validation() {
+        use clap::Parser;
+        let args = Args::try_parse_from([
+            "opentun-client",
+            "--config",
+            "/nonexistent/opentun-client.toml",
+            "--edge",
+            "192.0.2.1:4433",
+            "--local-listen",
+            "127.0.0.1:0",
+            "--target",
+            "svc:80",
+            "--dev",
+            "--log-format",
+            "json",
+            "--json-logs",
+            "--log-sample-rate",
+            "0.5",
+        ])
+        .unwrap();
+        assert!(args.dev_mode);
+        assert!(args.log_json);
+        assert_eq!(args.log_format, "json");
+        assert_eq!(args.log_sample_rate, Some(0.5));
+
+        let err = run_with_args(args).await.unwrap_err();
+        assert!(err.to_string().contains("non-loopback"));
+
+        let no_auth = Args::try_parse_from([
+            "opentun-client",
+            "--config",
+            "/nonexistent/opentun-client.toml",
+        ])
+        .unwrap();
+        let err = run_with_args(no_auth).await.unwrap_err();
+        assert!(err.to_string().contains("no service token"));
+    }
+
+    #[test]
+    fn transport_alias_helpers_match_core_order() {
+        let expected = transport_order("quic,ws");
+        assert_eq!(parse_transports("quic,ws"), expected);
+        assert_eq!(parse_transport_list("quic,ws"), expected);
+        assert_eq!(fallback_transports("quic,ws"), expected);
+        assert_eq!(racing_transports("quic,ws"), expected);
+        assert_eq!(raced_transports("quic,ws"), expected);
+        assert_eq!(candidate_list("quic,ws"), expected);
+        assert_eq!(transport_candidates_list("quic,ws"), expected);
+        assert_eq!(transport_options("quic,ws"), expected);
+        assert_eq!(available_transports("quic,ws"), expected);
+        assert_eq!(transports("quic,ws"), expected);
+        assert_eq!(transport_for("quic,ws"), expected);
+        assert_eq!(preferred_transports("quic,ws"), expected);
+        assert_eq!(transport_priority_list("quic,ws"), expected);
+
+        let expected_strs = transport_schemes("quic,ws");
+        assert_eq!(parse_transport_strings("quic,ws"), expected_strs);
+        assert_eq!(fallback_transport_strings("quic,ws"), expected_strs);
+    }
 }

@@ -215,14 +215,20 @@ impl Http2Transport {
                                 queue_for_driver.notify.notify_one();
                             }
                         } else {
-                            let _ = respond.send_response(
-                                Response::builder()
-                                    .status(405)
-                                    .header("Allow", "CONNECT")
-                                    .body(())
-                                    .unwrap(),
-                                true,
-                            );
+                            let resp = match Response::builder()
+                                .status(405)
+                                .header("Allow", "CONNECT")
+                                .body(())
+                            {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "failed to build 405 response");
+                                    let mut r = Response::new(());
+                                    *r.status_mut() = http::StatusCode::METHOD_NOT_ALLOWED;
+                                    r
+                                }
+                            };
+                            let _ = respond.send_response(resp, true);
                         }
                     }
                     Some(Err(_)) | None => break,

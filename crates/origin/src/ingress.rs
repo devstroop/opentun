@@ -260,7 +260,7 @@ impl IngressTable {
         } else {
             &healthy_candidates
         };
-        let best_key = pool.iter().map(|(hs, pl, _)| (*hs, *pl)).max().unwrap();
+        let best_key = pool.iter().map(|(hs, pl, _)| (*hs, *pl)).max()?;
         let tier: Vec<IngressRule> = pool
             .iter()
             .filter(|(hs, pl, _)| (*hs, *pl) == best_key)
@@ -989,5 +989,142 @@ mod tests {
         let cfg = opentun_core::config::OriginConfig::default();
         let table = IngressTable::from_config(&cfg);
         assert!(!table.allowed_targets.is_empty());
+    }
+
+    #[test]
+    fn specificity_path_boundaries_and_health_fallback() {
+        let exact = rule("foo.example.com", "/v1", "svc-exact");
+        exact.healthy.store(false, Ordering::Release);
+        let wildcard = rule("*.example.com", "/v1/*", "svc-wildcard");
+        let catchall = rule("*", "/*", "svc-catchall");
+        let empty_path = rule("root.local", "", "svc-root");
+        let trailing_slash = rule("slash.local", "/api/", "svc-slash");
+
+        let table = IngressTable::new(vec![
+            exact.clone(),
+            wildcard.clone(),
+            catchall.clone(),
+            empty_path,
+            trailing_slash,
+        ]);
+
+        // Unhealthy exact tier falls back to healthy wildcard tier.
+        assert_eq!(
+            table
+                .match_rule("foo.example.com:443", "/v1/items")
+                .unwrap()
+                .service_url,
+            "svc-wildcard"
+        );
+        // When all matching candidates are unhealthy, falls back to highest specificity.
+        wildcard.healthy.store(false, Ordering::Release);
+        catchall.healthy.store(false, Ordering::Release);
+        assert_eq!(
+            table
+                .match_rule("foo.example.com", "/v1/items")
+                .unwrap()
+                .service_url,
+            "svc-exact"
+        );
+        // Path boundary: "/v1" must not match "/v10".
+        assert_eq!(
+            table
+                .match_rule("foo.example.com", "/v10")
+                .unwrap()
+                .service_url,
+            "svc-catchall"
+        );
+        // Empty path matches "/" and "".
+        assert_eq!(
+            table.match_rule("root.local", "/").unwrap().service_url,
+            "svc-root"
+        );
+        assert_eq!(
+            table.match_rule("root.local", "").unwrap().service_url,
+            "svc-root"
+        );
+        // Trailing slash prefix matches "/api/x" but not "/api".
+        assert_eq!(
+            table
+                .match_rule("slash.local", "/api/x")
+                .unwrap()
+                .service_url,
+            "svc-slash"
+        );
+        assert_eq!(
+            table.match_rule("slash.local", "/api").unwrap().service_url,
+            "svc-catchall"
+        );
+    }
+
+    #[test]
+    fn replace_ingress_table_preserves_counter_id_and_matching_health() {
+        let mut r1 = rule("alpha.local", "/app", "svc-a");
+        r1.methods = vec!["*".into()];
+        assert!(r1.method_allowed("DELETE"));
+        r1.healthy.store(false, Ordering::Release);
+
+        let initial = IngressTable::with_limit(vec![r1], 64);
+        let orig_id = initial.id;
+        initial.counter.store(42, Ordering::Relaxed);
+        let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(initial));
+
+        let mut same_rule = rule("alpha.local", "/app", "svc-a");
+        same_rule.methods = vec!["*".into()];
+        let diff_rule = rule("beta.local", "/app", "svc-a");
+        replace_ingress_table(&shared, IngressTable::new(vec![same_rule, diff_rule]));
+
+        let updated = shared.load();
+        assert_eq!(updated.id, orig_id);
+        assert_eq!(updated.counter.load(Ordering::Relaxed), 42);
+        assert!(!updated.rules[0].healthy.load(Ordering::Acquire));
+        assert!(updated.rules[1].healthy.load(Ordering::Acquire));
+
+        let weak1 = (&shared).into_weak_ingress();
+        assert!(weak1.upgrade().is_some());
+        let weak2 = weak1.into_weak_ingress();
+        assert!(weak2.upgrade().is_some());
+        let weak3 = shared.clone().into_weak_ingress();
+        assert!(weak3.upgrade().is_some());
+    }
+
+    #[test]
+    fn config_constructors_and_serialization() {
+        let mut cfg = opentun_core::config::OriginConfig {
+            max_streams_per_connection: Some(128),
+            ..Default::default()
+        };
+        cfg.ingress.push(opentun_core::config::OriginIngressRule {
+            hostname: "example.com".into(),
+            path: "/".into(),
+            service_url: "svc-backend".into(),
+            weight: 0,
+            ..Default::default()
+        });
+
+        assert_eq!(IngressTable::stream_limit_from_config(&cfg), 128);
+        let t1 = IngressTable::from_origin_config(&cfg);
+        assert_eq!(t1.rules[0].weight, 1);
+        assert_eq!(IngressTable::from_core_config(&cfg).rules.len(), 1);
+        assert_eq!(IngressTable::new_with_config(&cfg).rules.len(), 1);
+        assert_eq!(IngressTable::with_config(&cfg).rules.len(), 1);
+        assert_eq!(IngressTable::load_config(&cfg).rules.len(), 1);
+        assert_eq!(IngressTable::load(&cfg).rules.len(), 1);
+        assert_eq!(IngressTable::from(&cfg).rules.len(), 1);
+        assert_eq!(IngressTable::from(cfg).rules.len(), 1);
+        assert_eq!(
+            IngressTable::from(vec![IngressRule::default()]).rules.len(),
+            1
+        );
+
+        let json = serde_json::to_value(&t1).unwrap();
+        assert_eq!(json["rules"][0]["hostname"], "example.com");
+        assert_eq!(json["rules"][0]["healthy"], true);
+    }
+
+    #[tokio::test]
+    async fn run_health_checks_exits_when_ingress_dropped() {
+        let weak: WeakIngress = std::sync::Weak::new();
+        run_health_checks(weak).await;
     }
 }

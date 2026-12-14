@@ -431,11 +431,7 @@ async fn control_loop(
                                                 ok: false,
                                                 error: Some("target denied by ACL".into()),
                                             };
-                                            let _ = write_frame(
-                                                &mut send,
-                                                &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode")),
-                                            )
-                                            .await;
+                                            let _ = write_proto_frame(&mut send, MessageKind::TcpAck, &ack).await;
                                             let _ = send.finish();
                                             return;
                                         }
@@ -447,7 +443,7 @@ async fn control_loop(
                                         match connect_result {
                                             Ok(Ok(mut tcp)) => {
                                                 let ack = TcpAck { ok: true, error: None };
-                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode"))).await;
+                                                let _ = write_proto_frame(&mut send, MessageKind::TcpAck, &ack).await;
                                                 let (mut tr, mut tw) = tcp.split();
                                                 let c1 = tokio::io::copy(&mut recv, &mut tw);
                                                 let c2 = tokio::io::copy(&mut tr, &mut send);
@@ -456,7 +452,7 @@ async fn control_loop(
                                             }
                                             Ok(Err(e)) => {
                                                 let ack = TcpAck { ok: false, error: Some(e.to_string()) };
-                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode"))).await;
+                                                let _ = write_proto_frame(&mut send, MessageKind::TcpAck, &ack).await;
                                                 let _ = send.finish();
                                             }
                                             Err(_) => {
@@ -464,7 +460,7 @@ async fn control_loop(
                                                     ok: false,
                                                     error: Some("connect timeout".into()),
                                                 };
-                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode"))).await;
+                                                let _ = write_proto_frame(&mut send, MessageKind::TcpAck, &ack).await;
                                                 let _ = send.finish();
                                             }
                                         }
@@ -747,6 +743,15 @@ async fn write_frame(send: &mut quinn::SendStream, env: &Envelope) -> anyhow::Re
     Ok(())
 }
 
+async fn write_proto_frame<T: serde::Serialize>(
+    send: &mut quinn::SendStream,
+    kind: MessageKind,
+    msg: &T,
+) -> anyhow::Result<()> {
+    let bytes = opentun_proto::encode(msg)?;
+    write_frame(send, &Envelope::new(kind, bytes)).await
+}
+
 async fn handle_http_proxy(
     mut send: quinn::SendStream,
     recv: quinn::RecvStream,
@@ -768,24 +773,10 @@ async fn handle_http_proxy(
             headers: vec![],
             has_body: false,
         };
-        let _ = write_frame(
-            &mut send,
-            &Envelope::new(
-                MessageKind::HttpResponseHead,
-                opentun_proto::encode(&resp).expect("proto encode"),
-            ),
-        )
-        .await;
+        let _ = write_proto_frame(&mut send, MessageKind::HttpResponseHead, &resp).await;
         if !zero_copy {
             let end = BodyEnd { trailers: vec![] };
-            let _ = write_frame(
-                &mut send,
-                &Envelope::new(
-                    MessageKind::BodyEnd,
-                    opentun_proto::encode(&end).expect("proto encode"),
-                ),
-            )
-            .await;
+            let _ = write_proto_frame(&mut send, MessageKind::BodyEnd, &end).await;
         }
         let _ = send.finish();
         return;
@@ -803,24 +794,10 @@ async fn handle_http_proxy(
             headers: vec![],
             has_body: false,
         };
-        let _ = write_frame(
-            &mut send,
-            &Envelope::new(
-                MessageKind::HttpResponseHead,
-                opentun_proto::encode(&resp).expect("proto encode"),
-            ),
-        )
-        .await;
+        let _ = write_proto_frame(&mut send, MessageKind::HttpResponseHead, &resp).await;
         if !zero_copy {
             let end = BodyEnd { trailers: vec![] };
-            let _ = write_frame(
-                &mut send,
-                &Envelope::new(
-                    MessageKind::BodyEnd,
-                    opentun_proto::encode(&end).expect("proto encode"),
-                ),
-            )
-            .await;
+            let _ = write_proto_frame(&mut send, MessageKind::BodyEnd, &end).await;
         }
         let _ = send.finish();
         return;
@@ -838,24 +815,10 @@ async fn handle_http_proxy(
                 headers: vec![],
                 has_body: false,
             };
-            let _ = write_frame(
-                &mut send,
-                &Envelope::new(
-                    MessageKind::HttpResponseHead,
-                    opentun_proto::encode(&resp).expect("proto encode"),
-                ),
-            )
-            .await;
+            let _ = write_proto_frame(&mut send, MessageKind::HttpResponseHead, &resp).await;
             if !zero_copy {
                 let end = BodyEnd { trailers: vec![] };
-                let _ = write_frame(
-                    &mut send,
-                    &Envelope::new(
-                        MessageKind::BodyEnd,
-                        opentun_proto::encode(&end).expect("proto encode"),
-                    ),
-                )
-                .await;
+                let _ = write_proto_frame(&mut send, MessageKind::BodyEnd, &end).await;
             }
             let _ = send.finish();
             return;
@@ -868,24 +831,10 @@ async fn handle_http_proxy(
             headers: vec![],
             has_body: false,
         };
-        let _ = write_frame(
-            &mut send,
-            &Envelope::new(
-                MessageKind::HttpResponseHead,
-                opentun_proto::encode(&resp).expect("proto encode"),
-            ),
-        )
-        .await;
+        let _ = write_proto_frame(&mut send, MessageKind::HttpResponseHead, &resp).await;
         if !zero_copy {
             let end = BodyEnd { trailers: vec![] };
-            let _ = write_frame(
-                &mut send,
-                &Envelope::new(
-                    MessageKind::BodyEnd,
-                    opentun_proto::encode(&end).expect("proto encode"),
-                ),
-            )
-            .await;
+            let _ = write_proto_frame(&mut send, MessageKind::BodyEnd, &end).await;
         }
         let _ = send.finish();
         return;
@@ -1042,14 +991,7 @@ async fn handle_http_proxy(
         headers: headers.clone(),
         has_body: !is_101,
     };
-    let _ = write_frame(
-        &mut send,
-        &Envelope::new(
-            MessageKind::HttpResponseHead,
-            opentun_proto::encode(&resp).expect("proto encode"),
-        ),
-    )
-    .await;
+    let _ = write_proto_frame(&mut send, MessageKind::HttpResponseHead, &resp).await;
     if is_101 {
         // Bidirectional forwarding for protocol upgrades (e.g. WebSocket).
         let c1 = tokio::io::copy(&mut tr, &mut send);
@@ -1140,15 +1082,9 @@ async fn handle_http_proxy(
                     let chunk = BodyChunk {
                         bytes: buf[..n].to_vec(),
                     };
-                    if write_frame(
-                        &mut send,
-                        &Envelope::new(
-                            MessageKind::BodyChunk,
-                            opentun_proto::encode(&chunk).expect("proto encode"),
-                        ),
-                    )
-                    .await
-                    .is_err()
+                    if write_proto_frame(&mut send, MessageKind::BodyChunk, &chunk)
+                        .await
+                        .is_err()
                     {
                         return;
                     }
@@ -1175,15 +1111,9 @@ async fn handle_http_proxy(
                 let chunk = BodyChunk {
                     bytes: buf[..n].to_vec(),
                 };
-                if write_frame(
-                    &mut send,
-                    &Envelope::new(
-                        MessageKind::BodyChunk,
-                        opentun_proto::encode(&chunk).expect("proto encode"),
-                    ),
-                )
-                .await
-                .is_err()
+                if write_proto_frame(&mut send, MessageKind::BodyChunk, &chunk)
+                    .await
+                    .is_err()
                 {
                     break;
                 }
@@ -1205,15 +1135,9 @@ async fn handle_http_proxy(
                 let chunk = BodyChunk {
                     bytes: buf[..n].to_vec(),
                 };
-                if write_frame(
-                    &mut send,
-                    &Envelope::new(
-                        MessageKind::BodyChunk,
-                        opentun_proto::encode(&chunk).expect("proto encode"),
-                    ),
-                )
-                .await
-                .is_err()
+                if write_proto_frame(&mut send, MessageKind::BodyChunk, &chunk)
+                    .await
+                    .is_err()
                 {
                     break;
                 }
@@ -1222,14 +1146,7 @@ async fn handle_http_proxy(
     }
     if !zero_copy {
         let end = BodyEnd { trailers: vec![] };
-        let _ = write_frame(
-            &mut send,
-            &Envelope::new(
-                MessageKind::BodyEnd,
-                opentun_proto::encode(&end).expect("proto encode"),
-            ),
-        )
-        .await;
+        let _ = write_proto_frame(&mut send, MessageKind::BodyEnd, &end).await;
     }
     let _ = send.finish();
 }

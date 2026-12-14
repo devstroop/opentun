@@ -216,7 +216,11 @@ impl Http2Transport {
                             }
                         } else {
                             let _ = respond.send_response(
-                                Response::builder().status(405).body(()).unwrap(),
+                                Response::builder()
+                                    .status(405)
+                                    .header("Allow", "CONNECT")
+                                    .body(())
+                                    .unwrap(),
                                 true,
                             );
                         }

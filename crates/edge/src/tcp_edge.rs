@@ -1087,12 +1087,20 @@ async fn handle_http_proxy_inner(
                             .await;
                         return Ok(());
                     }
+                    let per_read = CHUNK_READ_TIMEOUT
+                        .min(body_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                    if per_read.is_zero() {
+                        tracing::warn!("overall timeout reading chunked request body");
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return Ok(());
+                    }
                     let to_read = remaining.min(buf.len());
-                    let n = match tokio::time::timeout(
-                        CHUNK_READ_TIMEOUT,
-                        client.read(&mut buf[..to_read]),
-                    )
-                    .await
+                    let n = match tokio::time::timeout(per_read, client.read(&mut buf[..to_read]))
+                        .await
                     {
                         Ok(Ok(n)) => n,
                         Ok(Err(e)) => {
@@ -1140,7 +1148,27 @@ async fn handle_http_proxy_inner(
                     remaining -= n;
                 }
                 let mut crlf = [0u8; 2];
-                if client.read_exact(&mut crlf).await.is_err() {
+                let per_read = CHUNK_READ_TIMEOUT
+                    .min(body_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                if per_read.is_zero() {
+                    tracing::warn!("overall timeout reading chunked request body");
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return Ok(());
+                }
+                if tokio::time::timeout(per_read, client.read_exact(&mut crlf))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("timeout reading request body");
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
                     return Ok(());
                 }
                 let c = BodyChunk {

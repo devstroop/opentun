@@ -476,15 +476,12 @@ async fn handle_request_inner(
         }
     });
     // Ensure a (possibly synthesized) Content-Length is forwarded for framing.
-    if synthesized {
-        if let Some(cl) = content_length {
-            headers.push(("Content-Length".into(), cl.to_string().into_bytes()));
-        }
-    } else if content_length.is_some()
-        && !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-    {
+    let need_push_cl = synthesized
+        || (content_length.is_some()
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length")));
+    if need_push_cl {
         if let Some(cl) = content_length {
             headers.push(("Content-Length".into(), cl.to_string().into_bytes()));
         }

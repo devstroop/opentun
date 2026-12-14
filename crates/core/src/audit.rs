@@ -791,4 +791,109 @@ mod tests {
         assert!(store2.list(None).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn audit_store_constructors_json_array_and_wrapper_methods() {
+        let mem = InMemoryAuditStore::with_capacity(0);
+        mem.record("a", "1", "t", None);
+        mem.record("a", "2", "t", None);
+        assert_eq!(mem.count(), 1);
+        assert_eq!(InMemoryAuditStore::default_capacity().count(), 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "audit-json-array-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("entries.json");
+        let seed = vec![
+            AuditEntry {
+                id: 10,
+                timestamp_secs: 1,
+                actor: "u1".into(),
+                action: "a1".into(),
+                target: "t1".into(),
+                detail: None,
+            },
+            AuditEntry {
+                id: 11,
+                timestamp_secs: 2,
+                actor: "u2".into(),
+                action: "a2".into(),
+                target: "t2".into(),
+                detail: Some("ok".into()),
+            },
+        ];
+        std::fs::write(&path, serde_json::to_string(&seed).unwrap()).unwrap();
+
+        let fstore = FileAuditStore::load(&path, 2);
+        assert_eq!(fstore.path(), path.as_path());
+        assert_eq!(fstore.list(Some(1)).len(), 1);
+        let e = fstore.record("u3", "a3", "t3", None);
+        assert_eq!(e.id, 12);
+        assert_eq!(fstore.list(None).len(), 2);
+
+        let fstore_from = FileAuditStore::from_path(&path);
+        assert_eq!(fstore_from.list(None).len(), 2);
+        let fstore_new = FileAuditStore::new(&path, 5);
+        assert_eq!(fstore_new.list(None).len(), 2);
+
+        // Box<dyn AuditBackend> and Arc<dyn AuditBackend> forwarding
+        let bb: Box<dyn AuditBackend> = Box::new(InMemoryAuditStore::new(4));
+        bb.record("a", "b", "c", None);
+        assert_eq!(bb.list(Some(1)).len(), 1);
+        assert_eq!(bb.count(), 1);
+        bb.clear();
+        assert_eq!(bb.count(), 0);
+
+        let ab: Arc<dyn AuditBackend> = Arc::new(InMemoryAuditStore::new(4));
+        ab.record("a", "b", "c", None);
+        assert_eq!(ab.list(Some(1)).len(), 1);
+        assert_eq!(ab.count(), 1);
+        ab.clear();
+        assert_eq!(ab.count(), 0);
+
+        // AuditLog constructors & IntoAuditStore conversions
+        let default_log = AuditLog::default();
+        assert_eq!(AuditStore::count(&default_log), 0);
+        let base: Arc<dyn AuditStore> = Arc::new(InMemoryAuditStore::new(4));
+        let log1 = AuditLog::with_store(base.clone());
+        let log2 = AuditLog::with_backend(base.clone());
+        let log3 = AuditLog::from_store(base.clone());
+        let log4 = AuditLog::new_with_store(base.clone());
+        let log5 = AuditLog::new_from_store(base);
+        log1.record("a", "act", "t", None);
+        assert_eq!(log2.list(None).len(), 1);
+        assert_eq!(AuditStore::list(&log3, Some(1)).len(), 1);
+        assert_eq!(AuditStore::count(&log4), 1);
+        AuditStore::clear(&log5);
+        assert_eq!(log1.list(None).len(), 0);
+
+        let _ = AuditLog::new(Arc::new(InMemoryAuditStore::new(2)));
+        let _ = AuditLog::new(InMemoryAuditStore::new(2));
+        let _ = AuditLog::new(FileAuditStore::open(&path));
+        let _ = AuditLog::new(path.clone());
+        let _ = AuditLog::new(path.as_path());
+        let _ = AuditLog::new(path.to_string_lossy().as_ref());
+        let _ = AuditLog::new(path.to_string_lossy().into_owned());
+        let _ = AuditLog::new(Box::new(InMemoryAuditStore::new(2)) as Box<dyn AuditStore>);
+        let _ = AuditLog::new(Box::new(InMemoryAuditStore::new(2)) as Box<dyn AuditBackend>);
+        let _ = AuditLog::new(Arc::new(InMemoryAuditStore::new(2)) as Arc<dyn AuditBackend>);
+        let _ = AuditLog::from_path(&path);
+        let _ = AuditLog::with_path(&path);
+        let log_open = AuditLog::open(&path);
+        log_open.clear();
+        assert!(log_open.list(None).is_empty());
+
+        let ext = ExternalAuditStore::new("http://audit.local");
+        ext.record("a", "b", "c", None);
+        assert_eq!(ext.list(Some(1)).len(), 1);
+        ext.clear();
+        assert_eq!(ext.count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

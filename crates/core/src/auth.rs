@@ -113,12 +113,21 @@ pub fn verify_secret_auto(secret: &[u8], expected: &str) -> bool {
     let expected = expected.trim();
     if expected.starts_with("$argon2") {
         verify_secret_argon2(secret, expected)
-    } else if let Some(h) = hex_decode_32(expected) {
-        verify_secret(secret, &h)
     } else if !expected.is_empty() && plaintext_allowed() {
         use subtle::ConstantTimeEq;
-        // constant-time compare of the raw expected string (plaintext tokens)
-        secret.ct_eq(expected.as_bytes()).into()
+        // If the expected value is a plaintext token (including one that
+        // happens to be 64 hex chars), accept an exact match before trying
+        // to interpret it as a SHA-256 hash.
+        if secret.ct_eq(expected.as_bytes()).into() {
+            return true;
+        }
+        if let Some(h) = hex_decode_32(expected) {
+            verify_secret(secret, &h)
+        } else {
+            false
+        }
+    } else if let Some(h) = hex_decode_32(expected) {
+        verify_secret(secret, &h)
     } else {
         false
     }

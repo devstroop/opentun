@@ -1,4 +1,14 @@
+#![allow(deprecated, clippy::while_let_loop)]
+#![cfg_attr(
+    not(feature = "dev-tls"),
+    allow(dead_code, unused_imports, unused_mut, unused_variables)
+)]
 //! Thin data-plane edge for opentun: eyeball listener, router, proxies, policy enforcer, control-sync client.
+#[cfg(all(feature = "production", feature = "dev-tls", not(debug_assertions)))]
+compile_error!(
+    "production builds must not enable dev-tls; build with --no-default-features --features production"
+);
+
 pub mod anycast;
 pub mod control_sync;
 pub mod cross_pop;
@@ -40,6 +50,9 @@ pub use server::*;
 pub use tcp_edge::handle_passthrough;
 pub use tcp_edge::handle_sni_passthrough;
 pub use tcp_edge::handle_tls_passthrough;
+pub use tcp_edge::parse_host_port;
+pub use tcp_edge::parse_http_request_head_bytes;
+pub use tcp_edge::parse_socks5_request;
 pub use tcp_edge::spawn_edge;
 pub use tcp_edge::spawn_edge_with_config;
 pub use tcp_edge::EdgeHandle;

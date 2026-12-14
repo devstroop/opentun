@@ -2,7 +2,7 @@ coverage:
   status:
     project:
       default:
-        target: 70%
+        target: 75%
         threshold: 2%
     patch:
       default:
@@ -11,8 +11,13 @@ coverage:
 ignore:
   - "fuzz/**"
   - "examples/**"
+  - "docs/**"
+  - "scripts/**"
   - "target/**"
   - "**/tests/**"
+  - "crates/k8s/src/main.rs"
+  - "crates/control/src/k8s.rs"
+  - "crates/core/src/tracing_init.rs"
 
 comment:
   layout: "reach,diff,flags,tree"

@@ -339,3 +339,80 @@ impl AcmeProvisioner {
         Self::new(c, resolver)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenge_parse() {
+        assert_eq!(AcmeChallenge::from_str("http-01"), AcmeChallenge::Http01);
+        assert_eq!(
+            AcmeChallenge::from_str("tls-alpn-01"),
+            AcmeChallenge::TlsAlpn01
+        );
+        assert_eq!(AcmeChallenge::Http01.as_str(), "http-01");
+        let c: AcmeChallenge = "foo".parse().unwrap();
+        assert_eq!(c, AcmeChallenge::Http01);
+    }
+
+    #[test]
+    fn config_defaults() {
+        let c = AcmeConfig::new();
+        assert!(!c.enabled);
+        assert_eq!(c.renew_before_days, 30);
+        assert_eq!(c.challenge, AcmeChallenge::Http01);
+        let c2 = AcmeConfig::tls_alpn01();
+        assert_eq!(c2.challenge, AcmeChallenge::TlsAlpn01);
+    }
+
+    #[test]
+    fn http01_challenge_flow() {
+        let resolver = Arc::new(CertResolver::new());
+        let p = AcmeProvisioner::new(AcmeConfig::new(), resolver);
+        let ch = p.add_http01_challenge("example.com", "tok123");
+        assert_eq!(ch.domain, "example.com");
+        let ka = ch.key_authorization.clone();
+        assert_eq!(p.http01_key_authorization("tok123"), Some(ka.clone()));
+        assert_eq!(p.http01_response("tok123"), Some(ka.clone()));
+        assert_eq!(
+            p.handle_http01_path("/.well-known/acme-challenge/tok123"),
+            Some(ka)
+        );
+        assert!(p.handle_http01_path("/other").is_none());
+        p.remove_http01_challenge("tok123");
+        assert!(p.http01_key_authorization("tok123").is_none());
+    }
+
+    #[test]
+    fn tls_alpn_cert_and_install() {
+        let resolver = Arc::new(CertResolver::new());
+        let p = AcmeProvisioner::new(AcmeConfig::new(), resolver.clone());
+        let ch = p.create_tls_alpn01_cert("example.com").unwrap();
+        assert!(ch.cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(ch.key_pem.contains("PRIVATE KEY"));
+        // install with generated rcgen cert
+        let cert = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
+        p.install_cert(
+            &cert.cert.pem(),
+            &cert.key_pair.serialize_pem(),
+            &["example.com".to_string()],
+        )
+        .unwrap();
+        assert!(resolver.reload().is_ok());
+    }
+
+    #[tokio::test]
+    async fn provisioner_accessors() {
+        let resolver = Arc::new(CertResolver::new());
+        let cfg = AcmeConfig {
+            enabled: true,
+            ..AcmeConfig::new()
+        };
+        let p = AcmeProvisioner::from_config(cfg, resolver.clone());
+        assert!(p.is_enabled());
+        assert_eq!(p.challenge_type(), AcmeChallenge::Http01);
+        let t = p.http01_token("example.com");
+        assert!(t.starts_with("opentun-example-com-"));
+    }
+}

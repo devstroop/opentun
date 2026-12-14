@@ -1,6 +1,6 @@
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, ServerConfig};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[cfg(feature = "dev-tls")]
 pub fn dev_client_config() -> Arc<ClientConfig> {
@@ -56,7 +56,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -81,48 +81,26 @@ pub fn dev_server_config() -> Arc<ServerConfig> {
 // TLS version helpers
 // ---------------------------------------------------------------------------
 
-fn post_quantum_enabled() -> bool {
-    std::env::var("OPENTUN_POST_QUANTUM")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-static CRYPTO_PQ: OnceLock<bool> = OnceLock::new();
-
 pub fn install_crypto() {
-    let requested = post_quantum_enabled();
-    let pq = *CRYPTO_PQ.get_or_init(|| requested);
-    if pq != requested {
-        tracing::warn!(
-            requested_pq = requested,
-            installed_pq = pq,
-            "OPENTUN_POST_QUANTUM changed after crypto provider selection; using previously selected setting"
-        );
-    }
-    if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
-        // A provider is already installed; rustls does not allow replacing it.
-        // Warn if its post-quantum capability does not match the requested
-        // setting so the mismatch is not completely silent.
-        let installed_pq = existing.kx_groups.iter().any(|g| {
-            format!("{:?}", g.name()).contains("MLKEM")
-                || format!("{:?}", g.name()).contains("Kyber")
-        });
-        if installed_pq != pq {
-            tracing::warn!(
-                requested_pq = pq,
-                installed_pq = installed_pq,
-                "crypto provider already installed with a different post-quantum setting; OPENTUN_POST_QUANTUM ignored"
-            );
-        }
-        return;
-    }
-    if pq {
-        if let Err(err) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
+    // Attempt to select aws-lc-rs; this is a no-op (AlreadyInstalled) when
+    // another provider was installed earlier by an embedding process.
+    let install_result = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // Only inspect an externally installed provider; a successful install
+    // above guarantees aws-lc-rs (which carries ML-KEM) is active.
+    if install_result.is_err() {
+        if let Some(existing) = rustls::crypto::CryptoProvider::get_default() {
+            let has_mlkem = existing
+                .kx_groups
+                .iter()
+                .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+            if !has_mlkem {
+                tracing::warn!(
+                    "crypto provider already installed without ML-KEM support; aws-lc-rs features may be unavailable"
+                );
+            }
+        } else if let Err(err) = install_result {
             tracing::warn!(?err, "failed to install aws-lc-rs crypto provider");
-        }
-    } else {
-        if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
-            tracing::warn!(?err, "failed to install ring crypto provider");
         }
     }
 }
@@ -1017,6 +995,18 @@ pub fn peek_sni(data: &[u8]) -> Option<String> {
 }
 
 #[cfg(test)]
+mod install_crypto_tests {
+    use super::*;
+
+    #[test]
+    fn install_crypto_runs() {
+        install_crypto();
+        // Calling again is a no-op and must not panic.
+        install_crypto();
+    }
+}
+
+#[cfg(test)]
 mod cert_reload_tests {
     use super::*;
 
@@ -1170,4 +1160,34 @@ pub fn control_sync_mtls_server_config(
     key: &str,
 ) -> Result<Arc<ServerConfig>> {
     mtls_server_config_pem(ca, cert, key)
+}
+
+#[cfg(not(feature = "dev-tls"))]
+pub fn dev_client_config() -> Arc<ClientConfig> {
+    install_crypto();
+    client_config(None, None).unwrap_or_else(|_| {
+        panic!("dev-tls disabled: no CA roots available; provide a ca_path or enable webpki-roots")
+    })
+}
+
+#[cfg(not(feature = "dev-tls"))]
+pub fn dev_http2_client_config() -> Arc<ClientConfig> {
+    install_crypto();
+    #[cfg(feature = "webpki-roots")]
+    let mut roots = rustls::RootCertStore::empty();
+    #[cfg(not(feature = "webpki-roots"))]
+    let roots = rustls::RootCertStore::empty();
+    #[cfg(feature = "webpki-roots")]
+    {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    if roots.is_empty() {
+        panic!("dev-tls disabled: no CA roots available; provide a ca_path or enable webpki-roots");
+    }
+    let versions = supported_versions(None);
+    let mut cfg = ClientConfig::builder_with_protocol_versions(&versions)
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Arc::new(cfg)
 }

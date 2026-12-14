@@ -12,11 +12,9 @@ Config equivalents (edge): `cert_path`, `key_path`, `certs_dir`, `ca_path`, `tls
 
 ## Post-quantum
 
-Enable the ML-KEM post-quantum provider via env var:
-
-```sh
-OPENTUN_POST_QUANTUM=1 opentun-edge ...
-```
+Post-quantum ML-KEM is enabled when the installed crypto provider supports it
+(aws-lc-rs by default). If an embedding process has already installed a
+provider without ML-KEM, `install_crypto()` keeps that provider and only warns.
 
 ## Dev mode
 

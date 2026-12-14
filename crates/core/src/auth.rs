@@ -101,20 +101,45 @@ pub fn verify_token(token: &str, hash: &str) -> bool {
 }
 
 /// Constant-time-ish generic verifier that auto-detects Argon2id PHC vs legacy
-/// SHA-256 hex (64 hex chars) vs raw constant-time string compare.
+/// SHA-256 hex (64 hex chars). Plaintext comparison is allowed when:
+/// - Running in a debug build (cargo test / dev), OR
+/// - OPENTUN_DEV_MODE=1 is set, OR
+/// - OPENTUN_ALLOW_PLAINTEXT_SECRETS=1 is set (explicit production opt-in)
+///
+/// This prevents accidental use of plaintext secrets in production while still
+/// allowing deployments that intentionally configure plaintext tokens to opt in
+/// via an explicit, documented environment variable.
 pub fn verify_secret_auto(secret: &[u8], expected: &str) -> bool {
     let expected = expected.trim();
     if expected.starts_with("$argon2") {
         verify_secret_argon2(secret, expected)
+    } else if !expected.is_empty() && plaintext_allowed() {
+        use subtle::ConstantTimeEq;
+        // If the expected value is a plaintext token (including one that
+        // happens to be 64 hex chars), accept an exact match before trying
+        // to interpret it as a SHA-256 hash.
+        if secret.ct_eq(expected.as_bytes()).into() {
+            return true;
+        }
+        if let Some(h) = hex_decode_32(expected) {
+            verify_secret(secret, &h)
+        } else {
+            false
+        }
     } else if let Some(h) = hex_decode_32(expected) {
         verify_secret(secret, &h)
-    } else if !expected.is_empty() {
-        use subtle::ConstantTimeEq;
-        // constant-time compare of the raw expected string (for plaintext tokens in dev)
-        secret.ct_eq(expected.as_bytes()).into()
     } else {
         false
     }
+}
+
+fn plaintext_allowed() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1")
+        || std::env::var("OPENTUN_ALLOW_PLAINTEXT_SECRETS")
+            .ok()
+            .as_deref()
+            == Some("1")
 }
 
 /// Alias.
@@ -353,3 +378,164 @@ pub fn verify_hash(secret: &[u8], hash: &str) -> bool {
 
 // Re-export JWT helpers for convenience.
 pub use crate::jwt::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        dev: Option<String>,
+        allow: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dev = std::env::var("OPENTUN_DEV_MODE").ok();
+            let allow = std::env::var("OPENTUN_ALLOW_PLAINTEXT_SECRETS").ok();
+            std::env::remove_var("OPENTUN_DEV_MODE");
+            std::env::remove_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS");
+            Self {
+                dev,
+                allow,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.dev {
+                Some(v) => std::env::set_var("OPENTUN_DEV_MODE", v),
+                None => std::env::remove_var("OPENTUN_DEV_MODE"),
+            }
+            match &self.allow {
+                Some(v) => std::env::set_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS", v),
+                None => std::env::remove_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS"),
+            }
+        }
+    }
+
+    #[test]
+    fn hash_secret_roundtrip() {
+        let h = hash_secret(b"secret");
+        assert!(verify_secret(b"secret", &h));
+        assert!(!verify_secret(b"wrong", &h));
+    }
+
+    #[test]
+    fn hex_encode_decode_32() {
+        let b = [7u8; 32];
+        let s = hex_encode(&b);
+        assert_eq!(s.len(), 64);
+        assert_eq!(hex_decode_32(&s), Some(b));
+        assert!(hex_decode_32("zz").is_none());
+        assert!(hex_decode_32(&"0".repeat(63)).is_none());
+    }
+
+    #[test]
+    fn verify_secret_auto_detects() {
+        let legacy = hex_encode(&hash_secret(b"pw"));
+        assert!(verify_secret_auto(b"pw", &legacy));
+        assert!(!verify_secret_auto(b"pw", ""));
+        let argon = hash_password("pw").unwrap();
+        assert!(verify_password("pw", &argon));
+        assert!(verify_secret_auto(b"pw", &argon));
+        // plaintext dev token compare (allowed in debug builds or with explicit opt-in)
+        #[cfg(debug_assertions)]
+        assert!(verify_secret_auto(b"devtoken", "devtoken"));
+        #[cfg(not(debug_assertions))]
+        assert!(!verify_secret_auto(b"devtoken", "devtoken"));
+    }
+
+    #[test]
+    fn verify_secret_auto_plaintext_mode() {
+        // In debug builds plaintext is allowed by default; in release builds it
+        // is rejected unless OPENTUN_DEV_MODE=1 or
+        // OPENTUN_ALLOW_PLAINTEXT_SECRETS=1 is set.
+        let _guard = EnvGuard::new();
+        #[cfg(debug_assertions)]
+        assert!(plaintext_allowed());
+        #[cfg(not(debug_assertions))]
+        assert!(!plaintext_allowed());
+    }
+
+    #[test]
+    fn verify_secret_auto_plaintext_opt_in() {
+        // Explicit opt-in via env var enables plaintext comparison in any build.
+        let _guard = EnvGuard::new();
+
+        #[cfg(not(debug_assertions))]
+        assert!(!plaintext_allowed());
+
+        std::env::set_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS", "1");
+        assert!(plaintext_allowed());
+        assert!(verify_secret_auto(b"devtoken", "devtoken"));
+
+        std::env::remove_var("OPENTUN_ALLOW_PLAINTEXT_SECRETS");
+    }
+
+    #[test]
+    fn argon_aliases() {
+        let h = hash_token("t").unwrap();
+        assert!(verify_token("t", &h));
+        let h2 = argon2_hash(b"x").unwrap();
+        assert!(verify_argon2id(b"x", &h2));
+    }
+
+    #[test]
+    fn rotation() {
+        let cur = hash_secret(b"old");
+        let curhex = hex_encode(&cur);
+        let prevhex = hex_encode(&hash_secret(b"older"));
+        assert!(verify_secret_rotation(
+            b"old",
+            Some(&curhex),
+            Some(&prevhex)
+        ));
+        assert!(verify_secret_rotation(
+            b"older",
+            Some(&curhex),
+            Some(&prevhex)
+        ));
+        assert!(!verify_secret_rotation(
+            b"nope",
+            Some(&curhex),
+            Some(&prevhex)
+        ));
+        // bytes
+        assert!(verify_secret_rotation_bytes(b"old", Some(&cur), None));
+    }
+
+    #[test]
+    fn secret_rotation_container() {
+        let h = hash_password("pw").unwrap();
+        let mut r = SecretRotation::new(Some(h.clone()));
+        assert!(r.verify(b"pw"));
+        let h2 = hash_password("pw2").unwrap();
+        r.rotate(h2);
+        assert!(r.verify(b"pw2"));
+        assert!(r.verify(b"pw")); // previous still valid
+    }
+
+    #[test]
+    fn rate_limiter_basic() {
+        let rl = RateLimiter::new(2, std::time::Duration::from_secs(60));
+        assert!(rl.check("k"));
+        assert!(rl.check("k"));
+        assert!(!rl.check("k"));
+        rl.reset("k");
+        assert!(rl.check("k"));
+        rl.cleanup();
+    }
+
+    #[test]
+    fn test_ct_eq_str() {
+        assert!(ct_eq_str("abc", "abc"));
+        assert!(!ct_eq_str("abc", "abd"));
+    }
+}

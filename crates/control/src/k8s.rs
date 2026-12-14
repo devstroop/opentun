@@ -1,7 +1,7 @@
 //! Minimal Kubernetes Ingress controller slice for opentun.
 //!
 //! Watches (polls) `Ingress` resources in a namespace/all namespaces and syncs
-//! their hostnames to tunnel-id mappings into an [`crate::registry::ControlState`].
+//! their hostnames to tunnel-id mappings into an [`ControlState`].
 //!
 //! Tunnel id is resolved from an Ingress annotation (default
 //! `opentun.io/tunnel-id`, value is a 32-char hex string encoding 16 bytes).
@@ -21,6 +21,11 @@ use tracing::{info, warn};
 
 /// Default annotation carrying the tunnel id (32 hex chars).
 pub const DEFAULT_TUNNEL_ID_ANNOTATION: &str = "opentun.io/tunnel-id";
+
+/// Path to the heartbeat file written by the k8s controller after each
+/// successful reconciliation.  Both the writer (in this module) and the
+/// reader (in the opentun-k8s binary) must reference this same path.
+pub const K8S_HEARTBEAT_PATH: &str = "/tmp/opentun-k8s-heartbeat";
 
 /// Configuration for the Kubernetes ingress controller.
 #[derive(Clone, Debug)]
@@ -361,6 +366,7 @@ pub struct K8sController {
     config: K8sConfig,
     state: Arc<ControlState>,
     managed: Arc<Mutex<HashSet<String>>>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
     edge_client: Option<Arc<EdgePushClient>>,
 }
 
@@ -371,6 +377,7 @@ impl K8sController {
             config,
             state,
             managed: Arc::new(Mutex::new(HashSet::new())),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             edge_client,
         }
     }
@@ -454,6 +461,7 @@ impl K8sController {
 
     /// Perform a single sync pass. Returns number of host mappings applied.
     pub async fn sync_once(&self) -> anyhow::Result<usize> {
+        let _guard = self.sync_lock.lock().await;
         let client = self.build_client().await?;
         let ingresses = self.list_ingresses(&client).await?;
         let filtered: Vec<Ingress> = ingresses
@@ -471,9 +479,7 @@ impl K8sController {
             (n, upserts, removals)
         };
         if let Some(ec) = &self.edge_client {
-            if let Err(e) = ec.push_changes(&upserts, &removals).await {
-                warn!(%e, "edge push failed during sync; continuing");
-            }
+            ec.push_changes(&upserts, &removals).await?;
         }
         info!(mappings = n, "k8s ingress sync complete");
         Ok(n)
@@ -490,6 +496,7 @@ impl K8sController {
 
     /// Sync from an explicit list of ingresses (offline/test friendly).
     pub async fn sync_ingresses(&self, ingresses: &[Ingress]) -> usize {
+        let _guard = self.sync_lock.lock().await;
         let filtered: Vec<Ingress> = ingresses
             .iter()
             .filter(|&i| ingress_class_matches(i, &self.config))
@@ -577,6 +584,19 @@ impl K8sController {
             match self.sync_once().await {
                 Ok(_) => {
                     backoff = self.config.poll_interval;
+                    // Write a heartbeat file so liveness/readiness probes can
+                    // verify that reconciliation is actually progressing, not
+                    // just that the process is alive.
+                    let heartbeat_data = format!(
+                        "{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                    );
+                    if let Err(e) = tokio::fs::write(K8S_HEARTBEAT_PATH, heartbeat_data).await {
+                        warn!(%e, "failed to write k8s controller heartbeat file");
+                    }
                 }
                 Err(e) => {
                     warn!(%e, "k8s ingress sync failed");

@@ -1219,7 +1219,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
         rustls::crypto::CryptoProvider::get_default()
             .map(|p| p.signature_verification_algorithms.supported_schemes())
             .unwrap_or_else(|| {
-                rustls::crypto::ring::default_provider()
+                rustls::crypto::aws_lc_rs::default_provider()
                     .signature_verification_algorithms
                     .supported_schemes()
             })
@@ -2341,5 +2341,17 @@ mod tests {
         assert!(!validate_http1_head("GET", "/path", &headers));
         let headers = vec![("X".to_string(), b"v\r\n".to_vec())];
         assert!(!validate_http1_head("GET", "/path", &headers));
+    }
+
+    #[test]
+    fn verify_jwt_hs_invalid() {
+        use opentun_core::config::OriginJwtConfig;
+        let cfg = OriginJwtConfig::default();
+        assert!(!verify_jwt(&cfg, "", "token"));
+        let cfg2 = OriginJwtConfig {
+            algorithm: Some("HS256".into()),
+            ..Default::default()
+        };
+        assert!(!verify_jwt(&cfg2, "secret", "not-a-jwt"));
     }
 }

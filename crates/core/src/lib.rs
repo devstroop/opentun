@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 //! Shared primitives for opentun: transport trait, TLS, config, shutdown, metrics.
 
 pub mod audit;

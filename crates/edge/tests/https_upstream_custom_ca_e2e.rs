@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+#![cfg(feature = "dev-tls")]
 use arc_swap::ArcSwap;
 use opentun_edge::registry::EdgeState;
 use opentun_edge::server::{run_edge, EdgeConfig};
@@ -16,6 +18,38 @@ fn run(cmd: &mut Command) {
 
 #[tokio::test]
 async fn https_upstream_custom_ca_e2e() {
+    // Skip when dev-tls is unavailable (no-default-features builds).
+    let mut probe = match std::process::Command::new(env!("CARGO_BIN_EXE_opentun-edge"))
+        .args([
+            "--dev-mode",
+            "--listen",
+            "127.0.0.1:0",
+            "--admin-listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    if let Ok(Some(status)) = probe.try_wait() {
+        use std::io::Read;
+        let mut stderr = String::new();
+        if let Some(mut e) = probe.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        let _ = probe.wait();
+        if stderr.contains("dev-tls") || stderr.contains("dev tls") {
+            return;
+        }
+        panic!("edge probe exited unexpectedly ({status}): {stderr}");
+    }
+    let _ = probe.kill();
+    let _ = probe.wait();
+
     opentun_core::tls::install_crypto();
     // Generate a CA and a server cert signed by it.
     let dir = std::env::temp_dir().join(format!("opentun-ca-test-{}", std::process::id()));

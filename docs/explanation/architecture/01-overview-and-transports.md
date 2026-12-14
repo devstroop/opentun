@@ -25,7 +25,7 @@ flowchart LR
 | **L4: Application & Proxy** | HTTP/1.1 & HTTP/2, WebSocket, TCP Bastion, SOCKS5, HTTP CONNECT, UDP sessions, L3 IP/ICMP | `crates/edge/src/{eyeball,tcp_edge,lib}.rs`, `crates/origin/src/proxy.rs` |
 | **L3: Wire Framing & RPC** | `FrameCodec` (4B BE len, 16 MiB max) + `postcard` `Envelope`; `[session_id: u64 BE][payload]` datagrams | `crates/proto/src/{lib,packet,validation}.rs` |
 | **L2: `TunnelTransport`** | `QuinnTransport` (QUIC + datagrams) → `Http2Transport` (ALPN/CONNECT) → `YamuxTransport` (TLS+TCP) → WebSocket; raced via `transport/racing.rs` | `crates/core/src/transport/{mod,quic,http2,yamux,racing}.rs` |
-| **L1: Security & Telemetry** | `rustls` + `OPENTUN_POST_QUANTUM` (ML-KEM), Argon2id, mTLS, JWT policy, `CircuitBreaker`, `StreamLimiter`, Prometheus | `crates/core/src/{tls,auth,jwt,circuit_breaker,backpressure,metrics}.rs` |
+| **L1: Security & Telemetry** | `rustls` + aws-lc-rs (ML-KEM, always enabled), Argon2id, mTLS, JWT policy, `CircuitBreaker`, `StreamLimiter`, Prometheus | `crates/core/src/{tls,auth,jwt,circuit_breaker,backpressure,metrics}.rs` |
 
 ### Transport Fallback Racing (`crates/core/src/transport/racing.rs`)
 `OriginConnection` and `opentun-client` can race/fall back across ordered transport candidates (`quic://` → `h2://` / `https://` → `tcp://` Yamux → `ws://`) when UDP/QUIC is blocked by strict firewalls.

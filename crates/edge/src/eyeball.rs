@@ -335,6 +335,45 @@ async fn handle_request_inner(
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     let (parts, body) = req.into_parts();
+    // Reject conflicting duplicate Content-Length headers (request smuggling).
+    if parts
+        .headers
+        .get_all(hyper::header::CONTENT_LENGTH)
+        .iter()
+        .count()
+        > 1
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // Reject comma-containing Content-Length values, which can split into
+    // conflicting lengths.
+    if parts
+        .headers
+        .get_all(hyper::header::CONTENT_LENGTH)
+        .iter()
+        .any(|v| v.to_str().map(|s| s.contains(',')).unwrap_or(true))
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // Reject duplicate Transfer-Encoding headers (request smuggling).
+    if parts
+        .headers
+        .get_all(hyper::header::TRANSFER_ENCODING)
+        .iter()
+        .count()
+        > 1
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // Reject comma-containing Transfer-Encoding values (smuggling).
+    if parts
+        .headers
+        .get_all(hyper::header::TRANSFER_ENCODING)
+        .iter()
+        .any(|v| v.to_str().map(|s| s.contains(',')).unwrap_or(true))
+    {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
     // Bound request body size to avoid unbounded buffering.
     const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
     if let Some(cl) = parts
@@ -362,12 +401,31 @@ async fn handle_request_inner(
     if collected.len() > MAX_BODY_BYTES {
         return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
     }
-    let has_body = parts
+    // Parse Content-Length strictly: a non-numeric or missing value means
+    // "no body from Content-Length" (per HTTP spec, malformed values are
+    // ignored). Transfer-Encoding or non-empty collected body still implies
+    // a body.
+    let original_content_length = parts
         .headers
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() != "0")
-        .unwrap_or(false)
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let transfer_encoding = parts.headers.get(hyper::header::TRANSFER_ENCODING);
+    let mut content_length = original_content_length;
+    // Reject ambiguous requests carrying both Content-Length and
+    // Transfer-Encoding (request smuggling).
+    if original_content_length.is_some() && transfer_encoding.is_some() {
+        return Ok(error_response(StatusCode::BAD_REQUEST));
+    }
+    // HTTP/2 (or malformed HTTP/1.1) requests may carry a body without a
+    // valid Content-Length. Synthesize one from the collected bytes so the
+    // forwarded HTTP/1.1 headers can frame the body correctly.
+    let synthesized =
+        content_length.is_none() && transfer_encoding.is_none() && !collected.is_empty();
+    if synthesized {
+        content_length = Some(collected.len());
+    }
+    let has_body = content_length.map(|cl| cl > 0).unwrap_or(false)
         || parts.headers.contains_key(hyper::header::TRANSFER_ENCODING)
         || !collected.is_empty();
 
@@ -405,6 +463,29 @@ async fn handle_request_inner(
         })
         .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
         .collect();
+    // Strip malformed Content-Length entries in all cases so invalid framing
+    // is never forwarded.
+    headers.retain(|(k, v)| {
+        if k.eq_ignore_ascii_case("content-length") {
+            std::str::from_utf8(v)
+                .ok()
+                .map(|s| s.trim().parse::<usize>().is_ok())
+                .unwrap_or(false)
+        } else {
+            true
+        }
+    });
+    // Ensure a (possibly synthesized) Content-Length is forwarded for framing.
+    let need_push_cl = synthesized
+        || (content_length.is_some()
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length")));
+    if need_push_cl {
+        if let Some(cl) = content_length {
+            headers.push(("Content-Length".into(), cl.to_string().into_bytes()));
+        }
+    }
     if let Some(c) = &jwt_claims {
         if let Some(sub) = &c.sub {
             headers.push(("X-Opentun-User".into(), sub.as_bytes().to_vec()));
@@ -440,6 +521,7 @@ async fn handle_request_inner(
         uri: parts.uri.to_string(),
         headers,
         has_body,
+        content_length,
     };
     if send_proto(&mut framed, MessageKind::HttpRequestHead, &http_head)
         .await
@@ -1357,4 +1439,36 @@ async fn bridge_ws_edge(
     }
     let _ = shutdown_upgraded(&mut upgraded).await;
     let _ = sink.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_basic() {
+        assert_eq!(percent_encode("a/b c"), "a/b%20c");
+    }
+
+    #[test]
+    fn safe_redirect_valid() {
+        assert_eq!(safe_redirect("/foo?x=1"), "/foo?x=1");
+        assert_eq!(safe_redirect("http://evil"), "/");
+        assert_eq!(safe_redirect("//evil"), "/");
+        assert_eq!(safe_redirect("/\\evil"), "/");
+    }
+
+    #[test]
+    fn url_decode_basic() {
+        assert_eq!(url_decode("a+b%20c"), "a b c");
+        assert_eq!(url_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn base64_url_encode_roundtrip_len() {
+        let s = base64_url_encode(b"abc");
+        assert_eq!(s, "YWJj");
+        let h = base64_url_sha256("abc");
+        assert!(!h.is_empty());
+    }
 }

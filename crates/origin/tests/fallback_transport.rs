@@ -1,3 +1,4 @@
+#![cfg(feature = "dev-tls")]
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
@@ -60,6 +61,38 @@ fn bin(name: &str) -> std::path::PathBuf {
 
 #[test]
 fn origin_connects_via_tcp_fallback() {
+    // Skip when dev-tls is unavailable.
+    let mut probe = match Command::new(bin("opentun-edge"))
+        .args([
+            "--dev-mode",
+            "--listen",
+            "127.0.0.1:0",
+            "--admin-listen",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    std::thread::sleep(Duration::from_millis(3000));
+    if let Ok(Some(status)) = probe.try_wait() {
+        use std::io::Read;
+        let mut stderr = String::new();
+        if let Some(mut e) = probe.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        let _ = probe.wait();
+        if stderr.contains("dev-tls") || stderr.contains("dev tls") {
+            return;
+        }
+        panic!("edge probe exited unexpectedly ({status}): {stderr}");
+    }
+    let _ = probe.kill();
+    let _ = probe.wait();
+
     let port = 19000 + (std::process::id() % 1000);
     let listen = format!("127.0.0.1:{}", port);
     let addr: SocketAddr = listen.parse().unwrap();

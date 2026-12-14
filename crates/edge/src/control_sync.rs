@@ -238,3 +238,75 @@ pub async fn run_control_sync(client: ControlSyncClient) {
 pub type ControlSync = ControlSyncClient;
 pub type ThinEdgeControlSync = ControlSyncClient;
 pub type ControlSyncRunner = ControlSyncClient;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_builder() {
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st)
+            .with_signing_key(b"key".to_vec())
+            .with_unsigned(true)
+            .with_shutdown(tokio_util::sync::CancellationToken::new());
+        assert_eq!(c.endpoint, "127.0.0.1:1");
+        assert!(c.allow_unsigned);
+        assert!(!c.signing_key.is_empty());
+    }
+
+    /// Test that unsigned control sync follows build mode: allowed in debug
+    /// builds, rejected in release builds without explicit opt-in.
+    #[test]
+    fn unsigned_allowed_dev_env() {
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st);
+        #[cfg(debug_assertions)]
+        assert!(
+            c.unsigned_allowed(),
+            "debug builds allow unsigned by default"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            !c.unsigned_allowed(),
+            "release builds require explicit opt-in for unsigned"
+        );
+    }
+
+    /// Test that explicit allow_unsigned flag works regardless of build mode.
+    #[test]
+    fn unsigned_allowed_explicit_flag() {
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st).with_unsigned(true);
+        assert!(c.unsigned_allowed());
+        assert!(c.allow_unsigned);
+    }
+
+    /// Test that without explicit flag, unsigned depends on dev mode.
+    #[test]
+    fn unsigned_requires_dev_mode_or_explicit_flag() {
+        // Isolate from process-wide env vars that opt into unsigned mode.
+        let prev_dev = std::env::var("OPENTUN_DEV_MODE").ok();
+        let prev_unsigned = std::env::var("OPENTUN_ALLOW_UNSIGNED_SNAPSHOTS").ok();
+        std::env::remove_var("OPENTUN_DEV_MODE");
+        std::env::remove_var("OPENTUN_ALLOW_UNSIGNED_SNAPSHOTS");
+
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let c = ControlSyncClient::new("127.0.0.1:1", st);
+        let allowed = c.unsigned_allowed();
+        #[cfg(debug_assertions)]
+        assert!(allowed, "debug builds allow unsigned by default");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            !allowed,
+            "release builds require explicit opt-in for unsigned"
+        );
+
+        if let Some(v) = prev_dev {
+            std::env::set_var("OPENTUN_DEV_MODE", v);
+        }
+        if let Some(v) = prev_unsigned {
+            std::env::set_var("OPENTUN_ALLOW_UNSIGNED_SNAPSHOTS", v);
+        }
+    }
+}

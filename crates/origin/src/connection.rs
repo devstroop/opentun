@@ -433,7 +433,7 @@ async fn control_loop(
                                             };
                                             let _ = write_frame(
                                                 &mut send,
-                                                &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap()),
+                                                &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode")),
                                             )
                                             .await;
                                             let _ = send.finish();
@@ -447,7 +447,7 @@ async fn control_loop(
                                         match connect_result {
                                             Ok(Ok(mut tcp)) => {
                                                 let ack = TcpAck { ok: true, error: None };
-                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
+                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode"))).await;
                                                 let (mut tr, mut tw) = tcp.split();
                                                 let c1 = tokio::io::copy(&mut recv, &mut tw);
                                                 let c2 = tokio::io::copy(&mut tr, &mut send);
@@ -456,7 +456,7 @@ async fn control_loop(
                                             }
                                             Ok(Err(e)) => {
                                                 let ack = TcpAck { ok: false, error: Some(e.to_string()) };
-                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
+                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode"))).await;
                                                 let _ = send.finish();
                                             }
                                             Err(_) => {
@@ -464,7 +464,7 @@ async fn control_loop(
                                                     ok: false,
                                                     error: Some("connect timeout".into()),
                                                 };
-                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).unwrap())).await;
+                                                let _ = write_frame(&mut send, &Envelope::new(MessageKind::TcpAck, opentun_proto::encode(&ack).expect("proto encode"))).await;
                                                 let _ = send.finish();
                                             }
                                         }
@@ -481,7 +481,6 @@ async fn control_loop(
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
                                 let config = config.clone();
-                                let http_upstream = http_upstream;
                                 tokio::spawn(async move {
                                     let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
                                         handle_http_proxy(send, recv, head, http_upstream, &config, zero_copy).await;
@@ -763,7 +762,7 @@ async fn handle_http_proxy(
             .as_ref()
             .and_then(|s| s.parse().ok())
     });
-    if upstream.is_none() {
+    let Some(upstream) = upstream else {
         let resp = HttpResponseHead {
             status: 502,
             headers: vec![],
@@ -773,7 +772,7 @@ async fn handle_http_proxy(
             &mut send,
             &Envelope::new(
                 MessageKind::HttpResponseHead,
-                opentun_proto::encode(&resp).unwrap(),
+                opentun_proto::encode(&resp).expect("proto encode"),
             ),
         )
         .await;
@@ -781,14 +780,16 @@ async fn handle_http_proxy(
             let end = BodyEnd { trailers: vec![] };
             let _ = write_frame(
                 &mut send,
-                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+                &Envelope::new(
+                    MessageKind::BodyEnd,
+                    opentun_proto::encode(&end).expect("proto encode"),
+                ),
             )
             .await;
         }
         let _ = send.finish();
         return;
-    }
-    let upstream = upstream.unwrap();
+    };
     // Enforce target ACLs on this origin proxy path (fail-closed).
     let target = if upstream.is_ipv6() {
         format!("[{}]:{}", upstream.ip(), upstream.port())
@@ -806,7 +807,7 @@ async fn handle_http_proxy(
             &mut send,
             &Envelope::new(
                 MessageKind::HttpResponseHead,
-                opentun_proto::encode(&resp).unwrap(),
+                opentun_proto::encode(&resp).expect("proto encode"),
             ),
         )
         .await;
@@ -814,7 +815,10 @@ async fn handle_http_proxy(
             let end = BodyEnd { trailers: vec![] };
             let _ = write_frame(
                 &mut send,
-                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+                &Envelope::new(
+                    MessageKind::BodyEnd,
+                    opentun_proto::encode(&end).expect("proto encode"),
+                ),
             )
             .await;
         }
@@ -838,7 +842,7 @@ async fn handle_http_proxy(
                 &mut send,
                 &Envelope::new(
                     MessageKind::HttpResponseHead,
-                    opentun_proto::encode(&resp).unwrap(),
+                    opentun_proto::encode(&resp).expect("proto encode"),
                 ),
             )
             .await;
@@ -846,7 +850,10 @@ async fn handle_http_proxy(
                 let end = BodyEnd { trailers: vec![] };
                 let _ = write_frame(
                     &mut send,
-                    &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+                    &Envelope::new(
+                        MessageKind::BodyEnd,
+                        opentun_proto::encode(&end).expect("proto encode"),
+                    ),
                 )
                 .await;
             }
@@ -865,7 +872,7 @@ async fn handle_http_proxy(
             &mut send,
             &Envelope::new(
                 MessageKind::HttpResponseHead,
-                opentun_proto::encode(&resp).unwrap(),
+                opentun_proto::encode(&resp).expect("proto encode"),
             ),
         )
         .await;
@@ -873,7 +880,10 @@ async fn handle_http_proxy(
             let end = BodyEnd { trailers: vec![] };
             let _ = write_frame(
                 &mut send,
-                &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+                &Envelope::new(
+                    MessageKind::BodyEnd,
+                    opentun_proto::encode(&end).expect("proto encode"),
+                ),
             )
             .await;
         }
@@ -1036,7 +1046,7 @@ async fn handle_http_proxy(
         &mut send,
         &Envelope::new(
             MessageKind::HttpResponseHead,
-            opentun_proto::encode(&resp).unwrap(),
+            opentun_proto::encode(&resp).expect("proto encode"),
         ),
     )
     .await;
@@ -1134,7 +1144,7 @@ async fn handle_http_proxy(
                         &mut send,
                         &Envelope::new(
                             MessageKind::BodyChunk,
-                            opentun_proto::encode(&chunk).unwrap(),
+                            opentun_proto::encode(&chunk).expect("proto encode"),
                         ),
                     )
                     .await
@@ -1169,7 +1179,7 @@ async fn handle_http_proxy(
                     &mut send,
                     &Envelope::new(
                         MessageKind::BodyChunk,
-                        opentun_proto::encode(&chunk).unwrap(),
+                        opentun_proto::encode(&chunk).expect("proto encode"),
                     ),
                 )
                 .await
@@ -1199,7 +1209,7 @@ async fn handle_http_proxy(
                     &mut send,
                     &Envelope::new(
                         MessageKind::BodyChunk,
-                        opentun_proto::encode(&chunk).unwrap(),
+                        opentun_proto::encode(&chunk).expect("proto encode"),
                     ),
                 )
                 .await
@@ -1214,7 +1224,10 @@ async fn handle_http_proxy(
         let end = BodyEnd { trailers: vec![] };
         let _ = write_frame(
             &mut send,
-            &Envelope::new(MessageKind::BodyEnd, opentun_proto::encode(&end).unwrap()),
+            &Envelope::new(
+                MessageKind::BodyEnd,
+                opentun_proto::encode(&end).expect("proto encode"),
+            ),
         )
         .await;
     }
@@ -1325,5 +1338,15 @@ mod connection_validation_tests {
         assert!(!validate_http_request_head("", "/", &[]));
         assert!(!validate_http_request_head("GET", "", &[]));
         assert!(!validate_http_request_head("GET", "/a b", &[]));
+    }
+
+    #[test]
+    fn invalid_header_name_or_value() {
+        let headers = vec![("Bad:Name".to_string(), b"v".to_vec())];
+        assert!(!validate_http_request_head("GET", "/", &headers));
+        let headers = vec![("X".to_string(), b"v\r\n".to_vec())];
+        assert!(!validate_http_request_head("GET", "/", &headers));
+        let headers = vec![("".to_string(), b"v".to_vec())];
+        assert!(!validate_http_request_head("GET", "/", &headers));
     }
 }

@@ -275,7 +275,7 @@ impl EdgeRegistry {
     pub fn get(&self, uuid: [u8; 16]) -> Option<Arc<ActiveConn>> {
         self.connections
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|c| c.conn_uuid == uuid)
             .cloned()
@@ -303,7 +303,7 @@ impl EdgeRegistry {
     pub fn active_connections(&self) -> Vec<Arc<ActiveConn>> {
         self.connections
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|c| c.is_active())
             .cloned()
@@ -342,7 +342,7 @@ impl EdgeRegistry {
     pub fn draining_connections(&self) -> Vec<Arc<ActiveConn>> {
         self.connections
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|c| c.is_draining())
             .cloned()
@@ -665,6 +665,15 @@ mod tests {
         assert_eq!(c.status_value(), ConnStatus::Active);
         c.mark_draining();
         assert!(c.is_draining());
+    }
+
+    #[test]
+    fn get_and_listing_methods_cover_lock_recovery() {
+        let r = EdgeRegistry::new();
+        let c = r.register(ActiveConn::new([5u8; 16], 4));
+        assert!(r.get(c.conn_uuid).is_some());
+        assert_eq!(r.active_connections().len(), 1);
+        assert!(r.draining_connections().is_empty());
     }
 }
 

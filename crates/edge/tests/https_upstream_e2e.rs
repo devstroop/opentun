@@ -1,3 +1,4 @@
+#![cfg(feature = "dev-tls")]
 use arc_swap::ArcSwap;
 use opentun_core::tls::dev_server_config;
 use opentun_edge::registry::EdgeState;

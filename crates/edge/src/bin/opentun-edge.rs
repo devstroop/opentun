@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 use clap::Parser;
 use opentun_edge::{run_edge_binary, EdgeArgs};
 

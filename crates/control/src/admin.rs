@@ -549,6 +549,7 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/health", get(health))
         .route("/healthz", get(health))
         .route("/ready", get(ready))
+        .route("/readyz", get(ready))
         .route("/version", get(version))
         .route("/metrics", get(metrics_handler))
         .route("/admin/tunnels", get(list_tunnels))
@@ -793,15 +794,12 @@ async fn ping(
 async fn health(
     Extension(state): Extension<Arc<AdminState>>,
     headers: HeaderMap,
-    Query(q): Query<AuthQuery>,
+    _q: Query<AuthQuery>,
     client_addr: ClientAddr,
 ) -> Response {
     let rate_key = admin_rate_key(&headers, client_addr);
     if !state.rate_limiter.check(&rate_key) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
-    if !admin_authorized(&state, &headers, &q, client_addr) {
-        return StatusCode::UNAUTHORIZED.into_response();
     }
     opentun_core::metrics::admin_status();
     Json(json!({
@@ -817,13 +815,10 @@ async fn health(
 
 async fn ready(
     Extension(state): Extension<Arc<AdminState>>,
-    headers: HeaderMap,
-    Query(q): Query<AuthQuery>,
-    client_addr: ClientAddr,
+    _headers: HeaderMap,
+    _q: Query<AuthQuery>,
+    _client_addr: ClientAddr,
 ) -> Response {
-    if !admin_authorized(&state, &headers, &q, client_addr) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     opentun_core::metrics::admin_status();
     let cordoned = state.registry.is_cordoned();
     let draining = !state.registry.draining_tunnels().is_empty();
@@ -835,13 +830,17 @@ async fn ready(
     } else {
         "ok"
     };
-    Json(json!({
+    let mut resp = Json(json!({
         "ready": ready,
         "status": status,
         "cordoned": cordoned,
         "draining_tunnels": state.registry.draining_tunnels(),
     }))
-    .into_response()
+    .into_response();
+    if !ready {
+        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    }
+    resp
 }
 
 async fn version(
@@ -1068,16 +1067,24 @@ async fn update_hostname_mappings(
     // mappings array
     let mut arrays_to_process: Vec<&serde_json::Value> = Vec::new();
     if body.get("mappings").and_then(|v| v.as_array()).is_some() {
-        arrays_to_process.push(body.get("mappings").unwrap());
+        if let Some(v) = body.get("mappings") {
+            arrays_to_process.push(v);
+        }
     }
     if body.get("hosts_list").and_then(|v| v.as_array()).is_some() {
-        arrays_to_process.push(body.get("hosts_list").unwrap());
+        if let Some(v) = body.get("hosts_list") {
+            arrays_to_process.push(v);
+        }
     }
     if body.get("items").and_then(|v| v.as_array()).is_some() {
-        arrays_to_process.push(body.get("items").unwrap());
+        if let Some(v) = body.get("items") {
+            arrays_to_process.push(v);
+        }
     }
     if body.get("data").and_then(|v| v.as_array()).is_some() {
-        arrays_to_process.push(body.get("data").unwrap());
+        if let Some(v) = body.get("data") {
+            arrays_to_process.push(v);
+        }
     }
     // if body itself is array handled below by arrays_to_process? body is object here.
     for arr in arrays_to_process {
@@ -1697,6 +1704,198 @@ mod tests {
         assert!(resp.contains("tunnel.drain"), "resp={resp}");
         assert!(resp.contains("token:bearer@"), "resp={resp}");
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_unauthenticated_endpoints_require_token() {
+        let registry = Registry::default();
+        let state = Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        for path in [
+            "/admin/tunnels",
+            "/admin/connections",
+            "/admin/registry",
+            "/admin/tenants",
+            "/admin/usage",
+            "/admin/audit",
+            "/admin/cordon",
+        ] {
+            let resp = send_http(
+                addr,
+                &format!(
+                    "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    path
+                ),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 401"),
+                "path={} resp={}",
+                path,
+                resp
+            );
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_read_endpoints_ok() {
+        let registry = Registry::default();
+        let state = Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        for path in ["/ping", "/health", "/healthz", "/ready", "/version"] {
+            let resp = send_http(addr, &format!("GET {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n", path)).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "path={} resp={}",
+                path,
+                resp
+            );
+        }
+        // authorized admin endpoints
+        for path in [
+            "/admin/tunnels",
+            "/admin/connections",
+            "/admin/registry",
+            "/admin/tenants",
+            "/admin/usage",
+            "/admin/audit?limit=5",
+            "/admin/cordon",
+        ] {
+            let resp = send_http(addr, &format!("GET {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n", path)).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "path={} resp={}",
+                path,
+                resp
+            );
+        }
+        // diagnostic bundle
+        let resp = send_http(addr, "GET /diagnostic/bundle HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        srv.abort();
+    }
+
+    /// Test that unauthenticated access is allowed ONLY when:
+    /// 1. No admin_token is configured (admin_token is None or empty)
+    /// 2. The server is bound to loopback (loopback=true)
+    ///
+    /// This is a deliberate development convenience: it allows local admin access
+    /// without a token when binding to 127.0.0.1. It MUST NOT be reachable via
+    /// a proxied/forwarded request because the loopback check is based on the
+    /// server's bind address, not the client's source IP.
+    #[tokio::test]
+    async fn admin_loopback_no_token_allowed() {
+        let registry = Registry::default();
+        let state = Arc::new(AdminState {
+            admin_token: None,
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let resp = send_http(
+            addr,
+            "GET /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        srv.abort();
+    }
+
+    /// Verify that non-loopback binding rejects unauthenticated requests even
+    /// when no admin_token is configured. This ensures the loopback allowance
+    /// cannot be bypassed by binding to 0.0.0.0 or a non-loopback interface.
+    #[tokio::test]
+    async fn admin_non_loopback_requires_token() {
+        let registry = Registry::default();
+        let state = Arc::new(AdminState {
+            admin_token: None,
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: false, // Non-loopback bind
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let resp = send_http(
+            addr,
+            "GET /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401") || resp.starts_with("HTTP/1.1 403"),
+            "resp={resp}"
+        );
         srv.abort();
     }
 }

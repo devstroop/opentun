@@ -1,3 +1,4 @@
+#![allow(deprecated, clippy::while_let_loop)]
 //! Wire protocol types and framing for opentun.
 //!
 //! All messages are serialized with `postcard` and framed with a
@@ -265,12 +266,97 @@ pub struct UnregisterDatagramSessionResponse {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HttpRequestHead {
     pub method: String,
     pub uri: String,
     pub headers: Vec<(String, Vec<u8>)>,
     pub has_body: bool,
+    /// Carried for in-process use only; deliberately not serialized so the
+    /// on-wire form stays at four fields for rolling-upgrade compatibility
+    /// with older peers (see custom Deserialize below).
+    #[serde(skip_serializing)]
+    pub content_length: Option<usize>,
+}
+
+// Custom Deserialize is required because postcard uses sequence-based encoding.
+// The on-wire form carries only the first four fields; `content_length` is an
+// in-process-only value that is never serialized, so older (four-field) peers
+// and any payload that omits the trailing field decode cleanly.
+impl<'de> serde::Deserialize<'de> for HttpRequestHead {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = HttpRequestHead;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "HttpRequestHead")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let method: String = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing method"))?;
+                let uri: String = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing uri"))?;
+                let headers: Vec<(String, Vec<u8>)> = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing headers"))?;
+                let has_body: bool = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::custom("missing has_body"))?;
+                // `content_length` is in-process-only and never on the wire.
+                // Legacy five-field payloads may carry a trailing value, which
+                // is ignored for rolling-upgrade compatibility; postcard does
+                // not require consuming the entire buffer.
+                let content_length: Option<usize> = None;
+                Ok(HttpRequestHead {
+                    method,
+                    uri,
+                    headers,
+                    has_body,
+                    content_length,
+                })
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut method: Option<String> = None;
+                let mut uri: Option<String> = None;
+                let mut headers: Option<Vec<(String, Vec<u8>)>> = None;
+                let mut has_body: Option<bool> = None;
+                let mut content_length: Option<usize> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "method" => method = Some(map.next_value()?),
+                        "uri" => uri = Some(map.next_value()?),
+                        "headers" => headers = Some(map.next_value()?),
+                        "has_body" => has_body = Some(map.next_value()?),
+                        "content_length" => content_length = map.next_value::<Option<usize>>()?,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(HttpRequestHead {
+                    method: method.ok_or_else(|| serde::de::Error::custom("missing method"))?,
+                    uri: uri.ok_or_else(|| serde::de::Error::custom("missing uri"))?,
+                    headers: headers.ok_or_else(|| serde::de::Error::custom("missing headers"))?,
+                    has_body: has_body
+                        .ok_or_else(|| serde::de::Error::custom("missing has_body"))?,
+                    content_length,
+                })
+            }
+        }
+        const FIELDS: &[&str] = &["method", "uri", "headers", "has_body"];
+        deserializer.deserialize_struct("HttpRequestHead", FIELDS, V)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -658,7 +744,7 @@ pub mod framing {
     }
 }
 
-/// Encode a QUIC/WS datagram frame: [u64 session_id (8B BE)][payload].
+/// Encode a QUIC/WS datagram frame: \[u64 session_id (8B BE)\]\[payload\].
 pub fn encode_datagram(session_id: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&session_id.to_be_bytes());

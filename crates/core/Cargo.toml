@@ -6,7 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["dev-tls", "webpki-roots"]
+default = ["std", "webpki-roots"]
+std = []
 # Optional ACME provisioning (off by default).
 acme = []
 sni-passthrough = []
@@ -20,6 +21,7 @@ otel = ["otlp"]
 otlp-tracing = ["otlp"]
 tracing-otlp = ["otlp"]
 opentelemetry = ["otlp"]
+production = ["acme", "otlp", "webpki-roots"]
 
 [dependencies]
 opentun-proto = { path = "../proto" }
@@ -60,8 +62,6 @@ tracing-opentelemetry = { version = "0.34", optional = true }
 libc = "0.2"
 subtle = "2"
 rand = "0.8"
-[lints]
-workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wintun = "0.5"

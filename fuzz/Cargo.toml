@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 libfuzzer-sys = "0.4"
 opentun-proto = { path = "../crates/proto" }
+opentun-core = { path = "../crates/core", default-features = false }
+opentun-edge = { path = "../crates/edge", default-features = false }
 bytes = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
 
@@ -28,4 +30,24 @@ harness = false
 [[bin]]
 name = "frame_decode"
 path = "fuzz_targets/frame_decode.rs"
+harness = false
+
+[[bin]]
+name = "dns_wire_parse"
+path = "fuzz_targets/dns_wire_parse.rs"
+harness = false
+
+[[bin]]
+name = "http_request_parse"
+path = "fuzz_targets/http_request_parse.rs"
+harness = false
+
+[[bin]]
+name = "connect_request_parse"
+path = "fuzz_targets/connect_request_parse.rs"
+harness = false
+
+[[bin]]
+name = "socks5_request_parse"
+path = "fuzz_targets/socks5_request_parse.rs"
 harness = false

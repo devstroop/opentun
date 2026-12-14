@@ -29,7 +29,6 @@ File example: `examples/origin.toml`. Schema (`OriginConfig`):
 | `ca_path` | string | `null` | CA bundle for verifying the edge. |
 | `pinned_cert` | string | `null` | Pinned edge certificate. |
 | `tls_min_version` | string | `null` | Minimum TLS version (`1.2` or `1.3`). |
-| `post_quantum` | bool | `false` | Use post-quantum crypto provider. |
 
 CLI flags (origin): `--edge`, `--config`, `--account-tag`, `--tunnel-secret`,
 `--ha-connections`, `--target`, `--account`, `--service-token`, `--dev-mode`,
@@ -66,7 +65,6 @@ File example: `examples/edge.toml`. Schema (`EdgeConfig`):
 | `ca_path` | string | `null` | CA bundle. |
 | `pinned_cert` | string | `null` | Pinned certificate. |
 | `tls_min_version` | string | `null` | Minimum TLS version. |
-| `post_quantum` | bool | `false` | Use post-quantum crypto provider. |
 
 CLI flags (edge): `--listen`, `--config`, `--service-token`,
 `--service-token-hash`, `--access-token`, `--access-token-hash`,
@@ -90,7 +88,6 @@ File example: `examples/client.toml`. Schema (`ClientConfig`):
 | `ca_path` | string | `null` | CA bundle for verifying the edge. |
 | `pinned_cert` | string | `null` | Pinned edge certificate. |
 | `tls_min_version` | string | `null` | Minimum TLS version. |
-| `post_quantum` | bool | `false` | Use post-quantum crypto provider. |
 
 CLI flags (client): `--config`, `--edge`, `--service-token`,
 `--local-listen`, `--target`, `--dev-mode`.
@@ -109,7 +106,6 @@ CLI flags (client): `--config`, `--edge`, `--service-token`,
 | `OPENTUN_L3_IFACE` | TUN interface name (default `tun-opentun`). |
 | `OPENTUN_L3_IP` | TUN IP address (origin default `10.0.0.1`, client default `10.0.0.2`). |
 | `OPENTUN_PRIVILEGED_E2E=1` | Enable privileged TUN integration tests. |
-| `OPENTUN_POST_QUANTUM=1` | Use post-quantum crypto provider. |
 | `OPENTUN_TUNNEL_SECRET` | Hashed into edge service token at startup. |
 | `OPENTUN_ACCESS_TOKEN` | Hashed into edge access token at startup. |
 | `OPENTUN_ACCESS_TOKEN_HASH` | Pre-hashed edge access token. |

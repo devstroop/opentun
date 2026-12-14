@@ -92,3 +92,47 @@ pub type DrainTracker = DrainController;
 pub type DrainHandle = DrainGuard;
 pub type InFlightTracker = DrainController;
 pub type InFlightGuard = DrainGuard;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_basic() {
+        let d = DrainController::new();
+        {
+            let _g = d.track();
+            assert_eq!(d.in_flight(), 1);
+        }
+        // drop triggers decrement
+        assert_eq!(d.in_flight(), 0);
+        d.drain().await;
+    }
+
+    #[tokio::test]
+    async fn drain_wait_for_zero() {
+        let d = DrainController::new();
+        let d2 = d.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            d2.decrement();
+        });
+        d.increment();
+        assert!(
+            d.drain_with_timeout(std::time::Duration::from_secs(1))
+                .await
+        );
+        assert_eq!(d.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_timeout() {
+        let d = DrainController::new();
+        d.increment();
+        assert!(
+            !d.drain_with_timeout(std::time::Duration::from_millis(10))
+                .await
+        );
+        d.decrement();
+    }
+}

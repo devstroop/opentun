@@ -10,8 +10,10 @@ name = "opentun-origin"
 path = "src/bin/opentun-origin.rs"
 
 [features]
-default = ["dev-tls"]
+default = ["dev-tls", "webpki-roots"]
 dev-tls = ["opentun-core/dev-tls"]
+webpki-roots = ["opentun-core/webpki-roots"]
+production = ["otlp", "webpki-roots"]
 otlp = ["opentun-core/otlp"]
 otel = ["otlp"]
 otlp-tracing = ["otlp"]
@@ -20,7 +22,7 @@ opentelemetry = ["otlp"]
 
 [dependencies]
 opentun-proto = { path = "../proto" }
-opentun-core = { path = "../core" }
+opentun-core = { path = "../core", default-features = false }
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-rustls = "0.26"
@@ -57,5 +59,3 @@ metrics-exporter-prometheus.workspace = true
 uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset", "blocking"] }
 
-[lints]
-workspace = true

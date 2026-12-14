@@ -1163,7 +1163,7 @@ impl ClientConfig {
     pub fn effective_allowed_targets(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut specified = false;
-        for v in [
+        for vec in [
             &self.allowed_targets,
             &self.target_acls,
             &self.app_target_acls,
@@ -1171,14 +1171,15 @@ impl ClientConfig {
             &self.allowed_app_targets,
             &self.app_allowed_targets,
             &self.target_allowlist,
-        ] {
-            if let Some(vec) = v {
-                specified = true;
-                for t in vec {
-                    let normalized = crate::normalize_ipv6_target(t);
-                    if !out.contains(&normalized) {
-                        out.push(normalized);
-                    }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            specified = true;
+            for t in vec {
+                let normalized = crate::normalize_ipv6_target(t);
+                if !out.contains(&normalized) {
+                    out.push(normalized);
                 }
             }
         }
@@ -1199,7 +1200,7 @@ impl EdgeConfig {
     pub fn effective_allowed_targets(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut specified = false;
-        for v in [
+        for vec in [
             &self.allowed_targets,
             &self.target_acls,
             &self.app_target_acls,
@@ -1207,14 +1208,15 @@ impl EdgeConfig {
             &self.allowed_app_targets,
             &self.app_allowed_targets,
             &self.target_allowlist,
-        ] {
-            if let Some(vec) = v {
-                specified = true;
-                for t in vec {
-                    let normalized = crate::normalize_ipv6_target(t);
-                    if !out.contains(&normalized) {
-                        out.push(normalized);
-                    }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            specified = true;
+            for t in vec {
+                let normalized = crate::normalize_ipv6_target(t);
+                if !out.contains(&normalized) {
+                    out.push(normalized);
                 }
             }
         }
@@ -1247,7 +1249,7 @@ impl OriginConfig {
     pub fn effective_allowed_targets(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut specified = false;
-        for v in [
+        for vec in [
             &self.allowed_targets,
             &self.target_acls,
             &self.app_target_acls,
@@ -1255,14 +1257,15 @@ impl OriginConfig {
             &self.allowed_app_targets,
             &self.app_allowed_targets,
             &self.target_allowlist,
-        ] {
-            if let Some(vec) = v {
-                specified = true;
-                for t in vec {
-                    let normalized = crate::normalize_ipv6_target(t);
-                    if !out.contains(&normalized) {
-                        out.push(normalized);
-                    }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            specified = true;
+            for t in vec {
+                let normalized = crate::normalize_ipv6_target(t);
+                if !out.contains(&normalized) {
+                    out.push(normalized);
                 }
             }
         }
@@ -1319,16 +1322,20 @@ mod tests_target_acl {
 
     #[test]
     fn client_config_normalizes() {
-        let mut cfg = ClientConfig::default();
-        cfg.allowed_targets = Some(vec!["::1:80".to_string()]);
+        let cfg = ClientConfig {
+            allowed_targets: Some(vec!["::1:80".to_string()]),
+            ..Default::default()
+        };
         let out = cfg.effective_allowed_targets();
         assert!(out.contains(&"[::1]:80".to_string()));
     }
 
     #[test]
     fn origin_config_normalizes() {
-        let mut cfg = OriginConfig::default();
-        cfg.allowed_targets = Some(vec!["::1:80".to_string()]);
+        let cfg = OriginConfig {
+            allowed_targets: Some(vec!["::1:80".to_string()]),
+            ..Default::default()
+        };
         let out = cfg.effective_allowed_targets();
         assert!(out.contains(&"[::1]:80".to_string()));
     }

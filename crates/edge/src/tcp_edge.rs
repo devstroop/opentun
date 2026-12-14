@@ -1561,4 +1561,47 @@ mod tests {
         assert_eq!(parse_host_port("::1"), None);
         assert!(parse_host_port("host:bad").is_none());
     }
+
+    #[test]
+    fn parse_http_request_head_bytes_cases() {
+        let input = b"GET /path HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\n";
+        let head = parse_http_request_head_bytes(input).unwrap();
+        assert_eq!(head.method, "GET");
+        assert_eq!(head.uri, "/path");
+        assert!(head.has_body);
+        assert_eq!(head.content_length, Some(5));
+
+        // conflicting duplicate Content-Length rejected
+        let dup = b"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
+        assert!(parse_http_request_head_bytes(dup).is_none());
+
+        // smuggling: both CL and TE rejected
+        let smuggle = b"POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(parse_http_request_head_bytes(smuggle).is_none());
+
+        // invalid utf8 rejected
+        assert!(parse_http_request_head_bytes(&[0xff, 0xfe]).is_none());
+    }
+
+    #[test]
+    fn parse_socks5_request_cases() {
+        // IPv4
+        let v4 = [0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+        assert_eq!(
+            parse_socks5_request(&v4),
+            Some(("127.0.0.1".to_string(), 80))
+        );
+        // domain
+        let mut dom = vec![0x05, 0x01, 0x00, 0x03, 11];
+        dom.extend_from_slice(b"example.com");
+        dom.extend_from_slice(&[0x01, 0xbb]);
+        assert_eq!(
+            parse_socks5_request(&dom),
+            Some(("example.com".to_string(), 443))
+        );
+        // too short
+        assert!(parse_socks5_request(&[0x05, 0x01]).is_none());
+        // bad version
+        assert!(parse_socks5_request(&[0x04, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0, 80]).is_none());
+    }
 }

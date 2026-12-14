@@ -40,7 +40,11 @@ fn run_health_check() -> i32 {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                if now.saturating_sub(ts) <= HEARTBEAT_MAX_AGE_SECS {
+                let max_age = std::env::var("OPENTUN_HEARTBEAT_MAX_AGE_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(HEARTBEAT_MAX_AGE_SECS);
+                if ts <= now && now - ts <= max_age {
                     return 0;
                 }
             }

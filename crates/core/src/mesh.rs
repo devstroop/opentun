@@ -709,4 +709,61 @@ mod tests {
         assert_eq!(mesh.peer_list().len(), 1);
         assert_eq!(mesh.list_peers().len(), 1);
     }
+
+    #[test]
+    fn mesh_aliases_and_discover() {
+        let mesh = Mesh::new();
+        mesh.gossip(vec![Peer::new("p1", "a")]);
+        assert_eq!(mesh.len(), 1);
+        mesh.discover_peers(vec![Peer::new("p2", "b")]);
+        assert_eq!(mesh.len(), 2);
+        assert!(mesh.select().is_some());
+        assert!(mesh.pick().is_some());
+        assert!(mesh.choose().is_some());
+        assert!(mesh.best_peer().is_some());
+        assert!(mesh.least_loaded().is_some());
+        assert!(mesh.route("host").is_some());
+        assert!(mesh.route_host("host").is_some());
+        assert!(mesh.route_request("host").is_some());
+        assert!(mesh.peer_for_host("host").is_some());
+        assert!(mesh.forward_target("host").is_some());
+        assert!(!mesh.is_empty());
+    }
+
+    #[test]
+    fn mesh_health_update_and_remove() {
+        let mesh = Mesh::new();
+        mesh.add_peer(Peer::new("p1", "a"));
+        mesh.update_health("p1", false);
+        assert!(!mesh.healthy_peers().iter().any(|p| p.id == "p1"));
+        mesh.mark_healthy("p1");
+        assert!(mesh.healthy_peers().iter().any(|p| p.id == "p1"));
+        mesh.set_health("p1", false);
+        assert!(!mesh.healthy_peers().iter().any(|p| p.id == "p1"));
+        mesh.set_health("p1", true);
+        mesh.propagate_health("p1", true);
+        assert!(mesh.healthy_peers().iter().any(|p| p.id == "p1"));
+        assert!(mesh.remove_peer("p1"));
+    }
+
+    #[test]
+    fn free_function_aliases() {
+        let peers = vec![Peer::new("p1", "a"), Peer::new("p2", "b")];
+        assert!(select_best_peer(&peers).is_some());
+        assert!(select_least_loaded_peer(&peers).is_some());
+        assert!(pick_peer(&peers).is_some());
+        assert!(choose_peer(&peers).is_some());
+        assert!(best_peer(&peers).is_some());
+        assert!(route_host("k", &peers).is_some());
+        assert!(route_request("k", &peers).is_some());
+        assert!(peer_for_host("k", &peers).is_some());
+        assert!(forward_target("k", &peers).is_some());
+    }
+
+    #[test]
+    fn peer_health_is_healthy_all_variants() {
+        assert!(PeerHealth::Unknown.is_healthy());
+        assert!(PeerHealth::Healthy.is_healthy());
+        assert!(!PeerHealth::Unhealthy.is_healthy());
+    }
 }

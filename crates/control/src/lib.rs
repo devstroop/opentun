@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod k8s;
 pub mod policy;
+pub mod ui;
 
 use dashmap::DashMap;
 use std::sync::Arc;

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Opentun Edge{% endblock %}</title>
 <style>{{ tokens_css|safe }}</style>
+{% block head_extra %}{% endblock %}
 </head>
 <body>
 <div class="ot-page">
@@ -13,9 +14,9 @@
 </main>
 <footer class="ot-footer">
 <div class="ot-footer-inner">
-<span>Ray ID: <code>{{ ray_id }}</code></span>
+<span>Trace ID: <code>{{ ray_id }}</code></span>
 <span aria-hidden="true">&bull;</span>
-<span>Edge PoP: <code>{{ pop }}</code></span>
+<span>Edge Location: <code>{{ pop }}</code></span>
 <span aria-hidden="true">&bull;</span>
 <span>{{ timestamp_utc }}</span>
 <span aria-hidden="true">&bull;</span>

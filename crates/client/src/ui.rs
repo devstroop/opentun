@@ -410,12 +410,158 @@ impl ClientUiState {
     }
 }
 
+fn parse_cidr_or_default(cidr: &str) -> (std::net::IpAddr, u8) {
+    if let Some((ip_str, prefix_str)) = cidr.trim().split_once('/') {
+        if let (Ok(ip), Ok(prefix)) = (ip_str.parse::<std::net::IpAddr>(), prefix_str.parse::<u8>())
+        {
+            return (ip, prefix);
+        }
+    }
+    (
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+        24,
+    )
+}
+
+pub async fn activate_service_listener(
+    state: &Arc<Mutex<ClientUiState>>,
+    conn_id: &str,
+) -> Option<ServiceConnection> {
+    let (target, local_listen, protocol, acl_allowed, edge_conn, service_token, shutdown) = {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        let svc = st.service_connections.iter().find(|s| s.id == conn_id)?;
+        (
+            svc.target.clone(),
+            svc.local_listen.clone(),
+            svc.protocol.clone(),
+            svc.acl_allowed,
+            st.runtime.edge_conn.clone(),
+            st.runtime.service_token.clone(),
+            st.runtime.shutdown.child_token(),
+        )
+    };
+    if !acl_allowed || protocol != ServiceProtocol::Tcp {
+        return None;
+    }
+    let conn = edge_conn?;
+    let prev_abort = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.runtime.service_tasks.remove(conn_id)
+    };
+    if let Some(prev) = prev_abort {
+        prev.abort();
+        tokio::task::yield_now().await;
+    }
+    let listener = match TcpListener::bind(&local_listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(
+                %conn_id,
+                %local_listen,
+                error = %e,
+                "failed to bind UI service listener"
+            );
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(svc) = st.service_connections.iter_mut().find(|s| s.id == conn_id) {
+                svc.connected = false;
+            }
+            return None;
+        }
+    };
+    let handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let (tcp, _) = match accept_res {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(%e, "service listener accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let conn = conn.clone();
+            let token = service_token.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::handle_tcp(tcp, conn, token, target).await {
+                    tracing::warn!(%e, "UI service bridge failed");
+                }
+            });
+        }
+    });
+    let abort = Arc::new(handle.abort_handle());
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let updated = if let Some(svc) = st.service_connections.iter_mut().find(|s| s.id == conn_id) {
+        svc.connected = true;
+        Some(svc.clone())
+    } else {
+        None
+    };
+    if let Some(svc) = updated {
+        if let Some(prev) = st.runtime.service_tasks.insert(conn_id.to_string(), abort) {
+            prev.abort();
+        }
+        return Some(svc);
+    }
+    abort.abort();
+    None
+}
+
+pub async fn apply_private_network(
+    state: &Arc<Mutex<ClientUiState>>,
+    enable: bool,
+) -> Result<(), String> {
+    if !enable {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.set_private_network_enabled(false);
+        return Ok(());
+    }
+    let cfg = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.runtime.tun_device.is_some() && st.private_network.active {
+            st.set_private_network_enabled(true);
+            return Ok(());
+        }
+        let (address, prefix_len) = parse_cidr_or_default(&st.private_network.assigned_cidr);
+        opentun_core::tun::TunConfig {
+            name: st.private_network.interface_name.clone(),
+            address,
+            prefix_len,
+            mtu: st.private_network.mtu,
+            enabled: true,
+        }
+    };
+    match opentun_core::tun::TunDevice::open(&cfg).await {
+        Ok(dev) => {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.runtime.tun_device = Some(Arc::new(dev));
+            st.private_network.enabled = true;
+            st.private_network.active = true;
+            st.private_network.last_error = None;
+            Ok(())
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.runtime.tun_device = None;
+            st.private_network.enabled = false;
+            st.private_network.active = false;
+            st.private_network.last_error = Some(msg.clone());
+            Err(msg)
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "client.html")]
 struct ClientUiTemplate<'a> {
     version: &'a str,
     transport_label: &'a str,
     edge_addr: &'a str,
+    authenticated_user: Option<&'a str>,
     first_run_onboarding_pending: bool,
 }
 
@@ -480,10 +626,12 @@ pub fn render_services_rows_html(state: &ClientUiState) -> String {
                 ServiceProtocol::Tcp => "TCP",
                 ServiceProtocol::Udp => "UDP",
             };
-            let (badge_cls, badge_txt) = if s.acl_allowed {
-                ("badge-ok", "Allowed")
-            } else {
+            let (badge_cls, badge_txt) = if !s.acl_allowed {
                 ("badge-err", "Denied (ACL)")
+            } else if s.connected {
+                ("badge-ok", "Connected")
+            } else {
+                ("badge-warn", "Allowed (No Session)")
             };
             format!(
                 "<tr><td>{}</td><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{}</td><td><span class=\"badge {}\">{}</span></td></tr>",
@@ -500,17 +648,30 @@ pub fn render_services_rows_html(state: &ClientUiState) -> String {
 }
 
 pub fn render_private_network_html(pn: &PrivateNetworkStatus) -> String {
-    let next_enabled = if pn.enabled { "false" } else { "true" };
-    let btn_label = if pn.enabled {
+    let active = pn.enabled && pn.active;
+    let next_enabled = if active { "false" } else { "true" };
+    let btn_label = if active {
         "Disconnect Private Network"
     } else {
         "Enable Split-Tunnel"
     };
-    let (status_cls, status_txt) = if pn.enabled {
+    let (status_cls, status_txt) = if active {
         ("badge-ok", "Connected")
+    } else if pn.last_error.is_some() {
+        ("badge-err", "Unavailable")
     } else {
         ("badge-muted", "Disabled")
     };
+    let error_html = pn
+        .last_error
+        .as_deref()
+        .map(|e| {
+            format!(
+                r#"<p style="margin:10px 0 0;color:var(--err);font-size:12px;">{}</p>"#,
+                escape_html(e)
+            )
+        })
+        .unwrap_or_default();
     format!(
         r##"<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
   <div>
@@ -524,7 +685,7 @@ pub fn render_private_network_html(pn: &PrivateNetworkStatus) -> String {
   <div><span style="color:var(--muted);font-size:12px;">Assigned CIDR</span><div class="mono">{cidr}</div></div>
   <div><span style="color:var(--muted);font-size:12px;">MTU</span><div class="mono">{mtu}</div></div>
   <div><span style="color:var(--muted);font-size:12px;">Status</span><div><span class="badge {status_cls}">{status_txt}</span></div></div>
-</div>"##,
+</div>{error_html}"##,
         iface = escape_html(&pn.interface_name),
         cidr = escape_html(&pn.assigned_cidr),
         mtu = pn.mtu,
@@ -931,8 +1092,14 @@ pub async fn serve_client_ui(
                                 })
                             });
                             if let Some(r) = req_parsed {
-                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.connect_service(r.name, r.target, r.local_listen, r.protocol);
+                                let conn = {
+                                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.connect_service(r.name, r.target, r.local_listen, r.protocol)
+                                };
+                                if conn.acl_allowed {
+                                    let _ = activate_service_listener(&state, &conn.id).await;
+                                }
+                                let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 (
                                     "200 OK",
                                     "text/html; charset=utf-8",
@@ -961,10 +1128,15 @@ pub async fn serve_client_ui(
                                     })
                                 });
                             if let Some(en) = enabled {
-                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.set_private_network_enabled(en);
+                                let res = apply_private_network(&state, en).await;
+                                let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let status = if res.is_ok() {
+                                    "200 OK"
+                                } else {
+                                    "503 Service Unavailable"
+                                };
                                 (
-                                    "200 OK",
+                                    status,
                                     "text/html; charset=utf-8",
                                     render_private_network_html(&st.private_network),
                                 )
@@ -990,10 +1162,15 @@ pub async fn serve_client_ui(
                         }
                         ("POST", "/api/services") => {
                             if let Ok(r) = serde_json::from_str::<ConnectServiceReq>(body) {
-                                let conn = state
+                                let mut conn = state
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .connect_service(r.name, r.target, r.local_listen, r.protocol);
+                                if conn.acl_allowed {
+                                    if let Some(active) = activate_service_listener(&state, &conn.id).await {
+                                        conn = active;
+                                    }
+                                }
                                 (
                                     "200 OK",
                                     "application/json; charset=utf-8",
@@ -1063,7 +1240,7 @@ mod tests {
             ServiceProtocol::Tcp,
         );
         assert!(allowed.acl_allowed);
-        assert!(allowed.connected);
+        assert!(!allowed.connected);
 
         let denied = state.connect_service(
             "Blocked",
@@ -1075,15 +1252,19 @@ mod tests {
         assert!(!denied.connected);
 
         let rows = render_services_rows_html(&state);
-        assert!(rows.contains("Allowed"));
+        assert!(rows.contains("Allowed (No Session)"));
         assert!(rows.contains("Denied (ACL)"));
 
         state.set_private_network_enabled(true);
-        assert!(state.private_network.enabled);
+        assert!(!state.private_network.enabled);
+        assert!(!state.private_network.active);
+        assert!(state.private_network.last_error.is_some());
         assert_eq!(state.private_network.interface_name, "tun-opentun");
         assert_eq!(state.private_network.assigned_cidr, "10.0.0.2/24");
         assert_eq!(state.private_network.mtu, 1500);
-        assert!(render_private_network_html(&state.private_network).contains("Connected"));
+        assert!(render_private_network_html(&state.private_network).contains("Unavailable"));
+        state.set_private_network_enabled(false);
+        assert!(render_private_network_html(&state.private_network).contains("Disabled"));
 
         state.dismiss_onboarding();
         assert!(!state.first_run_onboarding_pending);
@@ -1204,8 +1385,13 @@ mod tests {
             b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nenabled=1",
         )
         .await;
-        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
-        assert!(resp.contains("Connected"));
+        // Succeeds with 200 Connected only when privileged TUN creation succeeds; otherwise fails closed with 503 Unavailable.
+        assert!(
+            (resp.starts_with("HTTP/1.1 200 OK") && resp.contains("Connected"))
+                || (resp.starts_with("HTTP/1.1 503 Service Unavailable")
+                    && resp.contains("Unavailable")),
+            "resp={resp}"
+        );
 
         let resp = send_raw(
             addr,
@@ -1242,6 +1428,7 @@ mod tests {
         .await;
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
         assert!(resp.contains("\"enabled\":false"));
+        assert!(resp.contains("\"active\":false"));
 
         let resp = send_raw(
             addr,

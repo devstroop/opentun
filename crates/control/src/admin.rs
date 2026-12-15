@@ -2655,4 +2655,197 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
+        let registry = Registry::default();
+        let edge_state = Arc::new(ControlState::default());
+        let state = Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: Some(edge_state.clone()),
+            edge_addr: Some("  ".into()),
+        });
+        assert_eq!(state.resolved_edge_addr(), "127.0.0.1:4433");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // UI shell routes
+        for path in ["/", "/ui"] {
+            let resp = send_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
+            assert!(resp.contains("Opentun Control"));
+        }
+
+        // UI partials require auth and succeed with bearer token
+        for path in [
+            "/ui/partials/overview",
+            "/ui/partials/tunnels",
+            "/ui/partials/tenants",
+            "/ui/partials/audit",
+            "/ui/partials/diagnostics",
+        ] {
+            let unauth = send_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(unauth.starts_with("HTTP/1.1 401"), "{path}: {unauth}");
+
+            let auth = send_http(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(auth.starts_with("HTTP/1.1 200"), "{path}: {auth}");
+        }
+
+        // UI cordon action (unauth -> 401, cordon -> 200, uncordon -> 200)
+        let unauth_cordon = send_http(
+            addr,
+            "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\nConnection: close\r\n\r\ncordoned=true",
+        )
+        .await;
+        assert!(unauth_cordon.starts_with("HTTP/1.1 401"), "{unauth_cordon}");
+
+        let cordon_body = "cordoned=true&reason=maintenance";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cordon_body}",
+                cordon_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(registry.is_cordoned());
+
+        let uncordon_body = "cordoned=false";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{uncordon_body}",
+                uncordon_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(!registry.is_cordoned());
+
+        // UI create tunnel action (unauth -> 401, auth -> 200)
+        let unauth_tun = send_http(
+            addr,
+            "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\nConnection: close\r\n\r\nname=web",
+        )
+        .await;
+        assert!(unauth_tun.starts_with("HTTP/1.1 401"), "{unauth_tun}");
+
+        let tun_body = "name=web&tenant=acme";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tun_body}",
+                tun_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("ot_orig_"), "{resp}");
+        let tid_hex = registry.provisioned_tunnels()[0].tunnel_id.clone();
+
+        // UI drain action (unauth -> 401, missing -> 404, valid -> 200)
+        let unauth_drain = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(unauth_drain.starts_with("HTTP/1.1 401"), "{unauth_drain}");
+
+        let missing_drain = send_http(
+            addr,
+            "POST /ui/actions/tunnels/00000000000000000000000000000000/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing_drain.starts_with("HTTP/1.1 404"), "{missing_drain}");
+
+        let valid_drain = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(valid_drain.starts_with("HTTP/1.1 200"), "{valid_drain}");
+        assert!(valid_drain.contains("Draining tunnel"), "{valid_drain}");
+        assert!(registry.is_tunnel_draining(&tid_hex));
+        assert!(state
+            .audit_log
+            .list(Some(10))
+            .iter()
+            .any(|e| e.action == "tunnel.drain" && e.target == tid_hex));
+
+        // UI hostname mapping action (unauth -> 401, valid -> 200 + applied=1, invalid hex -> 200 + applied=0)
+        let map_body = format!("host=app.acme.internal&tunnel_id={tid_hex}");
+        let unauth_map = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+                map_body.len()
+            ),
+        )
+        .await;
+        assert!(unauth_map.starts_with("HTTP/1.1 401"), "{unauth_map}");
+
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+                map_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("1 applied"), "{resp}");
+        assert!(edge_state
+            .hostname_to_tunnel
+            .contains_key("app.acme.internal"));
+
+        let bad_map = "host=bad.acme.internal&tunnel_id=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_map}",
+                bad_map.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("0 applied"), "{resp}");
+
+        srv.abort();
+    }
 }

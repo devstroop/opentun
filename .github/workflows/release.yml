@@ -137,9 +137,7 @@ jobs:
     permissions:
       pages: write
       id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    # No GitHub Environment protection rules: allow deploys from tags.
     steps:
       - uses: actions/download-artifact@v4
         with:

@@ -9,6 +9,7 @@ use axum::response::{Html, IntoResponse, Response};
 #[template(path = "control.html")]
 struct ControlUiTemplate<'a> {
     version: &'a str,
+    listen_addr: &'a str,
 }
 
 pub fn escape_html(s: &str) -> String {
@@ -27,17 +28,31 @@ pub fn escape_html(s: &str) -> String {
 }
 
 pub fn render_control_ui_html() -> String {
+    render_control_ui_html_for_host("127.0.0.1:20242")
+}
+
+pub fn render_control_ui_html_for_host(listen_addr: &str) -> String {
+    let addr = if listen_addr.trim().is_empty() {
+        "127.0.0.1:20242"
+    } else {
+        listen_addr.trim()
+    };
     ControlUiTemplate {
         version: env!("CARGO_PKG_VERSION"),
+        listen_addr: addr,
     }
     .render()
     .unwrap_or_else(|_| "Opentun Control Plane".to_string())
 }
 
 pub fn control_ui_response() -> Response {
+    control_ui_response_for_host("127.0.0.1:20242")
+}
+
+pub fn control_ui_response_for_host(listen_addr: &str) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Html(render_control_ui_html()),
+        Html(render_control_ui_html_for_host(listen_addr)),
     )
         .into_response()
 }
@@ -252,6 +267,7 @@ mod tests {
             audit_log: Arc::new(crate::admin::AuditLog::default()),
             edge_state: None,
             edge_addr: None,
+            listen_addr: None,
         };
         let ov = render_overview_partial(&st);
         assert!(ov.contains("opentun-origin --edge 127.0.0.1:4433 --config origin.toml"));
@@ -292,6 +308,7 @@ mod tests {
             audit_log: audit_log.clone(),
             edge_state: None,
             edge_addr: None,
+            listen_addr: None,
         };
 
         assert!(render_tunnels_rows(&st).contains("No active tunnels."));

@@ -411,6 +411,7 @@ pub async fn run_edge_with_k8s(
     state: Arc<EdgeState>,
     k8s_config: opentun_control::k8s::K8sConfig,
 ) -> anyhow::Result<()> {
+    resolve_edge_secrets(&config, &state)?;
     let control_state = state.to_control_state();
     let controller = opentun_control::k8s::K8sController::new(k8s_config, control_state);
     let ctrl_handle = tokio::spawn(async move {
@@ -418,7 +419,6 @@ pub async fn run_edge_with_k8s(
             tracing::warn!(%e, "k8s ingress controller stopped");
         }
     });
-    resolve_edge_secrets(&config, &state)?;
     let bound = match bind_edge_listeners(config, state).await {
         Ok(b) => b,
         Err(e) => {

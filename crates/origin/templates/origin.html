@@ -109,6 +109,13 @@ input,select{border:1px solid var(--border);border-radius:6px;padding:7px 10px;f
 </main>
 <script>
 let ws = null;
+const MAX_LOG_LINES = 500;
+let logLines = [];
+function clearLogs() {
+  logLines = [];
+  const box = document.getElementById('log-box');
+  if (box) box.textContent = '';
+}
 document.addEventListener('htmx:config:request', (evt) => {
   const t = sessionStorage.getItem('opentun_origin_token') || '';
   if (t) evt.detail.headers['Authorization'] = 'Bearer ' + t;
@@ -153,7 +160,11 @@ function connectLogsWs() {
   ws.onclose = () => { st.textContent = 'Closed'; st.className = 'badge badge-warn'; };
   ws.onmessage = (ev) => {
     const box = document.getElementById('log-box');
-    box.textContent += '\n' + ev.data;
+    logLines.push(ev.data);
+    if (logLines.length > MAX_LOG_LINES) {
+      logLines.splice(0, logLines.length - MAX_LOG_LINES);
+    }
+    box.textContent = logLines.join('\n');
     box.scrollTop = box.scrollHeight;
   };
 }

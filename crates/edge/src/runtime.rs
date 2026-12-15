@@ -28,6 +28,10 @@ use uuid::Uuid;
 pub struct Args {
     #[arg(short, long, default_value = "127.0.0.1:4433")]
     listen: String,
+    #[arg(long, aliases = ["eyeball-https-listen", "https-listen"])]
+    eyeball_listen: Option<String>,
+    #[arg(long, aliases = ["http-listen", "eyeball-http"])]
+    eyeball_http_listen: Option<String>,
     #[arg(short, long)]
     config: Option<String>,
     #[arg(long)]
@@ -274,11 +278,16 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     state.admin_registry = admin_registry.clone();
     let state = std::sync::Arc::new(state);
 
-    // Local health surface (replaces the removed admin server).
+    // Local health / admin surface (/healthz, /readyz, /metrics, /admin/hostname-mappings).
     let health_state = state.clone();
+    let health_token = if args.admin_token.trim().is_empty() {
+        None
+    } else {
+        Some(args.admin_token.clone())
+    };
     let shutdown_health = shutdown.clone();
     let health_handle = tokio::spawn(async move {
-        let app = health::router(Some(health_state));
+        let app = health::router_with_token(Some(health_state), health_token);
         match tokio::net::TcpListener::bind(admin_addr).await {
             Ok(listener) => {
                 if let Err(e) = axum::serve(listener, app)
@@ -389,6 +398,55 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         tracing::error!(%addr, %e, "failed to bind TCP listener");
         e
     })?;
+
+    let cfg_eyeball_https = cfg.as_ref().and_then(|c| c.eyeball_listen.as_deref());
+    let cfg_eyeball_http = cfg.as_ref().and_then(|c| c.eyeball_http_listen.as_deref());
+    let default_https_port = if addr.port() == 0 { 0 } else { 8443 };
+    let default_http_port = if addr.port() == 0 { 0 } else { 8080 };
+    let eyeball_https_addr = resolve_eyeball_addr(
+        args.eyeball_listen.as_deref(),
+        cfg_eyeball_https,
+        addr.ip(),
+        default_https_port,
+    )?;
+    let eyeball_http_addr = resolve_eyeball_addr(
+        args.eyeball_http_listen.as_deref(),
+        cfg_eyeball_http,
+        addr.ip(),
+        default_http_port,
+    )?;
+
+    let mut eyeball_https_handle = None;
+    if let Some(eye_addr) = eyeball_https_addr {
+        let eye_listener = TcpListener::bind(eye_addr).await.map_err(|e| {
+            tracing::error!(%eye_addr, %e, "failed to bind eyeball HTTPS listener");
+            e
+        })?;
+        let bound_eye = eye_listener.local_addr().unwrap_or(eye_addr);
+        tracing::info!(addr = %bound_eye, "edge eyeball listening (HTTPS)");
+        let eye_state = state.clone();
+        let eye_tls = tls_server_config.clone();
+        eyeball_https_handle = Some(tokio::spawn(crate::eyeball::run_eyeball_listener_with_tls(
+            eye_listener,
+            eye_state,
+            eye_tls,
+        )));
+    }
+
+    let mut eyeball_http_handle = None;
+    if let Some(http_addr) = eyeball_http_addr {
+        let http_listener = TcpListener::bind(http_addr).await.map_err(|e| {
+            tracing::error!(%http_addr, %e, "failed to bind eyeball HTTP listener");
+            e
+        })?;
+        let bound_http = http_listener.local_addr().unwrap_or(http_addr);
+        tracing::info!(addr = %bound_http, "edge eyeball listening (HTTP)");
+        let http_state = state.clone();
+        eyeball_http_handle = Some(tokio::spawn(crate::eyeball::run_eyeball_http_listener(
+            http_listener,
+            http_state,
+        )));
+    }
 
     let max_connections = args
         .max_connections
@@ -596,7 +654,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Ok::<(), anyhow::Error>(())
     });
 
-    // Observe quic + tcp without coupling.
+    // Observe quic + tcp + eyeball listeners without coupling.
     let mut quic_handle = Some(quic_handle);
     let mut tcp_handle = Some(tcp_handle);
     tokio::select! {
@@ -618,6 +676,24 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             tracing::error!(?r, "TCP accept loop terminated");
             tcp_handle = None;
         }
+        r = async {
+            match eyeball_https_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        }, if eyeball_https_handle.is_some() => {
+            tracing::error!(?r, "eyeball HTTPS accept loop terminated");
+            eyeball_https_handle = None;
+        }
+        r = async {
+            match eyeball_http_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        }, if eyeball_http_handle.is_some() => {
+            tracing::error!(?r, "eyeball HTTP accept loop terminated");
+            eyeball_http_handle = None;
+        }
         _ = shutdown.cancelled() => {}
     }
     shutdown.cancel();
@@ -625,6 +701,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         let _ = h.await;
     }
     if let Some(h) = tcp_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = eyeball_https_handle {
+        h.abort();
+        let _ = h.await;
+    }
+    if let Some(h) = eyeball_http_handle {
+        h.abort();
         let _ = h.await;
     }
     match health_handle.await {
@@ -648,10 +732,10 @@ async fn handle_conn(
     expected: Option<String>,
     dev_mode: bool,
 ) {
-    // Track the tunnel id registered on each connection so that
+    // Track `(tunnel_id, account_tag)` registered on each connection so that
     // SendLocalConfiguration messages arriving on a separate stream can be
-    // keyed by the real tunnel id instead of a shared nil key.
-    let tunnel_ids: Arc<DashMap<usize, [u8; 16]>> = Arc::new(DashMap::new());
+    // keyed and claimed by the real tunnel id and tenant instead of a nil key.
+    let tunnel_ids: Arc<DashMap<usize, ([u8; 16], String)>> = Arc::new(DashMap::new());
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
@@ -678,6 +762,103 @@ async fn handle_conn(
             }
         }
     }
+}
+
+fn resolve_eyeball_addr(
+    cli: Option<&str>,
+    cfg: Option<&str>,
+    base_ip: std::net::IpAddr,
+    default_port: u16,
+) -> anyhow::Result<Option<SocketAddr>> {
+    let raw = cli.or(cfg);
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Some(SocketAddr::new(base_ip, default_port)));
+    };
+    if s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("disabled")
+    {
+        return Ok(None);
+    }
+    Ok(Some(s.parse()?))
+}
+
+fn register_edge_origin(
+    state: &EdgeState,
+    reg: &RegisterConnection,
+    transport: Arc<dyn TunnelTransport + Send + Sync>,
+    quic_conn: Option<&quinn::Connection>,
+    negotiated_caps: u64,
+) -> bool {
+    let tenant = if reg.auth.account_tag.trim().is_empty() {
+        "default".to_string()
+    } else {
+        reg.auth.account_tag.clone()
+    };
+    let mut active =
+        crate::registry::ActiveConn::new_with_tenant(reg.tunnel_id, reg.conn_index, tenant.clone())
+            .with_capabilities(negotiated_caps);
+    if let Some(c) = quic_conn {
+        active = active.with_connection(c.clone());
+    }
+    state.registry.register(active);
+    state.connections.insert(reg.tunnel_id, transport.clone());
+    if let Some(c) = quic_conn {
+        state.conns.insert(reg.tunnel_id, c.clone());
+    }
+    state
+        .conn_capabilities
+        .insert(reg.tunnel_id, negotiated_caps);
+    if !state.register_connection_tenant(reg.tunnel_id, tenant) {
+        state.registry.remove(reg.tunnel_id);
+        state
+            .connections
+            .remove_if(&reg.tunnel_id, |_, v| Arc::ptr_eq(v, &transport));
+        if let Some(c) = quic_conn {
+            let removed = state
+                .conns
+                .remove_if(&reg.tunnel_id, |_, cur| cur.stable_id() == c.stable_id());
+            if removed.is_some() {
+                state.conn_capabilities.remove(&reg.tunnel_id);
+            }
+        } else {
+            state.conn_capabilities.remove(&reg.tunnel_id);
+        }
+        return false;
+    }
+    true
+}
+
+fn unregister_edge_origin(
+    state: &EdgeState,
+    tunnel_id: [u8; 16],
+    transport: &Arc<dyn TunnelTransport + Send + Sync>,
+    quic_stable_id: Option<usize>,
+) {
+    let is_current = state
+        .connections
+        .get(&tunnel_id)
+        .map(|v| Arc::ptr_eq(v.value(), transport))
+        .unwrap_or(false);
+    if !is_current {
+        return;
+    }
+    state.unregister_connection_tenant(tunnel_id);
+    state.unclaim_hostnames_for_tunnel(tunnel_id);
+    state
+        .connections
+        .remove_if(&tunnel_id, |_, v| Arc::ptr_eq(v, transport));
+    if let Some(sid) = quic_stable_id {
+        let removed = state
+            .conns
+            .remove_if(&tunnel_id, |_, c| c.stable_id() == sid);
+        if removed.is_some() {
+            state.conn_capabilities.remove(&tunnel_id);
+        }
+    } else {
+        state.conn_capabilities.remove(&tunnel_id);
+    }
+    state.registry.remove(tunnel_id);
 }
 
 fn is_origin_authorized(
@@ -788,7 +969,7 @@ async fn handle_stream(
     state: Arc<EdgeState>,
     expected: Option<String>,
     dev_mode: bool,
-    tunnel_ids: Arc<DashMap<usize, [u8; 16]>>,
+    tunnel_ids: Arc<DashMap<usize, ([u8; 16], String)>>,
 ) -> anyhow::Result<()> {
     let request_id = uuid::Uuid::new_v4().to_string();
     tracing::debug!(request_id = %request_id, "handling stream");
@@ -837,6 +1018,24 @@ async fn handle_stream(
                 let _ = send.finish();
                 return Ok(());
             }
+            let negotiated_caps = opentun_proto::negotiate_capabilities(
+                reg.capabilities,
+                opentun_proto::EDGE_CAPABILITIES,
+            );
+            let edge_transport = crate::registry::transport_from_conn(conn.clone());
+            if !register_edge_origin(
+                &state,
+                &reg,
+                edge_transport.clone(),
+                Some(&conn),
+                negotiated_caps,
+            ) {
+                tracing::warn!(tenant = %reg.auth.account_tag, "origin registration rejected: tenant connection limit");
+                send_registration_error(&mut send, 429, "tenant connection limit reached", true)
+                    .await;
+                let _ = send.finish();
+                return Ok(());
+            }
             tracing::info!(conn_index = reg.conn_index, account = %reg.auth.account_tag, "registered origin");
             let mut keys = vec![reg.auth.account_tag.clone()];
             // Only register a tunnel-id key when the origin provides a unique one;
@@ -845,7 +1044,10 @@ async fn handle_stream(
                 keys.push(opentun_core::auth::hex_encode(&reg.tunnel_id));
             }
             registry.register(keys, conn.clone()).await;
-            tunnel_ids.insert(conn.stable_id(), reg.tunnel_id);
+            tunnel_ids.insert(
+                conn.stable_id(),
+                (reg.tunnel_id, reg.auth.account_tag.clone()),
+            );
 
             // management / observability: register into admin registry
             let conn_uuid_str = Uuid::new_v4().to_string();
@@ -867,11 +1069,20 @@ async fn handle_stream(
             let cuuid = conn_uuid_str.clone();
             let conn_for_watch = conn.clone();
             let tunnel_ids_for_watch = tunnel_ids.clone();
+            let state_for_watch = state.clone();
+            let transport_for_watch = edge_transport.clone();
+            let stable_id_for_watch = conn.stable_id();
             tokio::spawn(async move {
                 conn_for_watch.closed().await;
                 admin_reg.unregister_connection(tid, &cuuid);
                 admin_reg.remove_local_configuration(tid);
-                tunnel_ids_for_watch.remove(&conn_for_watch.stable_id());
+                tunnel_ids_for_watch.remove(&stable_id_for_watch);
+                unregister_edge_origin(
+                    &state_for_watch,
+                    tid,
+                    &transport_for_watch,
+                    Some(stable_id_for_watch),
+                );
             });
 
             let resp = RegisterConnectionResponse {
@@ -879,10 +1090,7 @@ async fn handle_stream(
                 location: "local".into(),
                 remotely_managed: false,
                 sync_config: true,
-                capabilities: opentun_proto::negotiate_capabilities(
-                    reg.capabilities,
-                    opentun_proto::EDGE_CAPABILITIES,
-                ),
+                capabilities: negotiated_caps,
                 min_protocol_version: opentun_proto::PROTOCOL_VERSION,
             };
             let resp_payload = opentun_proto::encode(&resp)?;
@@ -913,6 +1121,11 @@ async fn handle_stream(
                     MessageKind::SendLocalConfiguration => {
                         match opentun_proto::decode::<SendLocalConfiguration>(&env.payload) {
                             Ok(slc) => {
+                                state.apply_local_configuration_routes(
+                                    reg.tunnel_id,
+                                    &reg.auth.account_tag,
+                                    &slc,
+                                );
                                 admin_registry.store_local_configuration(reg.tunnel_id, slc);
                             }
                             Err(e) => {
@@ -946,7 +1159,9 @@ async fn handle_stream(
             match opentun_proto::decode::<SendLocalConfiguration>(&env.payload) {
                 Ok(slc) => {
                     if let Some(entry) = tunnel_ids.get(&conn.stable_id()) {
-                        admin_registry.store_local_configuration(*entry, slc);
+                        let (tid, tenant) = entry.value();
+                        state.apply_local_configuration_routes(*tid, tenant, &slc);
+                        admin_registry.store_local_configuration(*tid, slc);
                     } else {
                         tracing::warn!(
                             "SendLocalConfiguration arrived before registration; skipping storage"
@@ -1141,6 +1356,7 @@ type FallbackEntries = std::sync::Arc<std::sync::Mutex<Vec<([u8; 16], String)>>>
 
 struct FallbackRegGuard {
     admin_registry: AdminRegistry,
+    state: Arc<EdgeState>,
     entries: FallbackEntries,
     fallback_connections:
         Arc<dashmap::DashMap<String, Vec<Arc<dyn TunnelTransport + Send + Sync>>>>,
@@ -1153,6 +1369,8 @@ impl Drop for FallbackRegGuard {
         let entries = std::mem::take(&mut *g);
         for (tid, cuuid) in entries {
             self.admin_registry.unregister_connection(tid, &cuuid);
+            self.admin_registry.remove_local_configuration(tid);
+            unregister_edge_origin(&self.state, tid, &self.transport, None);
         }
         // Remove this transport from every routing key it may have been
         // registered under (including any re-registration path), so no stale
@@ -1176,6 +1394,7 @@ async fn handle_transport(
     let entries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let _guard = FallbackRegGuard {
         admin_registry: admin_registry.clone(),
+        state: state.clone(),
         entries: entries.clone(),
         fallback_connections: state.fallback_connections.clone(),
         transport: transport.clone(),
@@ -1231,6 +1450,22 @@ async fn handle_transport(
                     let _ = send.shutdown().await;
                     continue;
                 }
+                let negotiated_caps = opentun_proto::negotiate_capabilities(
+                    reg.capabilities,
+                    opentun_proto::EDGE_CAPABILITIES,
+                );
+                if !register_edge_origin(&state, &reg, transport.clone(), None, negotiated_caps) {
+                    tracing::warn!(tenant = %reg.auth.account_tag, "origin registration rejected: tenant connection limit");
+                    send_registration_error(
+                        &mut send,
+                        429,
+                        "tenant connection limit reached",
+                        true,
+                    )
+                    .await;
+                    let _ = send.shutdown().await;
+                    continue;
+                }
                 tracing::info!(conn_index = reg.conn_index, account = %reg.auth.account_tag, "registered origin");
 
                 // Admin registry registration (parity with QUIC path).
@@ -1271,10 +1506,7 @@ async fn handle_transport(
                     location: "local".into(),
                     remotely_managed: false,
                     sync_config: true,
-                    capabilities: opentun_proto::negotiate_capabilities(
-                        reg.capabilities,
-                        opentun_proto::EDGE_CAPABILITIES,
-                    ),
+                    capabilities: negotiated_caps,
                     min_protocol_version: opentun_proto::PROTOCOL_VERSION,
                 };
                 let resp_payload = match opentun_proto::encode(&resp) {
@@ -1487,5 +1719,163 @@ mod origin_auth_tests {
             validate_edge_registration(&env, &reg, None, true, &admin_reg, &state),
             None
         );
+    }
+
+    #[test]
+    fn resolve_eyeball_addr_handles_defaults_custom_and_off() {
+        let v4: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+        assert_eq!(
+            resolve_eyeball_addr(None, None, v4, 8080).unwrap(),
+            Some("0.0.0.0:8080".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_eyeball_addr(Some("127.0.0.1:0"), None, v4, 8080).unwrap(),
+            Some("127.0.0.1:0".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_eyeball_addr(Some("off"), None, v4, 8443).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_eyeball_addr(None, Some("DISABLED"), v4, 8443).unwrap(),
+            None
+        );
+        assert!(resolve_eyeball_addr(Some("not-an-addr"), None, v4, 8443).is_err());
+    }
+
+    #[tokio::test]
+    async fn register_edge_origin_tracks_and_cleans_up_unified_state() {
+        struct DummyTransport;
+        impl opentun_core::TunnelTransport for DummyTransport {
+            fn open_bi<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                (
+                                    Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                                    (),
+                                ),
+                                opentun_core::transport::TransportError,
+                            >,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+            }
+            fn accept_bi<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                (
+                                    Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                                    (),
+                                ),
+                                opentun_core::transport::TransportError,
+                            >,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+            }
+            fn send_datagram<'life0, 'async_trait>(
+                &'life0 self,
+                _data: bytes::Bytes,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<(), opentun_core::transport::TransportError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+            }
+            fn recv_datagram<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<bytes::Bytes, opentun_core::transport::TransportError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+            }
+            fn close<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _reason: &'life1 str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {})
+            }
+        }
+
+        let cfg = opentun_core::config::EdgeConfig {
+            tenant_limits: Some([("acme".to_string(), 1)].into_iter().collect()),
+            ..Default::default()
+        };
+        let state = EdgeState::from_config(&cfg);
+        let t1 = [0xaa; 16];
+        let t2 = [0xbb; 16];
+        let tr1: Arc<dyn opentun_core::TunnelTransport + Send + Sync> = Arc::new(DummyTransport);
+        let tr2: Arc<dyn opentun_core::TunnelTransport + Send + Sync> = Arc::new(DummyTransport);
+
+        assert!(register_edge_origin(
+            &state,
+            &make_reg(t1, "acme", b"s"),
+            tr1.clone(),
+            None,
+            opentun_proto::ORIGIN_CAPABILITIES
+        ));
+        assert!(state.connections.contains_key(&t1));
+        assert_eq!(
+            state.conn_capabilities.get(&t1).map(|r| *r.value()),
+            Some(opentun_proto::ORIGIN_CAPABILITIES)
+        );
+        assert!(state.registry.find(t1).is_some());
+
+        // Second connection under same tenant exceeds quota=1 and must roll back cleanly.
+        assert!(!register_edge_origin(
+            &state,
+            &make_reg(t2, "acme", b"s"),
+            tr2.clone(),
+            None,
+            opentun_proto::ORIGIN_CAPABILITIES
+        ));
+        assert!(!state.connections.contains_key(&t2));
+        assert!(state.conn_capabilities.get(&t2).is_none());
+        assert!(state.registry.find(t2).is_none());
+
+        unregister_edge_origin(&state, t1, &tr1, None);
+        assert!(!state.connections.contains_key(&t1));
+        assert!(state.conn_capabilities.get(&t1).is_none());
+        assert!(state.registry.find(t1).is_none());
     }
 }

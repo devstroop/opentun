@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Edge Status | Opentun Edge{% endblock %}
+{% block content %}
+<header class="ot-header">
+<div class="ot-title-row">
+<h1 class="ot-code">Edge Status</h1>
+<span class="ot-pill {{ status_pill_cls }}">{{ status_label }}</span>
+</div>
+<p class="ot-subtitle">Point-of-presence diagnostics for <code class="ot-host">{{ host }}</code></p>
+</header>
+{% include "partials/topology.html" %}
+<section class="ot-guidance">
+<div class="ot-card">
+<h2 class="ot-section-title">PoP Details</h2>
+<dl class="ot-kv">
+<dt>Edge PoP</dt>
+<dd><code>{{ pop }}</code></dd>
+<dt>Region</dt>
+<dd>{{ region }}</dd>
+<dt>TLS Mode</dt>
+<dd>{{ tls_mode }}</dd>
+<dt>State</dt>
+<dd>{{ status_label }}</dd>
+</dl>
+</div>
+<div class="ot-card">
+<h2 class="ot-section-title">Capacity &amp; Mesh</h2>
+<dl class="ot-kv">
+<dt>Active Origins</dt>
+<dd>{{ active_connections }}</dd>
+<dt>Healthy Mesh Peers</dt>
+<dd>{{ healthy_peers }}</dd>
+</dl>
+<div class="ot-actions" style="margin-top: 20px;">
+<a class="ot-btn" href="/cdn-cgi/trace">View /cdn-cgi/trace</a>
+</div>
+</div>
+</section>
+{% endblock %}

@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Error {{ status_code }} | {{ title }}{% endblock %}
+{% block content %}
+<header class="ot-header">
+<div class="ot-title-row">
+<h1 class="ot-code">Error {{ status_code }}</h1>
+<span class="ot-trace-inline">Ray ID: {{ ray_id }} &bull; {{ timestamp_utc }}</span>
+</div>
+<p class="ot-subtitle">{{ title }}</p>
+</header>
+{% include "partials/topology.html" %}
+<section class="ot-guidance">
+<div>
+<h2 class="ot-section-title">What happened?</h2>
+<p class="ot-copy">{{ what_happened }}</p>
+<p class="ot-copy">Host: <code class="ot-host">{{ host }}</code></p>
+</div>
+<div>
+<h2 class="ot-section-title">What can I do?</h2>
+<p class="ot-copy">{{ what_to_do }}</p>
+<div class="ot-actions">
+<a class="ot-btn ot-btn--primary" href="">Try again</a>
+<a class="ot-btn" href="/_edge/status">Check Edge Status</a>
+</div>
+</div>
+</section>
+{% endblock %}

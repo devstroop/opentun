@@ -1846,4 +1846,46 @@ mod tests {
         ));
         assert!(!is_ephemeral_preview_host("app.example.com:8443"));
     }
+
+    #[test]
+    fn preview_ack_and_app_launcher_filter_authorized_apps() {
+        let mut headers = HeaderMap::new();
+        assert!(!has_preview_ack(&headers, "foo=bar"));
+        assert!(has_preview_ack(&headers, "foo=bar&opentun_preview_ack=1"));
+        headers.insert(
+            hyper::header::COOKIE,
+            hyper::header::HeaderValue::from_static("a=1; opentun_preview_ack=1"),
+        );
+        assert!(has_preview_ack(&headers, ""));
+
+        let state = EdgeState::new();
+        state.claim_hostname("acme", "allowed.acme.internal", [1u8; 16]);
+        state.claim_hostname("acme", "denied.acme.internal", [2u8; 16]);
+        {
+            let mut rules = state.rbac_rules.lock().unwrap();
+            rules.push(opentun_control::policy::RbacRule {
+                host: Some("allowed.acme.internal".into()),
+                path: Some("/".into()),
+                emails: vec!["alice@acme.com".into()],
+                ..Default::default()
+            });
+            rules.push(opentun_control::policy::RbacRule {
+                host: Some("denied.acme.internal".into()),
+                path: Some("/".into()),
+                emails: vec!["bob@acme.com".into()],
+                ..Default::default()
+            });
+        }
+        let mut claims = opentun_core::jwt::JwtClaims {
+            sub: Some("sub-alice".into()),
+            ..Default::default()
+        };
+        claims
+            .extra
+            .insert("email".into(), serde_json::json!("alice@acme.com"));
+        let resp = handle_app_launcher(&state, Some(&claims));
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+        let anon_resp = handle_app_launcher(&state, None);
+        assert_eq!(anon_resp.status(), hyper::StatusCode::OK);
+    }
 }

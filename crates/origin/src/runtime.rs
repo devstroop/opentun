@@ -1090,6 +1090,118 @@ mod edge_server_name_tests {
         assert!(watch2.is_none());
         assert_eq!(cfg2.tunnel_id, "fedcba9876543210fedcba9876543210");
     }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn client_access_session_keeps_alive_retries_on_drop_and_stops_on_error_or_shutdown() {
+        opentun_core::tls::install_crypto();
+        let tls_cfg = super::dev_client_config();
+        let quic_cfg = super::build_client_access_quic_config(tls_cfg).unwrap();
+        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quic_cfg);
+
+        // Mock QUIC edge server: session 1 drops with close (Retry), session 2 returns Error frame (Fatal).
+        let srv_tls = opentun_core::tls::dev_server_config();
+        let quic_srv =
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls.as_ref().clone()).unwrap();
+        let srv_cfg = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_srv));
+        let srv_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for idx in 0..2 {
+                let Some(inc) = srv_ep.accept().await else {
+                    break;
+                };
+                let conn = inc.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut len_buf = [0u8; 4];
+                recv.read_exact(&mut len_buf).await.unwrap();
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                recv.read_exact(&mut payload).await.unwrap();
+                let env: opentun_proto::Envelope = opentun_proto::decode(&payload).unwrap();
+                assert_eq!(env.kind, opentun_proto::MessageKind::RegisterConnection);
+
+                let resp_env = if idx == 0 {
+                    let ok = opentun_proto::RegisterConnectionResponse {
+                        conn_uuid: [0u8; 16],
+                        location: "local".into(),
+                        remotely_managed: false,
+                        sync_config: false,
+                        capabilities: 0,
+                        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                    };
+                    opentun_proto::Envelope::new(
+                        opentun_proto::MessageKind::RegisterConnectionResponse,
+                        opentun_proto::encode(&ok).unwrap(),
+                    )
+                } else {
+                    let err = opentun_proto::ProtoErrorPayload {
+                        code: 401,
+                        message: "invalid origin credentials".into(),
+                        retryable: false,
+                    };
+                    opentun_proto::Envelope::new(
+                        opentun_proto::MessageKind::Error,
+                        opentun_proto::encode(&err).unwrap(),
+                    )
+                };
+                let bytes = opentun_proto::encode(&resp_env).unwrap();
+                send.write_all(&(bytes.len() as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                send.write_all(&bytes).await.unwrap();
+                send.flush().await.unwrap();
+                if idx == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    conn.close(0u32.into(), b"edge restart");
+                } else {
+                    let _ = send.finish();
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        });
+
+        let shutdown = opentun_core::CancellationToken::new();
+        let mut backoff = opentun_core::reconnect::Backoff::new(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(1),
+        );
+        let first = super::run_client_access_session(
+            &endpoint,
+            srv_addr,
+            "dev",
+            "sec",
+            [1u8; 16],
+            "127.0.0.1:5500",
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        assert!(matches!(
+            first,
+            Err(super::ClientAccessSessionErr::Retry(_))
+        ));
+
+        let second = super::run_client_access_session(
+            &endpoint,
+            srv_addr,
+            "dev",
+            "wrong",
+            [1u8; 16],
+            "127.0.0.1:5500",
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        assert!(matches!(
+            second,
+            Err(super::ClientAccessSessionErr::Fatal(_))
+        ));
+        let _ = srv_task.await;
+    }
 }
 
 fn build_origin_config_from_args(args: &Args) -> (OriginConfig, Option<PathBuf>) {

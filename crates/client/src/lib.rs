@@ -1223,18 +1223,31 @@ mod tests {
         assert!(spawn_cli_ui_server(
             "off",
             std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState::default())),
+            off_tok.clone(),
+        )
+        .is_none());
+        assert!(spawn_cli_ui_server(
+            "not-a-socket-addr",
+            std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState::default())),
             off_tok,
         )
         .is_none());
 
         let ui_tok = opentun_core::CancellationToken::new();
-        let ui_state = std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState {
-            runtime: ui::ClientRuntime {
-                shutdown: ui_tok.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }));
+        let ui_state = build_cli_ui_state(
+            "127.0.0.1:4433".parse().unwrap(),
+            &["db.internal:5432".to_string()],
+            true,
+            "tok",
+            ui_tok.clone(),
+        );
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap().to_string();
+        let err_handle = spawn_cli_ui_server(&occupied_addr, ui_state.clone(), ui_tok.clone());
+        if let Some(h) = err_handle {
+            let _ = h.await;
+        }
+        drop(occupied);
         let handle = spawn_cli_ui_server("127.0.0.1:0", ui_state, ui_tok.clone());
         assert!(handle.is_some());
         ui_tok.cancel();

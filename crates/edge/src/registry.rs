@@ -828,6 +828,9 @@ pub struct EdgeState {
     /// Shared guard consolidating monotonic version gating with core.
     /// Authoritative source of truth for the last applied snapshot version.
     pub snapshot_guard: std::sync::Arc<opentun_core::SnapshotVersionGuard>,
+    /// Hostnames currently populated from control-plane snapshots (used for
+    /// stale-route reconciliation without clobbering origin/admin routes).
+    pub control_synced_hosts: Arc<Mutex<HashSet<String>>>,
 }
 
 static TENANT_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -928,6 +931,7 @@ impl EdgeState {
             edge_snapshot: shared_snapshot.clone(),
             control_snapshot: shared_snapshot,
             snapshot_guard: std::sync::Arc::new(opentun_core::SnapshotVersionGuard::default()),
+            control_synced_hosts: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1584,14 +1588,122 @@ impl EdgeState {
         } else if !snap.policy.data.is_empty() {
             &snap.policy.data
         } else {
-            return;
+            &[][..]
         };
-        match serde_json::from_slice::<Vec<opentun_control::admin::ProvisionedTunnel>>(raw) {
-            Ok(tunnels) => {
-                self.admin_registry.replace_provisioned_tunnels(tunnels);
+        if !raw.is_empty() {
+            match serde_json::from_slice::<Vec<opentun_control::admin::ProvisionedTunnel>>(raw) {
+                Ok(tunnels) => {
+                    self.admin_registry.replace_provisioned_tunnels(tunnels);
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "failed to parse provisioned tunnels from control snapshot");
+                }
             }
-            Err(e) => {
-                tracing::warn!(%e, "failed to parse provisioned tunnels from control snapshot");
+        }
+
+        let snap_routes = if !snap.routes.is_empty() {
+            &snap.routes
+        } else {
+            &snap.route_mappings
+        };
+        let mut desired: std::collections::BTreeMap<String, [u8; 16]> =
+            std::collections::BTreeMap::new();
+        for rm in snap_routes {
+            let raw_host = if !rm.host.trim().is_empty() {
+                rm.host.trim()
+            } else {
+                rm.hostname.trim()
+            };
+            let host = raw_host.to_ascii_lowercase();
+            if host.is_empty() || host == "*" {
+                continue;
+            }
+            if opentun_proto::validation::validate_hostname(&host).is_err() {
+                tracing::warn!(host = %raw_host, "skipping invalid route hostname in control snapshot");
+                continue;
+            }
+            desired.insert(host, rm.tunnel_id);
+        }
+
+        let mut synced = self
+            .control_synced_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for old_host in synced.iter() {
+            if !desired.contains_key(old_host) {
+                self.hostname_to_tunnel.remove(old_host);
+                self.hostname_tenants.remove(old_host);
+                for entry in self.tenant_hostname_to_tunnel.iter() {
+                    entry.value().remove(old_host);
+                }
+            }
+        }
+        let prov = self.admin_registry.provisioned_tunnels();
+        let owner_for_tunnel = |tid: [u8; 16]| -> Option<String> {
+            let hex = opentun_core::auth::hex_encode(&tid);
+            prov.iter()
+                .find(|p| p.tunnel_id.eq_ignore_ascii_case(&hex))
+                .map(|p| p.tenant.clone())
+                .filter(|t| !t.is_empty())
+        };
+        for (host, tid) in &desired {
+            self.hostname_to_tunnel.insert(host.clone(), *tid);
+            if let Some(tenant) = owner_for_tunnel(*tid) {
+                self.claim_hostname(&tenant, host, *tid);
+            }
+        }
+        synced.clear();
+        synced.extend(desired.into_keys());
+    }
+
+    /// Parse `SendLocalConfiguration.routes` JSON (`{ rules: [{ hostname, ... }], route }`)
+    /// and register non-empty ingress hostnames for `tunnel_id` under `tenant`.
+    pub fn apply_local_configuration_routes(
+        &self,
+        tunnel_id: [u8; 16],
+        tenant: &str,
+        slc: &opentun_proto::SendLocalConfiguration,
+    ) {
+        #[derive(serde::Deserialize)]
+        struct LocalRule {
+            #[serde(default)]
+            hostname: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct LocalConfigPayload {
+            #[serde(default)]
+            rules: Vec<LocalRule>,
+        }
+        if slc.routes.is_empty() {
+            return;
+        }
+        let rules: Vec<LocalRule> =
+            if let Ok(cfg) = serde_json::from_slice::<LocalConfigPayload>(&slc.routes) {
+                cfg.rules
+            } else if let Ok(arr) = serde_json::from_slice::<Vec<LocalRule>>(&slc.routes) {
+                arr
+            } else {
+                return;
+            };
+
+        self.unclaim_hostnames_for_tunnel(tunnel_id);
+        let owner = if tenant.trim().is_empty() {
+            "default"
+        } else {
+            tenant.trim()
+        };
+        for r in rules {
+            let host = r.hostname.trim().to_ascii_lowercase();
+            if host.is_empty() || host == "*" {
+                continue;
+            }
+            if opentun_proto::validation::validate_hostname(&host).is_err() {
+                tracing::warn!(host = %r.hostname, "skipping invalid hostname in SendLocalConfiguration");
+                continue;
+            }
+            if !self.claim_hostname(owner, &host, tunnel_id) {
+                // Keep global lookup updated if unclaimed/re-claimed on reconnect.
+                self.hostname_to_tunnel.insert(host, tunnel_id);
             }
         }
     }
@@ -1806,5 +1918,87 @@ mod edge_state_and_registry_tests {
         assert!(state
             .admin_registry
             .verify_provisioned_token(t1, "beta", b"ot_orig_policy"));
+    }
+
+    #[test]
+    fn apply_local_configuration_routes_and_snapshot_sync_preserve_ownership() {
+        let state = EdgeState::new();
+        let origin_tid = [0x11u8; 16];
+        let sync_tid = [0x22u8; 16];
+
+        let slc = opentun_proto::SendLocalConfiguration {
+            config_hash: 42,
+            routes: serde_json::to_vec(&serde_json::json!({
+                "rules": [
+                    { "hostname": "origin.example.com", "path": "*", "service_url": "http://127.0.0.1:5500" },
+                    { "hostname": "*", "path": "*", "service_url": "http://127.0.0.1:5500" }
+                ]
+            }))
+            .unwrap(),
+        };
+        state.apply_local_configuration_routes(origin_tid, "acme", &slc);
+        assert_eq!(
+            state
+                .hostname_to_tunnel
+                .get("origin.example.com")
+                .map(|r| *r.value()),
+            Some(origin_tid)
+        );
+        assert!(state.hostname_to_tunnel.get("*").is_none());
+
+        let key = b"snapshot-route-test-key";
+        let mut snap1 = opentun_proto::EdgeSnapshot {
+            version: 10,
+            routes: vec![opentun_proto::RouteMapping {
+                hostname: "sync-a.example.com".into(),
+                tunnel_id: sync_tid,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        snap1.signature = opentun_core::sign_snapshot(&snap1, key).unwrap();
+        assert!(state.apply_snapshot(snap1, key).is_ok());
+        assert_eq!(
+            state
+                .hostname_to_tunnel
+                .get("sync-a.example.com")
+                .map(|r| *r.value()),
+            Some(sync_tid)
+        );
+        assert_eq!(
+            state
+                .hostname_to_tunnel
+                .get("origin.example.com")
+                .map(|r| *r.value()),
+            Some(origin_tid)
+        );
+
+        // Next snapshot drops sync-a and introduces sync-b; origin-claimed route stays intact.
+        let mut snap2 = opentun_proto::EdgeSnapshot {
+            version: 11,
+            routes: vec![opentun_proto::RouteMapping {
+                hostname: "sync-b.example.com".into(),
+                tunnel_id: sync_tid,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        snap2.signature = opentun_core::sign_snapshot(&snap2, key).unwrap();
+        assert!(state.apply_snapshot(snap2, key).is_ok());
+        assert!(state.hostname_to_tunnel.get("sync-a.example.com").is_none());
+        assert_eq!(
+            state
+                .hostname_to_tunnel
+                .get("sync-b.example.com")
+                .map(|r| *r.value()),
+            Some(sync_tid)
+        );
+        assert_eq!(
+            state
+                .hostname_to_tunnel
+                .get("origin.example.com")
+                .map(|r| *r.value()),
+            Some(origin_tid)
+        );
     }
 }

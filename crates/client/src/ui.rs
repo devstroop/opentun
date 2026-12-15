@@ -37,6 +37,10 @@ pub struct ServiceConnection {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrivateNetworkStatus {
     pub enabled: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub interface_name: String,
     pub assigned_cidr: String,
     pub mtu: u16,
@@ -46,13 +50,34 @@ pub struct PrivateNetworkStatus {
 impl Default for PrivateNetworkStatus {
     fn default() -> Self {
         Self {
-            enabled: std::env::var("OPENTUN_L3_ENABLED").ok().as_deref() == Some("1"),
+            enabled: false,
+            active: false,
+            last_error: None,
             interface_name: std::env::var("OPENTUN_L3_IFACE")
                 .unwrap_or_else(|_| "tun-opentun".to_string()),
             assigned_cidr: "10.0.0.2/24".to_string(),
             mtu: 1500,
             split_tunnel_routes: vec!["10.0.0.0/24".to_string(), "172.16.0.0/12".to_string()],
         }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ClientRuntime {
+    pub edge_conn: Option<quinn::Connection>,
+    pub service_token: String,
+    pub tun_device: Option<Arc<opentun_core::tun::TunDevice>>,
+    pub service_tasks: HashMap<String, Arc<tokio::task::AbortHandle>>,
+    pub shutdown: tokio_util::sync::CancellationToken,
+}
+
+impl std::fmt::Debug for ClientRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientRuntime")
+            .field("has_edge_conn", &self.edge_conn.is_some())
+            .field("has_tun_device", &self.tun_device.is_some())
+            .field("service_tasks", &self.service_tasks.len())
+            .finish()
     }
 }
 
@@ -65,11 +90,36 @@ pub struct ClientProfile {
     pub active: bool,
 }
 
+const SSO_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const MAX_PENDING_SSO_STATES: usize = 64;
+
+#[derive(Clone, Debug)]
+pub struct PendingSsoState {
+    pub verifier: String,
+    pub nonce: String,
+    pub created_at: std::time::Instant,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientUiState {
     pub version: String,
     pub first_run_onboarding_pending: bool,
     pub authenticated_user: Option<String>,
+    pub sso_login_url: Option<String>,
+    #[serde(skip)]
+    pub sso_token_url: Option<String>,
+    #[serde(skip)]
+    pub sso_client_id: Option<String>,
+    #[serde(skip)]
+    pub sso_redirect_uri: Option<String>,
+    #[serde(skip)]
+    pub sso_jwt_policy: Option<opentun_core::jwt::JwtPolicy>,
+    #[serde(skip)]
+    pub dev_mode: bool,
+    #[serde(skip)]
+    pub pending_sso_states: HashMap<String, PendingSsoState>,
+    #[serde(skip)]
+    pub runtime: ClientRuntime,
     pub edge_addr: String,
     pub transport: TransportMode,
     pub allowed_targets: Vec<String>,
@@ -80,10 +130,32 @@ pub struct ClientUiState {
 
 impl Default for ClientUiState {
     fn default() -> Self {
+        let env_url = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        };
+        let sso_login_url = env_url("OPENTUN_SSO_URL");
+        let sso_token_url = env_url("OPENTUN_SSO_TOKEN_URL");
+        let sso_client_id = std::env::var("OPENTUN_SSO_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let sso_redirect_uri = env_url("OPENTUN_SSO_REDIRECT_URI");
+        let sso_jwt_policy = sso_jwt_policy_from_env();
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             first_run_onboarding_pending: true,
             authenticated_user: None,
+            sso_login_url,
+            sso_token_url,
+            sso_client_id,
+            sso_redirect_uri,
+            sso_jwt_policy,
+            dev_mode: false,
+            pending_sso_states: HashMap::new(),
+            runtime: ClientRuntime::default(),
             edge_addr: "127.0.0.1:4433".to_string(),
             transport: TransportMode::Quic,
             allowed_targets: opentun_core::allowed_targets_from_env(),
@@ -100,7 +172,194 @@ impl Default for ClientUiState {
     }
 }
 
+fn sso_jwt_policy_from_env() -> Option<opentun_core::jwt::JwtPolicy> {
+    let env_opt = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let secret = env_opt("OPENTUN_SSO_JWT_SECRET");
+    let public_key_pem = env_opt("OPENTUN_SSO_JWT_PUBLIC_KEY_PEM");
+    if secret.is_none() && public_key_pem.is_none() {
+        return None;
+    }
+    let algorithms = env_opt("OPENTUN_SSO_JWT_ALGORITHMS")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(opentun_core::jwt::JwtPolicy::new(
+        opentun_core::jwt::JwtConfig {
+            issuer: env_opt("OPENTUN_SSO_JWT_ISSUER"),
+            audience: env_opt("OPENTUN_SSO_JWT_AUDIENCE"),
+            secret,
+            public_key_pem,
+            algorithms,
+            ..Default::default()
+        },
+    ))
+}
+
+fn base64url_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn org_profile_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "org-default".to_string()
+    } else {
+        format!("org-{slug}")
+    }
+}
+
 impl ClientUiState {
+    fn prune_pending_sso_states(&mut self) {
+        self.pending_sso_states
+            .retain(|_, v| v.created_at.elapsed() < SSO_STATE_TTL);
+    }
+
+    pub fn effective_sso_token_url(&self) -> Option<String> {
+        if let Some(u) = self
+            .sso_token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        {
+            return Some(u.to_string());
+        }
+        let login = self
+            .sso_login_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))?;
+        let base = login.split('?').next().unwrap_or(login);
+        base.strip_suffix("/authorize")
+            .map(|prefix| format!("{prefix}/token"))
+    }
+
+    pub fn start_sso_login(&mut self) -> Option<(String, String)> {
+        let base = self
+            .sso_login_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(str::to_string)?;
+        self.prune_pending_sso_states();
+        while self.pending_sso_states.len() >= MAX_PENDING_SSO_STATES {
+            if let Some(oldest) = self
+                .pending_sso_states
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.pending_sso_states.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let state_tok =
+            opentun_core::auth::hex_encode(&opentun_core::quick_tunnel::ephemeral_tunnel_id());
+        let verifier =
+            opentun_core::auth::hex_encode(&opentun_core::quick_tunnel::ephemeral_tunnel_id());
+        let nonce =
+            opentun_core::auth::hex_encode(&opentun_core::quick_tunnel::ephemeral_tunnel_id());
+        let challenge = base64url_no_pad(&opentun_core::auth::hash_secret(verifier.as_bytes()));
+        self.pending_sso_states.insert(
+            state_tok.clone(),
+            PendingSsoState {
+                verifier,
+                nonce: nonce.clone(),
+                created_at: std::time::Instant::now(),
+            },
+        );
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let auth_url = format!(
+            "{base}{sep}response_type=code&state={state_tok}&nonce={nonce}&code_challenge={challenge}&code_challenge_method=S256"
+        );
+        Some((state_tok, auth_url))
+    }
+
+    pub fn take_pending_sso_state(&mut self, state_tok: &str) -> Option<PendingSsoState> {
+        self.prune_pending_sso_states();
+        self.pending_sso_states.remove(state_tok)
+    }
+
+    pub fn apply_verified_sso_identity(
+        &mut self,
+        user: &str,
+        org_name: Option<&str>,
+        edge_addr: Option<&str>,
+        acl_targets: Vec<String>,
+    ) {
+        let user = user.trim();
+        if !user.is_empty() {
+            self.authenticated_user = Some(user.to_string());
+        }
+        if let Some(edge) = edge_addr.map(str::trim).filter(|s| !s.is_empty()) {
+            self.edge_addr = edge.to_string();
+        }
+        if !acl_targets.is_empty() {
+            self.allowed_targets = acl_targets;
+        }
+        if let Some(name) = org_name.map(str::trim).filter(|s| !s.is_empty()) {
+            for p in &mut self.profiles {
+                p.active = false;
+            }
+            let profile_id = org_profile_id(name);
+            if let Some(existing) = self
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id || p.name.eq_ignore_ascii_case(name))
+            {
+                existing.name = name.to_string();
+                existing.edge_addr = self.edge_addr.clone();
+                existing.sso_provider = "OIDC + PKCE".to_string();
+                existing.active = true;
+            } else {
+                self.profiles.push(ClientProfile {
+                    id: profile_id,
+                    name: name.to_string(),
+                    edge_addr: self.edge_addr.clone(),
+                    sso_provider: "OIDC + PKCE".to_string(),
+                    active: true,
+                });
+            }
+        }
+        self.first_run_onboarding_pending = false;
+    }
     pub fn connect_service(
         &mut self,
         name: impl Into<String>,
@@ -117,14 +376,33 @@ impl ClientUiState {
             local_listen: local_listen.into(),
             protocol,
             acl_allowed,
-            connected: acl_allowed,
+            connected: false,
         };
         self.service_connections.push(conn.clone());
         conn
     }
 
+    /// Synchronizes private-network status flags when toggling state synchronously.
+    ///
+    /// Enabling (`true`) only succeeds if `runtime.tun_device` is already open and
+    /// active; otherwise it fails closed (`enabled = false`, `active = false`) and
+    /// records `last_error`. Call [`apply_private_network`] to open and enable the
+    /// TUN device asynchronously.
     pub fn set_private_network_enabled(&mut self, enabled: bool) {
-        self.private_network.enabled = enabled;
+        if !enabled {
+            self.runtime.tun_device = None;
+            self.private_network.enabled = false;
+            self.private_network.active = false;
+            self.private_network.last_error = None;
+        } else if self.runtime.tun_device.is_some() && self.private_network.active {
+            self.private_network.enabled = true;
+            self.private_network.last_error = None;
+        } else {
+            self.private_network.enabled = false;
+            self.private_network.active = false;
+            self.private_network.last_error =
+                Some("TUN device not opened; invoke apply_private_network".to_string());
+        }
     }
 
     pub fn dismiss_onboarding(&mut self) {
@@ -167,6 +445,7 @@ pub fn render_client_ui_html_with_state(state: &ClientUiState) -> String {
         version: &state.version,
         transport_label,
         edge_addr: &state.edge_addr,
+        authenticated_user: state.authenticated_user.as_deref(),
         first_run_onboarding_pending: state.first_run_onboarding_pending,
     }
     .render()

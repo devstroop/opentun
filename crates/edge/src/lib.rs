@@ -28,6 +28,7 @@ pub mod router;
 mod runtime;
 pub mod server;
 pub mod tcp_edge;
+pub mod ui;
 pub use runtime::run_binary as run_edge_binary;
 pub use runtime::Args as EdgeArgs;
 

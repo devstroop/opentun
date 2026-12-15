@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Signed out | Opentun Access{% endblock %}
+{% block content %}
+<div class="ot-card--narrow">
+<header class="ot-header">
+<div class="ot-eyebrow">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+<span>Opentun Access</span>
+</div>
+<h1 class="ot-code">Signed out</h1>
+<p class="ot-subtitle">Your session for <code class="ot-host">{{ host }}</code> has been cleared.</p>
+</header>
+<section class="ot-card">
+<span class="ot-pill ot-pill--ok">Session cleared</span>
+<p class="ot-copy" style="margin-top: 14px;">Close this browser window or sign in again to start a new session.</p>
+</section>
+<div class="ot-actions">
+<a class="ot-btn ot-btn--primary" href="/auth/login">Sign in again</a>
+<a class="ot-btn" href="/_edge/status">Edge Status</a>
+</div>
+</div>
+{% endblock %}

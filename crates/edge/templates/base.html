@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Opentun Edge{% endblock %}</title>
+<style>{{ tokens_css|safe }}</style>
+</head>
+<body>
+<div class="ot-page">
+<main class="ot-main">
+{% block content %}{% endblock %}
+</main>
+<footer class="ot-footer">
+<div class="ot-footer-inner">
+<span>Ray ID: <code>{{ ray_id }}</code></span>
+<span aria-hidden="true">&bull;</span>
+<span>Edge PoP: <code>{{ pop }}</code></span>
+<span aria-hidden="true">&bull;</span>
+<span>{{ timestamp_utc }}</span>
+<span aria-hidden="true">&bull;</span>
+<span>Performance &amp; security by <span class="ot-brand">Opentun Edge</span></span>
+</div>
+</footer>
+</div>
+</body>
+</html>

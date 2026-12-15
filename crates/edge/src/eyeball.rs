@@ -1823,4 +1823,27 @@ mod tests {
         let h = base64_url_sha256("abc");
         assert!(!h.is_empty());
     }
+
+    #[test]
+    fn ephemeral_preview_host_normalizes_port_and_avoids_false_positives() {
+        assert!(is_ephemeral_preview_host("demo.tryopentun.dev"));
+        assert!(is_ephemeral_preview_host("demo.tryopentun.dev:8443"));
+        assert!(is_ephemeral_preview_host("DEMO.QUICK.OPENTUN.DEV:443."));
+        assert!(is_ephemeral_preview_host("foo.preview.opentun.dev:8080"));
+        assert!(is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.opentun.dev:8443"
+        ));
+        assert!(is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.preview.acme.internal:8443"
+        ));
+
+        // 32-hex first labels on non-preview domains must not trigger preview warning
+        assert!(!is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.example.com"
+        ));
+        assert!(!is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.api.acme.com:8443"
+        ));
+        assert!(!is_ephemeral_preview_host("app.example.com:8443"));
+    }
 }

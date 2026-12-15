@@ -151,8 +151,18 @@ async fn main() -> anyhow::Result<()> {
             let signing_key =
                 normalize_signing_key(args.sync_signing_key.clone().unwrap_or_default());
             let shutdown_sync = shutdown.clone();
+            let sync_registry = registry.clone();
             let handle = tokio::spawn(async move {
-                run_sync_listener(sync_addr, &ca, &cert, &key, signing_key, shutdown_sync).await
+                run_sync_listener(
+                    sync_addr,
+                    &ca,
+                    &cert,
+                    &key,
+                    signing_key,
+                    sync_registry,
+                    shutdown_sync,
+                )
+                .await
             });
             sync_task = Some(handle);
         }
@@ -295,6 +305,7 @@ async fn run_sync_listener(
     cert: &str,
     key: &str,
     signing_key: Vec<u8>,
+    registry: Registry,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     use tokio_rustls::TlsAcceptor;
@@ -315,6 +326,7 @@ async fn run_sync_listener(
                         let acceptor = acceptor.clone();
                         let shutdown_conn = shutdown.clone();
                         let signing_key = signing_key.clone();
+                        let registry = registry.clone();
                         conn_tasks.spawn(async move {
                             let accepted = tokio::select! {
                                 _ = shutdown_conn.cancelled() => {
@@ -337,11 +349,17 @@ async fn run_sync_listener(
                                             .duration_since(std::time::UNIX_EPOCH)
                                             .map(|d| d.as_secs())
                                             .unwrap_or(0);
+                                        let provisioned_bytes = serde_json::to_vec(&registry.provisioned_tunnels())
+                                            .unwrap_or_default();
                                         let mut snap = opentun_proto::EdgeSnapshot {
                                             version,
                                             snapshot_version: version,
                                             issued_at: now,
                                             timestamp: now,
+                                            compiled_policy: opentun_proto::CompiledPolicy {
+                                                data: provisioned_bytes,
+                                                ..Default::default()
+                                            },
                                             ..Default::default()
                                         };
                                         if !signing_key.is_empty() {

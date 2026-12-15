@@ -127,7 +127,13 @@ pub fn render_error_html(
         host
     };
     let nodes = [
-        TopologyNode::new(NodeKind::Browser, "You", "Browser", "Working", NodeHealth::Ok),
+        TopologyNode::new(
+            NodeKind::Browser,
+            "You",
+            "Browser",
+            "Working",
+            NodeHealth::Ok,
+        ),
         TopologyNode::new(
             NodeKind::Edge,
             "Opentun Edge",

@@ -26,10 +26,7 @@ pub fn generate_ray_id() -> String {
 }
 
 pub fn format_utc_timestamp(now: SystemTime) -> String {
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3_600;

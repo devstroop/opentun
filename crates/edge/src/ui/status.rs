@@ -59,13 +59,12 @@ pub fn status_response(
     let ts = format_utc_timestamp(SystemTime::now());
 
     let pop = state.mesh.local_id();
-    let pop_str = if pop.is_empty() { "local" } else { pop.as_str() };
+    let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
     let region = state.mesh.region();
-    let region_str = if region.is_empty() {
-        "default"
-    } else {
-        region.as_str()
-    };
+    let region_str = region
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
 
     let cordoned = state.is_cordoned();
     let draining = state.is_draining();
@@ -112,7 +111,13 @@ pub fn status_response(
     if wants_html(req_headers) {
         let display_host = if host.is_empty() { "edge" } else { host };
         let nodes = [
-            TopologyNode::new(NodeKind::Browser, "You", "Browser", "Connected", NodeHealth::Ok),
+            TopologyNode::new(
+                NodeKind::Browser,
+                "You",
+                "Browser",
+                "Connected",
+                NodeHealth::Ok,
+            ),
             TopologyNode::new(
                 NodeKind::Edge,
                 "Opentun Edge",

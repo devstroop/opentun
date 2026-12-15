@@ -84,8 +84,7 @@ pub fn render_logout_html(host: &str, ray_id: &str, pop: &str, timestamp_utc: &s
         pop,
         timestamp_utc,
     };
-    tpl.render()
-        .unwrap_or_else(|_| "Signed out".to_string())
+    tpl.render().unwrap_or_else(|_| "Signed out".to_string())
 }
 
 pub fn login_gate_response(

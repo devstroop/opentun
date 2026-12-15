@@ -1768,5 +1768,43 @@ mod edge_state_and_registry_tests {
         assert!(!state
             .admin_registry
             .verify_provisioned_token(t1, "acme", b"wrong-secret"));
+
+        // Fallback via `policy.data` and warning-tolerant handling of invalid JSON.
+        let mut policy_snap = opentun_proto::EdgeSnapshot {
+            version: 2,
+            policy: opentun_proto::CompiledPolicy {
+                data: serde_json::to_vec(&vec![opentun_control::admin::ProvisionedTunnel {
+                    tunnel_id: opentun_control::admin::hex_encode(&t1),
+                    name: "policy-tun".into(),
+                    tenant: "beta".into(),
+                    token_sha256: opentun_control::admin::hex_encode(
+                        &opentun_core::auth::hash_secret(b"ot_orig_policy"),
+                    ),
+                    created_at_epoch_secs: 1,
+                }])
+                .unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        policy_snap.signature = opentun_core::sign_snapshot(&policy_snap, key).expect("sign");
+        assert!(state.apply_snapshot(policy_snap, key).is_ok());
+        assert!(state
+            .admin_registry
+            .verify_provisioned_token(t1, "beta", b"ot_orig_policy"));
+
+        let mut bad_snap = opentun_proto::EdgeSnapshot {
+            version: 3,
+            compiled_policy: opentun_proto::CompiledPolicy {
+                data: b"{invalid-json".to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        bad_snap.signature = opentun_core::sign_snapshot(&bad_snap, key).expect("sign");
+        assert!(state.apply_snapshot(bad_snap, key).is_ok());
+        assert!(state
+            .admin_registry
+            .verify_provisioned_token(t1, "beta", b"ot_orig_policy"));
     }
 }

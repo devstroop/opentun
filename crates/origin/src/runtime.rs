@@ -386,18 +386,97 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
     let mut tunnel_id = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut tunnel_id);
-    let client_config = dev_client_config();
-    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone())?;
-    let client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
+    let target = if let Some(url) = &args.url {
+        origin_target_from_url(url)?
+    } else {
+        args.target.clone()
+    };
+    let tls_cfg = dev_client_config();
+    let client_config = build_client_access_quic_config(tls_cfg)?;
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     endpoint.set_default_client_config(client_config);
-    let conn = endpoint.connect(addr, "localhost")?.await?;
+
+    let mut backoff =
+        opentun_core::reconnect::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        let outcome = run_client_access_session(
+            &endpoint,
+            addr,
+            &args.account,
+            &service_token,
+            tunnel_id,
+            &target,
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        match outcome {
+            Ok(()) => break,
+            Err(ClientAccessSessionErr::Fatal(e)) => {
+                shutdown.cancel();
+                let _ = mgmt_task.await;
+                return Err(e);
+            }
+            Err(ClientAccessSessionErr::Retry(e)) => {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let delay = backoff.next_backoff();
+                tracing::warn!(%e, delay_ms = delay.as_millis() as u64, "client-access origin session ended; reconnecting");
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+    shutdown.cancel();
+    let _ = mgmt_task.await;
+    Ok(())
+}
+
+enum ClientAccessSessionErr {
+    Fatal(anyhow::Error),
+    Retry(anyhow::Error),
+}
+
+fn build_client_access_quic_config(
+    client_config: Arc<rustls::ClientConfig>,
+) -> anyhow::Result<quinn::ClientConfig> {
+    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone())?;
+    let mut cfg = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    cfg.transport_config(Arc::new(transport));
+    Ok(cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client_access_session(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    account: &str,
+    service_token: &str,
+    tunnel_id: [u8; 16],
+    target: &str,
+    shutdown: &opentun_core::CancellationToken,
+    backoff: &mut opentun_core::reconnect::Backoff,
+) -> Result<(), ClientAccessSessionErr> {
+    let connecting = endpoint
+        .connect(addr, "localhost")
+        .map_err(|e| ClientAccessSessionErr::Fatal(e.into()))?;
+    let conn = tokio::select! {
+        _ = shutdown.cancelled() => return Ok(()),
+        res = connecting => res.map_err(|e| ClientAccessSessionErr::Retry(e.into()))?,
+    };
     tracing::info!("connected to edge");
 
-    let (mut send, mut recv) = conn.open_bi().await?;
     let reg = RegisterConnection {
         auth: TunnelAuth {
-            account_tag: args.account.clone(),
+            account_tag: account.to_string(),
             tunnel_secret: service_token.as_bytes().to_vec(),
         },
         tunnel_id,
@@ -413,83 +492,139 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         capabilities: 0,
         min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
-    let reg_bytes = opentun_proto::encode(&reg)?;
+    let reg_bytes =
+        opentun_proto::encode(&reg).map_err(|e| ClientAccessSessionErr::Fatal(e.into()))?;
     let env = Envelope::new(MessageKind::RegisterConnection, reg_bytes);
-    let bytes = opentun_proto::encode(&env)?;
-    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    send.flush().await?;
+    let bytes = opentun_proto::encode(&env).map_err(|e| ClientAccessSessionErr::Fatal(e.into()))?;
 
-    let mut buf = [0u8; 4];
-    recv.read_exact(&mut buf).await?;
-    let len = u32::from_be_bytes(buf) as usize;
-    if len > opentun_proto::MAX_FRAME_SIZE {
-        anyhow::bail!("frame too large: {len}");
-    }
-    let mut payload = vec![0u8; len];
-    recv.read_exact(&mut payload).await?;
-    let resp_env: Envelope = opentun_proto::decode(&payload)?;
-    if resp_env.kind == MessageKind::Error {
-        let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload)
-        {
-            Ok(p) => p.message,
-            Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
+    let mut streams = tokio::task::JoinSet::new();
+    let stream_sem = Arc::new(tokio::sync::Semaphore::new(256));
+
+    let session_res: Result<(), ClientAccessSessionErr> = async {
+        let handshake = async {
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+            send.write_all(&(bytes.len() as u32).to_be_bytes())
+                .await
+                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+            send.write_all(&bytes)
+                .await
+                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+            send.flush()
+                .await
+                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+
+            let mut buf = [0u8; 4];
+            recv.read_exact(&mut buf)
+                .await
+                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+            let len = u32::from_be_bytes(buf) as usize;
+            if len > opentun_proto::MAX_FRAME_SIZE {
+                return Err(ClientAccessSessionErr::Retry(anyhow::anyhow!(
+                    "frame too large: {len}"
+                )));
+            }
+            let mut payload = vec![0u8; len];
+            recv.read_exact(&mut payload)
+                .await
+                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+            Ok((send, recv, payload))
         };
-        anyhow::bail!("edge registration failed: {}", msg);
-    }
-    if resp_env.version < opentun_proto::PROTOCOL_VERSION {
-        anyhow::bail!("edge protocol version below origin minimum");
-    }
-    let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)?;
-    if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
-        anyhow::bail!("edge requires newer protocol than origin supports");
-    }
-    if opentun_proto::validation::Validate::validate(&resp).is_err() {
-        anyhow::bail!("invalid registration response");
-    }
-    tracing::info!(?resp, "registered");
-    drop(send);
-    drop(recv);
+        let (send, recv, payload) = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            res = handshake => res?,
+        };
+        let resp_env: Envelope =
+            opentun_proto::decode(&payload).map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+        if resp_env.kind == MessageKind::Error {
+            let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload)
+            {
+                Ok(p) => p.message,
+                Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
+            };
+            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
+                "edge registration failed: {}",
+                msg
+            )));
+        }
+        if resp_env.version < opentun_proto::PROTOCOL_VERSION {
+            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
+                "edge protocol version below origin minimum"
+            )));
+        }
+        let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)
+            .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+        if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
+            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
+                "edge requires newer protocol than origin supports"
+            )));
+        }
+        if opentun_proto::validation::Validate::validate(&resp).is_err() {
+            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
+                "invalid registration response"
+            )));
+        }
+        tracing::info!(?resp, "registered");
+        backoff.reset();
+        drop(send);
+        drop(recv);
 
-    let target = if let Some(url) = &args.url {
-        origin_target_from_url(url)?
-    } else {
-        args.target.clone()
-    };
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => { break; }
-            res = conn.accept_bi() => {
-                match res {
-                    Ok((send, recv)) => {
-                        let target = target.clone();
-                        tokio::spawn(async move {
-                            let mut qs = QuinnBiStream { send, recv };
-                            match TcpStream::connect(&target).await {
-                                Ok(mut tcp) => {
-                                    let r = tokio::io::copy_bidirectional(&mut tcp, &mut qs).await;
-                                    tracing::info!(?r, "origin bridge ended");
+        loop {
+            while streams.try_join_next().is_some() {}
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                res = conn.accept_bi() => {
+                    match res {
+                        Ok((send, recv)) => {
+                            let Ok(permit) = stream_sem.clone().try_acquire_owned() else {
+                                tracing::warn!("client-access stream concurrency limit reached; rejecting stream");
+                                let mut qs = QuinnBiStream { send, recv };
+                                let _ = qs.send.finish();
+                                continue;
+                            };
+                            let target = target.to_string();
+                            let stream_shutdown = shutdown.clone();
+                            streams.spawn(async move {
+                                let _permit = permit;
+                                let mut qs = QuinnBiStream { send, recv };
+                                match TcpStream::connect(&target).await {
+                                    Ok(mut tcp) => {
+                                        tokio::select! {
+                                            _ = stream_shutdown.cancelled() => {
+                                                let _ = qs.send.finish();
+                                            }
+                                            r = tokio::io::copy_bidirectional(&mut tcp, &mut qs) => {
+                                                tracing::info!(?r, "origin bridge ended");
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(%e, "origin failed to connect target");
+                                        let _ = qs.send.finish();
+                                    }
                                 }
-                                Err(e) => {
-                                    tracing::warn!(%e, "origin failed to connect target");
-                                    let _ = qs.send.finish();
-                                    drop(qs);
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(%e, "accept_bi ended");
-                        break;
+                            });
+                        }
+                        Err(e) => {
+                            return Err(ClientAccessSessionErr::Retry(e.into()));
+                        }
                     }
                 }
             }
         }
     }
-    shutdown.cancel();
-    let _ = mgmt_task.await;
-    conn.close(0u32.into(), b"shutdown");
-    Ok(())
+    .await;
+
+    let close_reason: &[u8] = match &session_res {
+        Ok(()) => b"shutdown",
+        Err(ClientAccessSessionErr::Fatal(_)) => b"fatal",
+        Err(ClientAccessSessionErr::Retry(_)) => b"reconnect",
+    };
+    conn.close(0u32.into(), close_reason);
+    streams.shutdown().await;
+    session_res
 }
 
 fn parse_target(s: &str) -> anyhow::Result<(bool, std::net::SocketAddr, String)> {

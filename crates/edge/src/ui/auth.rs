@@ -7,6 +7,15 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use std::time::SystemTime;
 
+#[derive(Clone, Debug)]
+pub struct AuthorizedApp<'a> {
+    pub name: &'a str,
+    pub hostname: &'a str,
+    pub kind: &'a str,
+    pub description: &'a str,
+    pub launch_url: &'a str,
+}
+
 #[derive(Template)]
 #[template(path = "login.html")]
 struct LoginTemplate<'a> {
@@ -24,6 +33,18 @@ struct LoginTemplate<'a> {
 struct LogoutTemplate<'a> {
     tokens_css: &'static str,
     host: &'a str,
+    ray_id: &'a str,
+    pop: &'a str,
+    timestamp_utc: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "app_launcher.html")]
+struct AppLauncherTemplate<'a> {
+    tokens_css: &'static str,
+    user_email: &'a str,
+    apps: &'a [AuthorizedApp<'a>],
+    logout_url: &'a str,
     ray_id: &'a str,
     pop: &'a str,
     timestamp_utc: &'a str,
@@ -87,6 +108,37 @@ pub fn render_logout_html(host: &str, ray_id: &str, pop: &str, timestamp_utc: &s
     tpl.render().unwrap_or_else(|_| "Signed out".to_string())
 }
 
+pub fn render_app_launcher_html(
+    user_email: &str,
+    apps: &[AuthorizedApp<'_>],
+    logout_url: &str,
+    ray_id: &str,
+    pop: &str,
+    timestamp_utc: &str,
+) -> String {
+    let display_user = if user_email.is_empty() {
+        "authenticated user"
+    } else {
+        user_email
+    };
+    let safe_logout = if logout_url.is_empty() {
+        "/auth/logout"
+    } else {
+        logout_url
+    };
+    let tpl = AppLauncherTemplate {
+        tokens_css: TOKENS_CSS,
+        user_email: display_user,
+        apps,
+        logout_url: safe_logout,
+        ray_id,
+        pop,
+        timestamp_utc,
+    };
+    tpl.render()
+        .unwrap_or_else(|_| "Authorized Applications".to_string())
+}
+
 pub fn login_gate_response(
     host: &str,
     provider_label: &str,
@@ -129,6 +181,28 @@ pub fn logout_html_response(
     if let Ok(v) = HeaderValue::from_str(cookie_header) {
         resp.headers_mut().append(http::header::SET_COOKIE, v);
     }
+    security_headers(&mut resp, &ray_id);
+    resp
+}
+
+pub fn app_launcher_response(
+    user_email: &str,
+    apps: &[AuthorizedApp<'_>],
+    logout_url: &str,
+    pop: &str,
+) -> hyper::Response<BoxBody<Bytes, hyper::Error>> {
+    let ray_id = generate_ray_id();
+    let ts = format_utc_timestamp(SystemTime::now());
+    let html = render_app_launcher_html(user_email, apps, logout_url, &ray_id, pop, &ts);
+    let body = Full::new(Bytes::from(html))
+        .map_err(|never| match never {})
+        .boxed();
+    let mut resp = hyper::Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
     security_headers(&mut resp, &ray_id);
     resp
 }

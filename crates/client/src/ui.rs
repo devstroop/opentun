@@ -436,6 +436,12 @@ async fn read_http_request(
     let mut buf = Vec::with_capacity(4096);
     let header_end = loop {
         if let Some(idx) = find_header_end(&buf) {
+            if idx + 4 > MAX_HEADER_BYTES {
+                return Err(HttpReadError::Status(
+                    "431 Request Header Fields Too Large",
+                    "Headers Too Large",
+                ));
+            }
             break idx;
         }
         if buf.len() > MAX_HEADER_BYTES {

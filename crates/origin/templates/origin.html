@@ -60,7 +60,10 @@ input,select{border:1px solid var(--border);border-radius:6px;padding:7px 10px;f
     <span class="badge badge-ok" id="ready-badge">Checking...</span>
   </div>
   <div class="actions">
-    <input type="password" id="token-input" placeholder="Management token (if set)" class="mono">
+    <span class="field-group">
+      <label for="token-input" class="field-label">Token</label>
+      <input type="password" id="token-input" aria-label="Management token" placeholder="Management token (if set)" class="mono">
+    </span>
     <button class="btn" type="button" onclick="saveToken()">Save Token</button>
     <button class="btn" type="button" hx-get="/ui/partials/health" hx-target="#health-content" hx-swap="innerHTML">Refresh</button>
     <button class="btn btn-primary" type="button" onclick="downloadBundle()">Download Diagnostics</button>
@@ -84,17 +87,26 @@ input,select{border:1px solid var(--border);border-radius:6px;padding:7px 10px;f
         <span class="badge badge-muted" id="ws-status">Disconnected</span>
       </div>
       <div class="toolbar">
-        <select id="log-level">
-          <option value="trace">TRACE+</option>
-          <option value="debug">DEBUG+</option>
-          <option value="info" selected>INFO+</option>
-          <option value="warn">WARN+</option>
-          <option value="error">ERROR</option>
-        </select>
-        <input type="text" id="log-target" placeholder="Target filter (e.g. opentun::proxy)">
-        <input type="text" id="log-search" placeholder="Search substring...">
+        <span class="field-group">
+          <label for="log-level" class="field-label">Level</label>
+          <select id="log-level" aria-label="Minimum log level">
+            <option value="trace">TRACE+</option>
+            <option value="debug">DEBUG+</option>
+            <option value="info" selected>INFO+</option>
+            <option value="warn">WARN+</option>
+            <option value="error">ERROR</option>
+          </select>
+        </span>
+        <span class="field-group">
+          <label for="log-target" class="field-label">Target</label>
+          <input type="text" id="log-target" aria-label="Log target filter" placeholder="e.g. opentun::proxy">
+        </span>
+        <span class="field-group">
+          <label for="log-search" class="field-label">Search</label>
+          <input type="text" id="log-search" aria-label="Log substring filter" placeholder="Substring...">
+        </span>
         <button class="btn btn-primary" type="button" onclick="applyLogFilter()">Apply Filter</button>
-        <button class="btn" type="button" onclick="document.getElementById('log-box').textContent=''">Clear</button>
+        <button class="btn" type="button" onclick="clearLogs()">Clear</button>
       </div>
       <div class="logs" id="log-box">Waiting for /logs WebSocket stream...</div>
     </div>

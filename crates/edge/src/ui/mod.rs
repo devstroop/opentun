@@ -342,9 +342,15 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(
             http::header::ACCEPT,
-            HeaderValue::from_static(", , text/html ; Q = 0.8 , application/json;q=NaN"),
+            HeaderValue::from_static(", , text/html ; Q = 0.8 , application/json;q=0.5"),
         );
         assert!(wants_html(&h));
+
+        h.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("text/html;q=0.8, application/json;q=NaN"),
+        );
+        assert!(!wants_html(&h));
 
         let trace = status::trace_response("", "");
         assert_eq!(trace.status(), StatusCode::OK);

@@ -272,4 +272,44 @@ mod tests {
             "no-store"
         );
     }
+
+    #[test]
+    fn health_partial_covers_conn_tracker_draining_config_and_default_rule_fields() {
+        let tracker = crate::supervisor::ConnTracker::new();
+        tracker.set_state(0, ConnState::Connected);
+        tracker.set_state(1, ConnState::Draining);
+
+        let rule = IngressRule::new("app.internal", "", "http://127.0.0.1:8080");
+        let ing = Arc::new(arc_swap::ArcSwap::from_pointee(IngressTable {
+            rules: vec![rule],
+            ..Default::default()
+        }));
+
+        let cfg = opentun_core::config::shared_config(opentun_core::config::OriginConfig {
+            ha_connections: 4,
+            applied_version: 9,
+            remotely_managed: true,
+            ..Default::default()
+        });
+
+        let st = ManagementState {
+            cached_ip: Some("192.0.2.10".into()),
+            ingress: Some(ing),
+            config: Some(cfg),
+            conn_tracker: Some(tracker),
+            ..Default::default()
+        };
+
+        let resp = origin_health_partial_response(&st);
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let partial = render_origin_health_partial(&st);
+        assert!(partial.contains("192.0.2.10"));
+        assert!(partial.contains("Draining"));
+        assert!(partial.contains("Connected"));
+        assert!(partial.contains("ANY"));
+        assert!(partial.contains(">/<"));
+        assert!(partial.contains("v9"));
+        assert!(partial.contains("Remotely managed"));
+    }
 }

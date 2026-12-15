@@ -1232,6 +1232,60 @@ mod tests {
         assert!(authorized(&st, &hdrs2, &None, &None));
     }
 
+    #[tokio::test]
+    async fn ui_handlers_enforce_auth_and_render_health_partial() {
+        let mut st = (*make_state()).clone();
+        st.admin_token = Some("secret-tok".into());
+        st.loopback = false;
+        let state = Arc::new(st);
+
+        // Unauthenticated shell renders without package version, partial returns 401
+        let shell_unauth = ui_handler(
+            Extension(state.clone()),
+            HeaderMap::new(),
+            Query(HostDetailsQuery::default()),
+        )
+        .await;
+        assert_eq!(shell_unauth.status(), StatusCode::OK);
+        let shell_unauth_body = axum::body::to_bytes(shell_unauth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&shell_unauth_body).contains("auth-required"));
+
+        let partial_unauth = ui_health_partial_handler(
+            Extension(state.clone()),
+            HeaderMap::new(),
+            Query(HostDetailsQuery::default()),
+        )
+        .await;
+        assert_eq!(partial_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated shell renders version, partial returns 200 HTML
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("authorization", "Bearer secret-tok".parse().unwrap());
+
+        let shell_auth = ui_handler(
+            Extension(state.clone()),
+            hdrs.clone(),
+            Query(HostDetailsQuery::default()),
+        )
+        .await;
+        assert_eq!(shell_auth.status(), StatusCode::OK);
+        let shell_auth_body = axum::body::to_bytes(shell_auth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&shell_auth_body).contains(env!("CARGO_PKG_VERSION")));
+
+        let partial_auth =
+            ui_health_partial_handler(Extension(state), hdrs, Query(HostDetailsQuery::default()))
+                .await;
+        assert_eq!(partial_auth.status(), StatusCode::OK);
+        let partial_body = axum::body::to_bytes(partial_auth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&partial_body).contains("Published Ingress Routes"));
+    }
+
     #[test]
     fn log_filters_matches_level_target_and_search() {
         let f = LogFilters {

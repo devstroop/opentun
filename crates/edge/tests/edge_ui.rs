@@ -163,7 +163,7 @@ async fn oidc_access_gate_and_logout_pages() {
     assert!(head.starts_with("HTTP/1.1 200"), "head: {head}");
     assert!(body.contains("Sign in to continue"));
     assert!(body.contains("idp.example.com"));
-    assert!(body.contains("/auth/login?start=1&amp;redirect=/dashboard"));
+    assert!(body.contains("/auth/login?start=1&#38;redirect=/dashboard"));
 
     // 2. Browser /auth/logout clears cookie and renders Signed out page
     let logout_req = "GET /auth/logout HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n";

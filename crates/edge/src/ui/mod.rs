@@ -280,4 +280,86 @@ mod tests {
             "text/html; charset=utf-8"
         );
     }
+
+    #[test]
+    fn error_html_covers_all_status_variants_and_empty_host() {
+        for (status, expected_title) in [
+            (StatusCode::BAD_GATEWAY, "Bad gateway"),
+            (StatusCode::SERVICE_UNAVAILABLE, "Service unavailable"),
+            (StatusCode::GATEWAY_TIMEOUT, "Gateway time-out"),
+            (StatusCode::REQUEST_TIMEOUT, "Gateway time-out"),
+            (StatusCode::NOT_FOUND, "Route not found"),
+            (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large"),
+            (StatusCode::UNAUTHORIZED, "Authentication required"),
+            (StatusCode::FORBIDDEN, "Access denied"),
+            (StatusCode::BAD_REQUEST, "Bad request"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        ] {
+            let html = errors::render_error_html(
+                status,
+                "",
+                "a1b2c3d4e5f60718",
+                "iad",
+                "2026-12-15 00:00:00 UTC",
+            );
+            assert!(html.contains(expected_title), "missing title for {status}");
+            assert!(html.contains("requested host"));
+        }
+    }
+
+    #[test]
+    fn auth_and_status_edge_cases() {
+        assert_eq!(
+            auth::safe_provider_label(None),
+            "Configured Identity Provider"
+        );
+        assert_eq!(
+            auth::safe_provider_label(Some("  ")),
+            "Configured Identity Provider"
+        );
+        assert_eq!(
+            auth::safe_provider_label(Some("https://")),
+            "Configured Identity Provider"
+        );
+        assert_eq!(
+            auth::safe_provider_label(Some("http://auth.local/oauth")),
+            "auth.local"
+        );
+        assert!(auth::render_login_gate_html(
+            "",
+            "Configured Identity Provider",
+            "/auth/login?start=1",
+            "ray1",
+            "local",
+            "2026-12-15 00:00:00 UTC",
+        )
+        .contains("requested application"));
+        assert!(
+            auth::render_logout_html("", "ray1", "local", "2026-12-15 00:00:00 UTC")
+                .contains("this application")
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static(", , text/html ; Q = 0.8 , application/json;q=NaN"),
+        );
+        assert!(wants_html(&h));
+
+        let trace = status::trace_response("", "");
+        assert_eq!(trace.status(), StatusCode::OK);
+
+        let mut state = EdgeState::new();
+        state.tls_routing_mode = opentun_core::config::TlsRoutingMode::Passthrough;
+        let tid = [0x11u8; 16];
+        state
+            .registry
+            .register(crate::registry::ActiveConn::new(tid, 0));
+        assert!(state.drain_tunnel(tid));
+        let state = Arc::new(state);
+        let mut html_headers = HeaderMap::new();
+        html_headers.insert(http::header::ACCEPT, HeaderValue::from_static("text/html"));
+        let resp = status::status_response(&html_headers, &state, "");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }

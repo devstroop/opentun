@@ -259,7 +259,7 @@ async fn eyeball_error_paths_and_auth_enforcement() {
         "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
     ] {
         let req = format!(
-            "POST / HTTP/1.1\r\nHost: app.example.com\r\n{bad_headers}Accept: text/html\r\nConnection: close\r\n\r\n"
+            "POST / HTTP/1.1\r\nHost: app.example.com\r\n{bad_headers}Accept: text/html\r\nConnection: close\r\n\r\n0\r\n\r\n"
         );
         let (head, _) = send_eyeball_request(addr, &req).await;
         assert!(head.starts_with("HTTP/1.1 400"), "head: {head}");

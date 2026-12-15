@@ -106,7 +106,7 @@ jobs:
           path: .
           format: spdx-json
           output-file: sbom.spdx.json
-          attach-release: false
+          upload-release-assets: false
       - uses: actions/upload-artifact@v4
         with:
           name: sbom
@@ -152,7 +152,7 @@ jobs:
 
   release:
     name: Create release
-    needs: [build, sbom, book]
+    needs: [build, sbom]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -167,10 +167,6 @@ jobs:
           pattern: 'sbom'
           path: dist
           merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: book
-          path: dist/book
 
       - name: Install cosign
         uses: sigstore/cosign-installer@v3

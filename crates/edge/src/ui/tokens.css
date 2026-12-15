@@ -8,12 +8,16 @@
   --ink-secondary: #374151;
   --ink-muted: #5c6470;
   --accent-orange: #f6821f;
+  --accent-orange-ink: #b84b00;
   --accent-blue: #2563eb;
   --status-ok: #16a34a;
+  --status-ok-ink: #166534;
   --status-ok-bg: #dcfce7;
   --status-warn: #d97706;
+  --status-warn-ink: #92400e;
   --status-warn-bg: #fef3c7;
   --status-err: #dc2626;
+  --status-err-ink: #b91c1c;
   --status-err-bg: #fee2e2;
   --status-unknown: #5c6470;
   --status-unknown-bg: #f3f4f6;
@@ -171,15 +175,15 @@ body {
 }
 
 .ot-state--ok {
-  color: var(--status-ok);
+  color: var(--status-ok-ink);
 }
 
 .ot-state--warn {
-  color: var(--status-warn);
+  color: var(--status-warn-ink);
 }
 
 .ot-state--err {
-  color: var(--status-err);
+  color: var(--status-err-ink);
 }
 
 .ot-state--unknown {
@@ -285,7 +289,7 @@ body {
 }
 
 .ot-brand {
-  color: var(--accent-orange);
+  color: var(--accent-orange-ink);
   font-weight: 600;
 }
 
@@ -308,7 +312,7 @@ body {
   gap: 8px;
   font-size: 13px;
   font-weight: 600;
-  color: var(--accent-orange);
+  color: var(--accent-orange-ink);
   margin-bottom: 12px;
 }
 
@@ -324,17 +328,17 @@ body {
 
 .ot-pill--ok {
   background: var(--status-ok-bg);
-  color: var(--status-ok);
+  color: var(--status-ok-ink);
 }
 
 .ot-pill--warn {
   background: var(--status-warn-bg);
-  color: var(--status-warn);
+  color: var(--status-warn-ink);
 }
 
 .ot-pill--err {
   background: var(--status-err-bg);
-  color: var(--status-err);
+  color: var(--status-err-ink);
 }
 
 .ot-kv {

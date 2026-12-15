@@ -41,6 +41,218 @@ pub async fn handle_data_stream(
     opentun_core::metrics::stream_duration_seconds(start.elapsed().as_secs_f64());
 }
 
+async fn send_503_stream_limit(
+    framed: &mut Framed<
+        Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+        FrameCodec,
+    >,
+) {
+    let resp_head = HttpResponseHead {
+        status: 503,
+        headers: vec![],
+        has_body: true,
+    };
+    if send_head(framed, resp_head).await.is_ok() {
+        let _ = send_chunk(
+            framed,
+            BodyChunk {
+                bytes: b"stream limit exceeded".to_vec(),
+            },
+        )
+        .await;
+        let _ = send_end(framed).await;
+    }
+}
+
+async fn read_zero_copy_body(
+    head: &HttpRequestHead,
+    mut stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+) -> Option<(
+    Vec<u8>,
+    Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+)> {
+    use tokio::io::AsyncReadExt;
+    let is_upgrade = head.headers.iter().any(|(k, v)| {
+        (k.eq_ignore_ascii_case("connection")
+            && String::from_utf8_lossy(v)
+                .to_ascii_lowercase()
+                .contains("upgrade"))
+            || k.eq_ignore_ascii_case("upgrade")
+    });
+    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+    let mut req_body = Vec::new();
+    if !is_upgrade {
+        let mut tmp = vec![0u8; 8192];
+        let mut too_large = false;
+        loop {
+            match stream.read(&mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if req_body.len() + n > MAX_BODY_BYTES {
+                        too_large = true;
+                        break;
+                    }
+                    req_body.extend_from_slice(&tmp[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        if too_large {
+            let mut framed = Framed::new(stream, FrameCodec::new());
+            let resp_head = HttpResponseHead {
+                status: 413,
+                headers: vec![],
+                has_body: true,
+            };
+            if send_head(&mut framed, resp_head).await.is_ok() {
+                let _ = send_chunk(
+                    &mut framed,
+                    BodyChunk {
+                        bytes: b"request body too large".to_vec(),
+                    },
+                )
+                .await;
+                let _ = send_end(&mut framed).await;
+            }
+            return None;
+        }
+    }
+    Some((req_body, Framed::new(stream, FrameCodec::new())))
+}
+
+async fn read_framed_body(
+    head: &HttpRequestHead,
+    mut framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+) -> Option<(
+    Vec<u8>,
+    Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+)> {
+    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+    let mut req_body: Vec<u8> = Vec::new();
+    let mut body_too_large = false;
+    if head.has_body {
+        let mut body_timed_out = false;
+        let mut body_complete = false;
+        let mut body_failed = false;
+        loop {
+            let frame =
+                match tokio::time::timeout(std::time::Duration::from_secs(30), framed.next()).await
+                {
+                    Ok(v) => v,
+                    Err(_) => {
+                        body_timed_out = true;
+                        break;
+                    }
+                };
+            match frame {
+                Some(Ok(b)) => {
+                    let env: Envelope = match opentun_proto::decode(&b) {
+                        Ok(e) => e,
+                        Err(_) => {
+                            body_failed = true;
+                            break;
+                        }
+                    };
+                    match env.kind {
+                        MessageKind::BodyChunk => {
+                            let c: BodyChunk = match opentun_proto::decode(&env.payload) {
+                                Ok(x) => x,
+                                Err(_) => {
+                                    body_failed = true;
+                                    break;
+                                }
+                            };
+                            if req_body.len() + c.bytes.len() > MAX_BODY_BYTES {
+                                body_too_large = true;
+                                body_failed = true;
+                                break;
+                            }
+                            req_body.extend(c.bytes);
+                        }
+                        MessageKind::BodyEnd => {
+                            body_complete = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Err(_)) | None => {
+                    body_failed = true;
+                    break;
+                }
+            }
+        }
+        if body_timed_out {
+            send_simple_error(&mut framed, 408, b"request body timeout").await;
+            return None;
+        }
+        if body_too_large {
+            send_simple_error(&mut framed, 413, b"request body too large").await;
+            return None;
+        }
+        if body_failed || !body_complete {
+            send_simple_error(&mut framed, 400, b"truncated request body").await;
+            return None;
+        }
+    } else {
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match framed.next().await {
+                    Some(Ok(b)) => {
+                        if let Ok(env) = opentun_proto::decode::<Envelope>(&b) {
+                            if env.kind == MessageKind::BodyEnd {
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!("timed out waiting for trailing BodyEnd");
+        }
+    }
+    Some((req_body, framed))
+}
+
+/// Handle a stream whose leading `HttpRequestHead` frame was already decoded by
+/// a multiplexed control loop (e.g. `OriginConnection::control_loop` or
+/// `client_access_mode`).
+pub(crate) async fn handle_predecoded_http_request(
+    head: HttpRequestHead,
+    stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+    ingress: SharedIngress,
+    zero_copy: bool,
+) {
+    ZERO_COPY
+        .scope(zero_copy, async move {
+            let _bp_guard = opentun_core::backpressure::BackpressureGuard::new(
+                ingress.load().stream_limiter.clone(),
+            );
+            if !_bp_guard.acquired() {
+                let mut framed = Framed::new(stream, FrameCodec::new());
+                send_503_stream_limit(&mut framed).await;
+                return;
+            }
+            let (req_body, framed) = if zero_copy {
+                match read_zero_copy_body(&head, stream).await {
+                    Some(v) => v,
+                    None => return,
+                }
+            } else {
+                let framed = Framed::new(stream, FrameCodec::new());
+                match read_framed_body(&head, framed).await {
+                    Some(v) => v,
+                    None => return,
+                }
+            };
+            dispatch_http_request(head, req_body, framed, ingress).await;
+        })
+        .await;
+}
+
 pub async fn handle_data_stream_inner(
     stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
     ingress: SharedIngress,
@@ -48,36 +260,16 @@ pub async fn handle_data_stream_inner(
 ) {
     ZERO_COPY
         .scope(zero_copy, async move {
-            // Read request head/body. For zero-copy, the body arrives as raw bytes
-            // after the single header frame instead of framed BodyChunks.
-            let (head, req_body, mut framed) = if zero_copy {
+            let (head, req_body, framed) = if zero_copy {
                 use tokio::io::AsyncReadExt;
-                // Backpressure guard, mirroring the framed branch: zero-copy
-                // streams must be subject to the same concurrency/backpressure
-                // limits.
                 let _bp_guard = opentun_core::backpressure::BackpressureGuard::new(
                     ingress.load().stream_limiter.clone(),
                 );
                 if !_bp_guard.acquired() {
                     let mut framed = Framed::new(stream, FrameCodec::new());
-                    let resp_head = HttpResponseHead {
-                        status: 503,
-                        headers: vec![],
-                        has_body: true,
-                    };
-                    if send_head(&mut framed, resp_head).await.is_ok() {
-                        let _ = send_chunk(
-                            &mut framed,
-                            BodyChunk {
-                                bytes: b"stream limit exceeded".to_vec(),
-                            },
-                        )
-                        .await;
-                        let _ = send_end(&mut framed).await;
-                    }
+                    send_503_stream_limit(&mut framed).await;
                     return;
                 }
-                // read header frame manually
                 let mut stream = stream;
                 let mut len_buf = [0u8; 4];
                 if stream.read_exact(&mut len_buf).await.is_err() {
@@ -102,80 +294,19 @@ pub async fn handle_data_stream_inner(
                     Ok(h) => h,
                     Err(_) => return,
                 };
-                let is_upgrade = head.headers.iter().any(|(k, v)| {
-                    (k.eq_ignore_ascii_case("connection")
-                        && String::from_utf8_lossy(v)
-                            .to_ascii_lowercase()
-                            .contains("upgrade"))
-                        || k.eq_ignore_ascii_case("upgrade")
-                });
-                // read raw body until EOF (only non-upgrade; upgrades keep stream open)
-                const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
-                let mut req_body = Vec::new();
-                if !is_upgrade {
-                    let mut tmp = vec![0u8; 8192];
-                    let mut too_large = false;
-                    loop {
-                        match stream.read(&mut tmp).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if req_body.len() + n > MAX_BODY_BYTES {
-                                    too_large = true;
-                                    break;
-                                }
-                                req_body.extend_from_slice(&tmp[..n]);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if too_large {
-                        // Send 413 and return without forwarding.
-                        let mut framed = Framed::new(stream, FrameCodec::new());
-                        let resp_head = HttpResponseHead {
-                            status: 413,
-                            headers: vec![],
-                            has_body: true,
-                        };
-                        if send_head(&mut framed, resp_head).await.is_ok() {
-                            let _ = send_chunk(
-                                &mut framed,
-                                BodyChunk {
-                                    bytes: b"request body too large".to_vec(),
-                                },
-                            )
-                            .await;
-                            let _ = send_end(&mut framed).await;
-                        }
-                        return;
-                    }
+                match read_zero_copy_body(&head, stream).await {
+                    Some((body, framed)) => (head, body, framed),
+                    None => return,
                 }
-                let framed = Framed::new(stream, FrameCodec::new());
-                (head, req_body, framed)
             } else {
                 let mut framed = Framed::new(stream, FrameCodec::new());
                 let _bp_guard = opentun_core::backpressure::BackpressureGuard::new(
                     ingress.load().stream_limiter.clone(),
                 );
                 if !_bp_guard.acquired() {
-                    // handle 503 below? For simplicity send and return
-                    let resp_head = HttpResponseHead {
-                        status: 503,
-                        headers: vec![],
-                        has_body: true,
-                    };
-                    if send_head(&mut framed, resp_head).await.is_ok() {
-                        let _ = send_chunk(
-                            &mut framed,
-                            BodyChunk {
-                                bytes: b"stream limit exceeded".to_vec(),
-                            },
-                        )
-                        .await;
-                        let _ = send_end(&mut framed).await;
-                    }
+                    send_503_stream_limit(&mut framed).await;
                     return;
                 }
-                // read request head
                 let head: HttpRequestHead = match framed.next().await {
                     Some(Ok(b)) => {
                         let env: Envelope = match opentun_proto::decode(&b) {
@@ -199,685 +330,512 @@ pub async fn handle_data_stream_inner(
                     }
                     _ => return,
                 };
-                // collect request body until BodyEnd
-                const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
-                let mut req_body: Vec<u8> = Vec::new();
-                let mut body_too_large = false;
-                if head.has_body {
-                    let mut body_timed_out = false;
-                    let mut body_complete = false;
-                    let mut body_failed = false;
-                    loop {
-                        let frame = match tokio::time::timeout(
-                            std::time::Duration::from_secs(30),
-                            framed.next(),
-                        )
-                        .await
-                        {
-                            Ok(v) => v,
-                            Err(_) => {
-                                body_timed_out = true;
-                                break;
-                            }
-                        };
-                        match frame {
-                            Some(Ok(b)) => {
-                                let env: Envelope = match opentun_proto::decode(&b) {
-                                    Ok(e) => e,
-                                    Err(_) => {
-                                        body_failed = true;
-                                        break;
-                                    }
-                                };
-                                match env.kind {
-                                    MessageKind::BodyChunk => {
-                                        let c: BodyChunk = match opentun_proto::decode(&env.payload)
-                                        {
-                                            Ok(x) => x,
-                                            Err(_) => {
-                                                body_failed = true;
-                                                break;
-                                            }
-                                        };
-                                        if req_body.len() + c.bytes.len() > MAX_BODY_BYTES {
-                                            body_too_large = true;
-                                            body_failed = true;
-                                            break;
-                                        }
-                                        req_body.extend(c.bytes);
-                                    }
-                                    MessageKind::BodyEnd => {
-                                        body_complete = true;
-                                        break;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            Some(Err(_)) | None => {
-                                body_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if body_timed_out {
-                        send_simple_error(&mut framed, 408, b"request body timeout").await;
-                        return;
-                    }
-                    if body_too_large {
-                        send_simple_error(&mut framed, 413, b"request body too large").await;
-                        return;
-                    }
-                    if body_failed || !body_complete {
-                        send_simple_error(&mut framed, 400, b"truncated request body").await;
-                        return;
-                    }
-                } else {
-                    let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        loop {
-                            match framed.next().await {
-                                Some(Ok(b)) => {
-                                    if let Ok(env) = opentun_proto::decode::<Envelope>(&b) {
-                                        if env.kind == MessageKind::BodyEnd {
-                                            break;
-                                        }
-                                    }
-                                }
-                                _ => break,
-                            }
-                        }
-                    })
-                    .await;
-                    if drained.is_err() {
-                        tracing::warn!("timed out waiting for trailing BodyEnd");
-                    }
+                match read_framed_body(&head, framed).await {
+                    Some((body, framed)) => (head, body, framed),
+                    None => return,
                 }
-                (head, req_body, framed)
             };
+            dispatch_http_request(head, req_body, framed, ingress).await;
+        })
+        .await;
+}
 
-            // determine host
-            let mut host = String::new();
-            for (k, v) in &head.headers {
-                if k.eq_ignore_ascii_case("host") && host.is_empty() {
-                    host = String::from_utf8_lossy(v).to_string();
-                }
-            }
-            // Keep the raw Host value; ingress matching strips any port.
+async fn dispatch_http_request(
+    head: HttpRequestHead,
+    req_body: Vec<u8>,
+    mut framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+    ingress: SharedIngress,
+) {
+    // determine host
+    let mut host = String::new();
+    for (k, v) in &head.headers {
+        if k.eq_ignore_ascii_case("host") && host.is_empty() {
+            host = String::from_utf8_lossy(v).to_string();
+        }
+    }
+    // Keep the raw Host value; ingress matching strips any port.
 
-            // Extract path + query from the (possibly absolute) request URI and recombine,
-            // so upstream URLs are never built from a scheme/host or malformed input.
-            let full_path = if head.uri == "*" {
-                "*".to_string()
-            } else if let Ok(u) = head.uri.parse::<hyper::Uri>() {
-                let p = u.path();
-                let path = if p.is_empty() { "/" } else { p };
-                match u.query() {
-                    Some(q) if !q.is_empty() => format!("{}?{}", path, q),
-                    _ => path.to_string(),
-                }
-            } else if head.uri.starts_with('/') {
-                head.uri.clone()
-            } else {
-                "/".to_string()
+    // Extract path + query from the (possibly absolute) request URI and recombine,
+    // so upstream URLs are never built from a scheme/host or malformed input.
+    let full_path = if head.uri == "*" {
+        "*".to_string()
+    } else if let Ok(u) = head.uri.parse::<hyper::Uri>() {
+        let p = u.path();
+        let path = if p.is_empty() { "/" } else { p };
+        match u.query() {
+            Some(q) if !q.is_empty() => format!("{}?{}", path, q),
+            _ => path.to_string(),
+        }
+    } else if head.uri.starts_with('/') {
+        head.uri.clone()
+    } else {
+        "/".to_string()
+    };
+    let full_path = if full_path.starts_with('/') {
+        full_path
+    } else {
+        format!("/{}", full_path)
+    };
+
+    let table = ingress.load();
+    // table.allowed_targets already includes env overrides via
+    // effective_allowed_targets_with_env() at construction time.
+    let allowed_targets = table.allowed_targets.clone();
+    let rule = match table.match_rule_with_method(&host, &full_path, Some(head.method.as_str())) {
+        Some(r) => r,
+        None => {
+            // send 404
+            let resp_head = HttpResponseHead {
+                status: 404,
+                headers: vec![],
+                has_body: true,
             };
-            let full_path = if full_path.starts_with('/') {
-                full_path
-            } else {
-                format!("/{}", full_path)
-            };
-
-            let table = ingress.load();
-            // table.allowed_targets already includes env overrides via
-            // effective_allowed_targets_with_env() at construction time.
-            let allowed_targets = table.allowed_targets.clone();
-            let rule =
-                match table.match_rule_with_method(&host, &full_path, Some(head.method.as_str())) {
-                    Some(r) => r,
-                    None => {
-                        // send 404
-                        let resp_head = HttpResponseHead {
-                            status: 404,
-                            headers: vec![],
-                            has_body: true,
-                        };
-                        if send_head(&mut framed, resp_head).await.is_err() {
-                            return;
-                        }
-                        let chunk = BodyChunk {
-                            bytes: b"no ingress rule".to_vec(),
-                        };
-                        if send_chunk(&mut framed, chunk).await.is_err() {
-                            return;
-                        }
-                        let _ = send_end(&mut framed).await;
-                        return;
-                    }
-                };
-
-            // ---- L7 middleware pipeline ----
-            // Collect effective configs from direct fields and middleware chain.
-            let mut rate_limits = Vec::new();
-            if let Some(c) = &rule.rate_limit {
-                rate_limits.push(c.clone());
-            }
-            if let Some(c) = &rule.rate_limiting {
-                rate_limits.push(c.clone());
-            }
-            if let Some(c) = &rule.rate_limiter {
-                rate_limits.push(c.clone());
-            }
-            if let Some(c) = &rule.ratelimit {
-                rate_limits.push(c.clone());
-            }
-            let mut headers_cfgs = Vec::new();
-            if let Some(c) = &rule.headers {
-                headers_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.header_rewrite {
-                headers_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.headers_rewrite {
-                headers_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.header_manipulation {
-                headers_cfgs.push(c.clone());
-            }
-            let mut cors_cfgs = Vec::new();
-            if let Some(c) = &rule.cors {
-                cors_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.cors_policy {
-                cors_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.cors_config {
-                cors_cfgs.push(c.clone());
-            }
-            let mut jwt_cfgs = Vec::new();
-            if let Some(c) = &rule.jwt {
-                jwt_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.jwt_verification {
-                jwt_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.jwt_auth {
-                jwt_cfgs.push(c.clone());
-            }
-            if let Some(c) = &rule.jwt_config {
-                jwt_cfgs.push(c.clone());
-            }
-            for mw in &rule.middleware {
-                match mw {
-                    opentun_core::config::OriginMiddleware::RateLimit(c)
-                    | opentun_core::config::OriginMiddleware::RateLimiting(c) => {
-                        rate_limits.push(c.clone())
-                    }
-                    opentun_core::config::OriginMiddleware::Headers(c)
-                    | opentun_core::config::OriginMiddleware::HeaderRewrite(c) => {
-                        headers_cfgs.push(c.clone())
-                    }
-                    opentun_core::config::OriginMiddleware::Cors(c) => cors_cfgs.push(c.clone()),
-                    opentun_core::config::OriginMiddleware::Jwt(c)
-                    | opentun_core::config::OriginMiddleware::JwtVerification(c) => {
-                        jwt_cfgs.push(c.clone())
-                    }
-                    opentun_core::config::OriginMiddleware::None => {}
-                }
-            }
-            for v in [
-                &rule.middlewares,
-                &rule.middleware_chain,
-                &rule.middleware_pipeline,
-                &rule.chain,
-            ] {
-                for mw in v {
-                    match mw {
-                        opentun_core::config::OriginMiddleware::RateLimit(c)
-                        | opentun_core::config::OriginMiddleware::RateLimiting(c) => {
-                            rate_limits.push(c.clone())
-                        }
-                        opentun_core::config::OriginMiddleware::Headers(c)
-                        | opentun_core::config::OriginMiddleware::HeaderRewrite(c) => {
-                            headers_cfgs.push(c.clone())
-                        }
-                        opentun_core::config::OriginMiddleware::Cors(c) => {
-                            cors_cfgs.push(c.clone())
-                        }
-                        opentun_core::config::OriginMiddleware::Jwt(c)
-                        | opentun_core::config::OriginMiddleware::JwtVerification(c) => {
-                            jwt_cfgs.push(c.clone())
-                        }
-                        opentun_core::config::OriginMiddleware::None => {}
-                    }
-                }
-            }
-
-            // JWT verification: every configured (required) policy must pass; a single
-            // failure rejects the request.
-            for cfg in &jwt_cfgs {
-                let required = cfg.required;
-                // Non-required policies are skipped entirely (no verification performed).
-                if !required {
-                    continue;
-                }
-                let secret = cfg.secret.clone().unwrap_or_default();
-                let auth_header = head
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                    .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
-                    .unwrap_or_default();
-                let token = auth_header
-                    .strip_prefix("Bearer ")
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let mut ok = false;
-                // Require a token and at least one usable credential source:
-                // a configured secret (HMAC path) or a JWKS URL. This keeps the
-                // empty-secret guard explicit at the call site.
-                if !token.is_empty() && (cfg.jwks_url.is_some() || !secret.is_empty()) {
-                    // Offload (possibly blocking) JWT/JWKS verification to the
-                    // blocking thread pool so the Tokio runtime is not stalled.
-                    let cfg = cfg.clone();
-                    let secret = secret.clone();
-                    let token = token.clone();
-                    ok = tokio::task::spawn_blocking(move || verify_jwt(&cfg, &secret, &token))
-                        .await
-                        .unwrap_or(false);
-                }
-                if !ok {
-                    let resp_head = HttpResponseHead {
-                        status: 401,
-                        headers: vec![],
-                        has_body: true,
-                    };
-                    if send_head(&mut framed, resp_head).await.is_err() {
-                        return;
-                    }
-                    let _ = send_chunk(
-                        &mut framed,
-                        BodyChunk {
-                            bytes: b"unauthorized".to_vec(),
-                        },
-                    )
-                    .await;
-                    let _ = send_end(&mut framed).await;
-                    return;
-                }
-            }
-
-            // Rate limiting
-            for cfg in &rate_limits {
-                let (max, window, burst) = effective_rate_limit(cfg);
-                if max == 0 {
-                    continue;
-                }
-                let limiter = get_rate_limiter(&rule, max, window, burst, cfg.key.as_deref()).await;
-                // Determine the client identity used as the rate-limit key. Prefer the
-                // header named by `cfg.key` when configured, falling back to common
-                // forwarding headers, so limits apply per client instead of a single
-                // global bucket for the whole route.
-                let client_id = if let Some(name) = &cfg.key {
-                    head.headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                        .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
-                        .unwrap_or_else(|| "anonymous".to_string())
-                } else {
-                    // Do not trust client-supplied forwarding headers by default; they
-                    // can be spoofed to obtain a fresh rate-limit bucket. Per-client
-                    // limiting requires an explicit cfg.key (or a trusted proxy setup).
-                    "anonymous".to_string()
-                };
-                let rate_key = format!("{}:{}", rule.service_url, client_id);
-                if !limiter.check(&rate_key) {
-                    let resp_head = HttpResponseHead {
-                        status: 429,
-                        headers: vec![],
-                        has_body: true,
-                    };
-                    if send_head(&mut framed, resp_head).await.is_err() {
-                        return;
-                    }
-                    let _ = send_chunk(
-                        &mut framed,
-                        BodyChunk {
-                            bytes: b"rate limit exceeded".to_vec(),
-                        },
-                    )
-                    .await;
-                    let _ = send_end(&mut framed).await;
-                    return;
-                }
-            }
-
-            // CORS preflight handling
-            let is_preflight = head.method.eq_ignore_ascii_case("OPTIONS")
-                && !cors_cfgs.is_empty()
-                && head
-                    .headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
-                && head
-                    .headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("access-control-request-method"));
-            if is_preflight {
-                let mut resp_headers = Vec::new();
-                for cfg in &cors_cfgs {
-                    for (k, v) in cors_headers_for(&head.headers, cfg, true) {
-                        resp_headers.push((k, v));
-                    }
-                }
-                let resp_head = HttpResponseHead {
-                    status: 204,
-                    headers: resp_headers,
-                    has_body: false,
-                };
-                if send_head(&mut framed, resp_head).await.is_err() {
-                    return;
-                }
-                let _ = send_end(&mut framed).await;
+            if send_head(&mut framed, resp_head).await.is_err() {
                 return;
             }
-
-            // Request header rewrites
-            let mut upstream_headers = head.headers.clone();
-            for cfg in &headers_cfgs {
-                apply_request_headers(&mut upstream_headers, cfg);
+            let chunk = BodyChunk {
+                bytes: b"no ingress rule".to_vec(),
+            };
+            if send_chunk(&mut framed, chunk).await.is_err() {
+                return;
             }
+            let _ = send_end(&mut framed).await;
+            return;
+        }
+    };
 
-            // Built-in / synthetic origin targets.
-            let service_url = rule.service_url.clone();
-            // Enforce target ACLs on all non-synthetic origin targets (fail-closed,
-            // including unix: sockets and non-standard URLs).
-            let is_builtin =
-                service_url == "hello_world" || service_url.starts_with("http_status:");
-            if !is_builtin {
-                let allowed = match service_url_target(&service_url) {
-                    Some(target) => opentun_core::target_allowed(&target, &allowed_targets),
-                    None => allowed_targets
-                        .iter()
-                        .any(|r| r.trim() == "*" || r.trim() == service_url),
-                };
-                if !allowed {
-                    let resp_head = HttpResponseHead {
-                        status: 403,
-                        headers: vec![],
-                        has_body: false,
-                    };
-                    if send_head(&mut framed, resp_head).await.is_err() {
-                        return;
-                    }
-                    let _ = send_end(&mut framed).await;
-                    return;
-                }
+    // ---- L7 middleware pipeline ----
+    // Collect effective configs from direct fields and middleware chain.
+    let mut rate_limits = Vec::new();
+    if let Some(c) = &rule.rate_limit {
+        rate_limits.push(c.clone());
+    }
+    if let Some(c) = &rule.rate_limiting {
+        rate_limits.push(c.clone());
+    }
+    if let Some(c) = &rule.rate_limiter {
+        rate_limits.push(c.clone());
+    }
+    if let Some(c) = &rule.ratelimit {
+        rate_limits.push(c.clone());
+    }
+    let mut headers_cfgs = Vec::new();
+    if let Some(c) = &rule.headers {
+        headers_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.header_rewrite {
+        headers_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.headers_rewrite {
+        headers_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.header_manipulation {
+        headers_cfgs.push(c.clone());
+    }
+    let mut cors_cfgs = Vec::new();
+    if let Some(c) = &rule.cors {
+        cors_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.cors_policy {
+        cors_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.cors_config {
+        cors_cfgs.push(c.clone());
+    }
+    let mut jwt_cfgs = Vec::new();
+    if let Some(c) = &rule.jwt {
+        jwt_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.jwt_verification {
+        jwt_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.jwt_auth {
+        jwt_cfgs.push(c.clone());
+    }
+    if let Some(c) = &rule.jwt_config {
+        jwt_cfgs.push(c.clone());
+    }
+    for mw in &rule.middleware {
+        match mw {
+            opentun_core::config::OriginMiddleware::RateLimit(c)
+            | opentun_core::config::OriginMiddleware::RateLimiting(c) => {
+                rate_limits.push(c.clone())
             }
-            if service_url == "hello_world" {
-                let mut resp_headers = Vec::new();
-                for cfg in &headers_cfgs {
-                    apply_response_headers(&mut resp_headers, cfg);
+            opentun_core::config::OriginMiddleware::Headers(c)
+            | opentun_core::config::OriginMiddleware::HeaderRewrite(c) => {
+                headers_cfgs.push(c.clone())
+            }
+            opentun_core::config::OriginMiddleware::Cors(c) => cors_cfgs.push(c.clone()),
+            opentun_core::config::OriginMiddleware::Jwt(c)
+            | opentun_core::config::OriginMiddleware::JwtVerification(c) => {
+                jwt_cfgs.push(c.clone())
+            }
+            opentun_core::config::OriginMiddleware::None => {}
+        }
+    }
+    for v in [
+        &rule.middlewares,
+        &rule.middleware_chain,
+        &rule.middleware_pipeline,
+        &rule.chain,
+    ] {
+        for mw in v {
+            match mw {
+                opentun_core::config::OriginMiddleware::RateLimit(c)
+                | opentun_core::config::OriginMiddleware::RateLimiting(c) => {
+                    rate_limits.push(c.clone())
                 }
-                for cfg in &cors_cfgs {
-                    for (k, v) in cors_headers_for(&head.headers, cfg, false) {
-                        resp_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
-                        resp_headers.push((k, v));
-                    }
+                opentun_core::config::OriginMiddleware::Headers(c)
+                | opentun_core::config::OriginMiddleware::HeaderRewrite(c) => {
+                    headers_cfgs.push(c.clone())
                 }
-                let resp_head = HttpResponseHead {
-                    status: 200,
-                    headers: resp_headers,
-                    has_body: true,
-                };
-                if send_head(&mut framed, resp_head).await.is_err() {
-                    return;
+                opentun_core::config::OriginMiddleware::Cors(c) => cors_cfgs.push(c.clone()),
+                opentun_core::config::OriginMiddleware::Jwt(c)
+                | opentun_core::config::OriginMiddleware::JwtVerification(c) => {
+                    jwt_cfgs.push(c.clone())
                 }
-                if send_chunk(
-                    &mut framed,
-                    BodyChunk {
-                        bytes: b"Hello World".to_vec(),
-                    },
-                )
+                opentun_core::config::OriginMiddleware::None => {}
+            }
+        }
+    }
+
+    // JWT verification: every configured (required) policy must pass; a single
+    // failure rejects the request.
+    for cfg in &jwt_cfgs {
+        let required = cfg.required;
+        // Non-required policies are skipped entirely (no verification performed).
+        if !required {
+            continue;
+        }
+        let secret = cfg.secret.clone().unwrap_or_default();
+        let auth_header = head
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
+            .unwrap_or_default();
+        let token = auth_header
+            .strip_prefix("Bearer ")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut ok = false;
+        // Require a token and at least one usable credential source:
+        // a configured secret (HMAC path) or a JWKS URL. This keeps the
+        // empty-secret guard explicit at the call site.
+        if !token.is_empty() && (cfg.jwks_url.is_some() || !secret.is_empty()) {
+            // Offload (possibly blocking) JWT/JWKS verification to the
+            // blocking thread pool so the Tokio runtime is not stalled.
+            let cfg = cfg.clone();
+            let secret = secret.clone();
+            let token = token.clone();
+            ok = tokio::task::spawn_blocking(move || verify_jwt(&cfg, &secret, &token))
                 .await
-                .is_err()
-                {
-                    return;
-                }
-                let _ = send_end(&mut framed).await;
+                .unwrap_or(false);
+        }
+        if !ok {
+            let resp_head = HttpResponseHead {
+                status: 401,
+                headers: vec![],
+                has_body: true,
+            };
+            if send_head(&mut framed, resp_head).await.is_err() {
                 return;
             }
-            if let Some(code_str) = service_url.strip_prefix("http_status:") {
-                let code: u16 = code_str.trim().parse().unwrap_or(404);
-                let resp_head = HttpResponseHead {
-                    status: code,
-                    headers: Vec::new(),
-                    has_body: false,
-                };
-                if send_head(&mut framed, resp_head).await.is_err() {
-                    return;
-                }
-                let _ = send_end(&mut framed).await;
-                return;
-            }
-            #[cfg(unix)]
-            if service_url.starts_with("unix:") {
-                let sock_path = service_url
-                    .trim_start_matches("unix://")
-                    .trim_start_matches("unix:")
-                    .to_string();
-                let sock_path = if sock_path.starts_with('/') {
-                    sock_path
-                } else {
-                    format!("/{}", sock_path)
-                };
-                forward_unix(
-                    &mut framed,
-                    &sock_path,
-                    &head.method,
-                    &full_path,
-                    &upstream_headers,
-                    &req_body,
-                    &headers_cfgs,
-                    &cors_cfgs,
-                    &head.headers,
-                )
-                .await;
-                return;
-            }
-            #[cfg(not(unix))]
-            if service_url.starts_with("unix:") {
-                send_simple_error(
-                    &mut framed,
-                    502,
-                    b"unix sockets are not supported on this platform",
-                )
-                .await;
-                return;
-            }
-            if service_url.starts_with("ws://") || service_url.starts_with("wss://") {
-                forward_ws(
-                    framed,
-                    &service_url,
-                    &head.method,
-                    &full_path,
-                    &upstream_headers,
-                    &req_body,
-                    &headers_cfgs,
-                    &cors_cfgs,
-                    &head.headers,
-                )
-                .await;
-                return;
-            }
+            let _ = send_chunk(
+                &mut framed,
+                BodyChunk {
+                    bytes: b"unauthorized".to_vec(),
+                },
+            )
+            .await;
+            let _ = send_end(&mut framed).await;
+            return;
+        }
+    }
 
-            // forward to local/upstream service (shared client for connection pooling).
-            // The shared client uses a hyper-rustls connector, so both http:// and
-            // https:// service_urls are supported; per-rule TLS overrides (custom CA,
-            // SNI, no_tls_verify) are handled by upstream_client_for_rule().
-            let client = upstream_client_for_rule(&rule);
-            let fwd_path = if full_path == "*" {
-                "/".to_string()
-            } else {
-                full_path.clone()
+    // Rate limiting
+    for cfg in &rate_limits {
+        let (max, window, burst) = effective_rate_limit(cfg);
+        if max == 0 {
+            continue;
+        }
+        let limiter = get_rate_limiter(&rule, max, window, burst, cfg.key.as_deref()).await;
+        // Determine the client identity used as the rate-limit key. Prefer the
+        // header named by `cfg.key` when configured, falling back to common
+        // forwarding headers, so limits apply per client instead of a single
+        // global bucket for the whole route.
+        let client_id = if let Some(name) = &cfg.key {
+            head.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
+                .unwrap_or_else(|| "anonymous".to_string())
+        } else {
+            // Do not trust client-supplied forwarding headers by default; they
+            // can be spoofed to obtain a fresh rate-limit bucket. Per-client
+            // limiting requires an explicit cfg.key (or a trusted proxy setup).
+            "anonymous".to_string()
+        };
+        let rate_key = format!("{}:{}", rule.service_url, client_id);
+        if !limiter.check(&rate_key) {
+            let resp_head = HttpResponseHead {
+                status: 429,
+                headers: vec![],
+                has_body: true,
             };
-            let url = format!("{}{}", rule.service_url.trim_end_matches('/'), fwd_path);
-            let mut builder = hyper::Request::builder()
-                .method(head.method.as_str())
-                .uri(&url);
-            for (k, v) in &upstream_headers {
-                if let Ok(name) = hyper::header::HeaderName::from_bytes(k.as_bytes()) {
-                    if let Ok(val) = hyper::header::HeaderValue::from_bytes(v) {
-                        builder = builder.header(name, val);
-                    }
-                }
+            if send_head(&mut framed, resp_head).await.is_err() {
+                return;
             }
-            let req = match builder.body(Full::new(Bytes::from(req_body))) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::error!(%e, "build upstream request");
-                    let resp_head = HttpResponseHead {
-                        status: 502,
-                        headers: vec![],
-                        has_body: true,
-                    };
-                    if send_head(&mut framed, resp_head).await.is_err() {
-                        return;
-                    }
-                    if send_chunk(
-                        &mut framed,
-                        BodyChunk {
-                            bytes: e.to_string().into_bytes(),
-                        },
-                    )
-                    .await
-                    .is_err()
-                    {
-                        return;
-                    }
-                    let _ = send_end(&mut framed).await;
-                    return;
-                }
+            let _ = send_chunk(
+                &mut framed,
+                BodyChunk {
+                    bytes: b"rate limit exceeded".to_vec(),
+                },
+            )
+            .await;
+            let _ = send_end(&mut framed).await;
+            return;
+        }
+    }
+
+    // CORS preflight handling
+    let is_preflight = head.method.eq_ignore_ascii_case("OPTIONS")
+        && !cors_cfgs.is_empty()
+        && head
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        && head
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("access-control-request-method"));
+    if is_preflight {
+        let mut resp_headers = Vec::new();
+        for cfg in &cors_cfgs {
+            for (k, v) in cors_headers_for(&head.headers, cfg, true) {
+                resp_headers.push((k, v));
+            }
+        }
+        let resp_head = HttpResponseHead {
+            status: 204,
+            headers: resp_headers,
+            has_body: false,
+        };
+        if send_head(&mut framed, resp_head).await.is_err() {
+            return;
+        }
+        let _ = send_end(&mut framed).await;
+        return;
+    }
+
+    // Request header rewrites
+    let mut upstream_headers = head.headers.clone();
+    for cfg in &headers_cfgs {
+        apply_request_headers(&mut upstream_headers, cfg);
+    }
+
+    // Built-in / synthetic origin targets.
+    let service_url = rule.service_url.clone();
+    // Enforce target ACLs on all non-synthetic origin targets (fail-closed,
+    // including unix: sockets and non-standard URLs).
+    let is_builtin = service_url == "hello_world" || service_url.starts_with("http_status:");
+    if !is_builtin {
+        let allowed = match service_url_target(&service_url) {
+            Some(target) => opentun_core::target_allowed(&target, &allowed_targets),
+            None => allowed_targets
+                .iter()
+                .any(|r| r.trim() == "*" || r.trim() == service_url),
+        };
+        if !allowed {
+            let resp_head = HttpResponseHead {
+                status: 403,
+                headers: vec![],
+                has_body: false,
             };
-            match tokio::time::timeout(std::time::Duration::from_secs(30), client.request(req))
-                .await
+            if send_head(&mut framed, resp_head).await.is_err() {
+                return;
+            }
+            let _ = send_end(&mut framed).await;
+            return;
+        }
+    }
+    if service_url == "hello_world" {
+        let mut resp_headers = Vec::new();
+        for cfg in &headers_cfgs {
+            apply_response_headers(&mut resp_headers, cfg);
+        }
+        for cfg in &cors_cfgs {
+            for (k, v) in cors_headers_for(&head.headers, cfg, false) {
+                resp_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
+                resp_headers.push((k, v));
+            }
+        }
+        let resp_head = HttpResponseHead {
+            status: 200,
+            headers: resp_headers,
+            has_body: true,
+        };
+        if send_head(&mut framed, resp_head).await.is_err() {
+            return;
+        }
+        if send_chunk(
+            &mut framed,
+            BodyChunk {
+                bytes: b"Hello World".to_vec(),
+            },
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        let _ = send_end(&mut framed).await;
+        return;
+    }
+    if let Some(code_str) = service_url.strip_prefix("http_status:") {
+        let code: u16 = code_str.trim().parse().unwrap_or(404);
+        let resp_head = HttpResponseHead {
+            status: code,
+            headers: Vec::new(),
+            has_body: false,
+        };
+        if send_head(&mut framed, resp_head).await.is_err() {
+            return;
+        }
+        let _ = send_end(&mut framed).await;
+        return;
+    }
+    #[cfg(unix)]
+    if service_url.starts_with("unix:") {
+        let sock_path = service_url
+            .trim_start_matches("unix://")
+            .trim_start_matches("unix:")
+            .to_string();
+        let sock_path = if sock_path.starts_with('/') {
+            sock_path
+        } else {
+            format!("/{}", sock_path)
+        };
+        forward_unix(
+            &mut framed,
+            &sock_path,
+            &head.method,
+            &full_path,
+            &upstream_headers,
+            &req_body,
+            &headers_cfgs,
+            &cors_cfgs,
+            &head.headers,
+        )
+        .await;
+        return;
+    }
+    #[cfg(not(unix))]
+    if service_url.starts_with("unix:") {
+        send_simple_error(
+            &mut framed,
+            502,
+            b"unix sockets are not supported on this platform",
+        )
+        .await;
+        return;
+    }
+    if service_url.starts_with("ws://") || service_url.starts_with("wss://") {
+        forward_ws(
+            framed,
+            &service_url,
+            &head.method,
+            &full_path,
+            &upstream_headers,
+            &req_body,
+            &headers_cfgs,
+            &cors_cfgs,
+            &head.headers,
+        )
+        .await;
+        return;
+    }
+
+    // forward to local/upstream service (shared client for connection pooling).
+    // The shared client uses a hyper-rustls connector, so both http:// and
+    // https:// service_urls are supported; per-rule TLS overrides (custom CA,
+    // SNI, no_tls_verify) are handled by upstream_client_for_rule().
+    let client = upstream_client_for_rule(&rule);
+    let fwd_path = if full_path == "*" {
+        "/".to_string()
+    } else {
+        full_path.clone()
+    };
+    let url = format!("{}{}", rule.service_url.trim_end_matches('/'), fwd_path);
+    let mut builder = hyper::Request::builder()
+        .method(head.method.as_str())
+        .uri(&url);
+    for (k, v) in &upstream_headers {
+        if let Ok(name) = hyper::header::HeaderName::from_bytes(k.as_bytes()) {
+            if let Ok(val) = hyper::header::HeaderValue::from_bytes(v) {
+                builder = builder.header(name, val);
+            }
+        }
+    }
+    let req = match builder.body(Full::new(Bytes::from(req_body))) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(%e, "build upstream request");
+            let resp_head = HttpResponseHead {
+                status: 502,
+                headers: vec![],
+                has_body: true,
+            };
+            if send_head(&mut framed, resp_head).await.is_err() {
+                return;
+            }
+            if send_chunk(
+                &mut framed,
+                BodyChunk {
+                    bytes: e.to_string().into_bytes(),
+                },
+            )
+            .await
+            .is_err()
             {
-                Ok(Ok(resp)) => {
-                    let status = resp.status().as_u16();
-                    let mut resp_headers: Vec<(String, Vec<u8>)> = resp
-                        .headers()
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-                        .collect();
-                    // Response header rewrites
-                    for cfg in &headers_cfgs {
-                        apply_response_headers(&mut resp_headers, cfg);
-                    }
-                    // CORS headers on actual response
-                    for cfg in &cors_cfgs {
-                        for (k, v) in cors_headers_for(&head.headers, cfg, false) {
-                            // replace existing
-                            resp_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
-                            resp_headers.push((k, v));
-                        }
-                    }
-                    let (_parts, body) = resp.into_parts();
-                    const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
-                    let collected = match tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        body.collect(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(c)) => c.to_bytes(),
-                        Ok(Err(e)) => {
-                            tracing::error!(%e, "collect upstream response body");
-                            let resp_head = HttpResponseHead {
-                                status: 502,
-                                headers: vec![],
-                                has_body: true,
-                            };
-                            if send_head(&mut framed, resp_head).await.is_err() {
-                                return;
-                            }
-                            if send_chunk(
-                                &mut framed,
-                                BodyChunk {
-                                    bytes: e.to_string().into_bytes(),
-                                },
-                            )
-                            .await
-                            .is_err()
-                            {
-                                return;
-                            }
-                            let _ = send_end(&mut framed).await;
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::warn!("upstream response body collection timeout");
-                            let resp_head = HttpResponseHead {
-                                status: 504,
-                                headers: vec![],
-                                has_body: true,
-                            };
-                            if send_head(&mut framed, resp_head).await.is_err() {
-                                return;
-                            }
-                            let _ = send_chunk(
-                                &mut framed,
-                                BodyChunk {
-                                    bytes: b"upstream timeout".to_vec(),
-                                },
-                            )
-                            .await;
-                            let _ = send_end(&mut framed).await;
-                            return;
-                        }
-                    };
-                    if collected.len() > MAX_BODY_BYTES {
-                        tracing::warn!("upstream response body exceeds size limit");
-                        let resp_head = HttpResponseHead {
-                            status: 502,
-                            headers: vec![],
-                            has_body: true,
-                        };
-                        if send_head(&mut framed, resp_head).await.is_err() {
-                            return;
-                        }
-                        let _ = send_chunk(
-                            &mut framed,
-                            BodyChunk {
-                                bytes: b"response too large".to_vec(),
-                            },
-                        )
-                        .await;
-                        let _ = send_end(&mut framed).await;
-                        return;
-                    }
-                    let has_body =
-                        !(status == 204 || status == 304 || (100..=199).contains(&status));
-                    let resp_head = HttpResponseHead {
-                        status,
-                        headers: resp_headers,
-                        has_body,
-                    };
-                    if send_head(&mut framed, resp_head).await.is_err() {
-                        return;
-                    }
-                    if has_body
-                        && send_chunk(
-                            &mut framed,
-                            BodyChunk {
-                                bytes: collected.to_vec(),
-                            },
-                        )
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let _ = send_end(&mut framed).await;
+                return;
+            }
+            let _ = send_end(&mut framed).await;
+            return;
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), client.request(req)).await {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            let mut resp_headers: Vec<(String, Vec<u8>)> = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+                .collect();
+            // Response header rewrites
+            for cfg in &headers_cfgs {
+                apply_response_headers(&mut resp_headers, cfg);
+            }
+            // CORS headers on actual response
+            for cfg in &cors_cfgs {
+                for (k, v) in cors_headers_for(&head.headers, cfg, false) {
+                    // replace existing
+                    resp_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
+                    resp_headers.push((k, v));
                 }
+            }
+            let (_parts, body) = resp.into_parts();
+            const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+            let collected = match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                body.collect(),
+            )
+            .await
+            {
+                Ok(Ok(c)) => c.to_bytes(),
                 Ok(Err(e)) => {
+                    tracing::error!(%e, "collect upstream response body");
                     let resp_head = HttpResponseHead {
                         status: 502,
                         headers: vec![],
@@ -898,9 +856,10 @@ pub async fn handle_data_stream_inner(
                         return;
                     }
                     let _ = send_end(&mut framed).await;
+                    return;
                 }
                 Err(_) => {
-                    tracing::warn!("upstream request timeout");
+                    tracing::warn!("upstream response body collection timeout");
                     let resp_head = HttpResponseHead {
                         status: 504,
                         headers: vec![],
@@ -917,10 +876,94 @@ pub async fn handle_data_stream_inner(
                     )
                     .await;
                     let _ = send_end(&mut framed).await;
+                    return;
                 }
+            };
+            if collected.len() > MAX_BODY_BYTES {
+                tracing::warn!("upstream response body exceeds size limit");
+                let resp_head = HttpResponseHead {
+                    status: 502,
+                    headers: vec![],
+                    has_body: true,
+                };
+                if send_head(&mut framed, resp_head).await.is_err() {
+                    return;
+                }
+                let _ = send_chunk(
+                    &mut framed,
+                    BodyChunk {
+                        bytes: b"response too large".to_vec(),
+                    },
+                )
+                .await;
+                let _ = send_end(&mut framed).await;
+                return;
             }
-        })
-        .await;
+            let has_body = !(status == 204 || status == 304 || (100..=199).contains(&status));
+            let resp_head = HttpResponseHead {
+                status,
+                headers: resp_headers,
+                has_body,
+            };
+            if send_head(&mut framed, resp_head).await.is_err() {
+                return;
+            }
+            if has_body
+                && send_chunk(
+                    &mut framed,
+                    BodyChunk {
+                        bytes: collected.to_vec(),
+                    },
+                )
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = send_end(&mut framed).await;
+        }
+        Ok(Err(e)) => {
+            let resp_head = HttpResponseHead {
+                status: 502,
+                headers: vec![],
+                has_body: true,
+            };
+            if send_head(&mut framed, resp_head).await.is_err() {
+                return;
+            }
+            if send_chunk(
+                &mut framed,
+                BodyChunk {
+                    bytes: e.to_string().into_bytes(),
+                },
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+            let _ = send_end(&mut framed).await;
+        }
+        Err(_) => {
+            tracing::warn!("upstream request timeout");
+            let resp_head = HttpResponseHead {
+                status: 504,
+                headers: vec![],
+                has_body: true,
+            };
+            if send_head(&mut framed, resp_head).await.is_err() {
+                return;
+            }
+            let _ = send_chunk(
+                &mut framed,
+                BodyChunk {
+                    bytes: b"upstream timeout".to_vec(),
+                },
+            )
+            .await;
+            let _ = send_end(&mut framed).await;
+        }
+    }
 }
 
 async fn send_head(

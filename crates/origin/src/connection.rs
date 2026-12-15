@@ -194,35 +194,12 @@ impl OriginConnection {
     /// Send this connection's local configuration to the edge.
     pub async fn send_local_configuration(&self, conn: &QuinnConnection) -> anyhow::Result<()> {
         let cfg = self.config.load();
-        #[derive(serde::Serialize)]
-        struct Rule {
-            hostname: String,
-            path: String,
-            service_url: String,
-        }
-        #[derive(serde::Serialize)]
-        struct LocalConfig {
-            rules: Vec<Rule>,
-            route: Option<String>,
-        }
-        let mut rules: Vec<Rule> = Vec::new();
-        if let Some(ing) = &self.ingress {
+        let routes = if let Some(ing) = &self.ingress {
             let table = ing.load();
-            rules = table
-                .rules
-                .iter()
-                .map(|r| Rule {
-                    hostname: r.hostname.clone(),
-                    path: r.path.clone(),
-                    service_url: r.service_url.clone(),
-                })
-                .collect();
-        }
-        let lc = LocalConfig {
-            rules,
-            route: cfg.route.clone(),
+            crate::encode_local_configuration_routes(&table.rules, cfg.route.as_deref())
+        } else {
+            crate::encode_local_configuration_routes(&[], cfg.route.as_deref())
         };
-        let routes = serde_json::to_vec(&lc).unwrap_or_default();
         let config_hash = crate::local_config_hash(&routes);
         crate::send_local_configuration(conn, config_hash, routes).await
     }
@@ -562,9 +539,22 @@ async fn control_loop(
                                     Err(_) => { let _ = send.finish(); continue; }
                                 };
                                 let config = config.clone();
+                                let ingress = ingress.clone();
                                 tokio::spawn(async move {
                                     let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
-                                        handle_http_proxy(send, recv, head, http_upstream, &config, zero_copy).await;
+                                        if let Some(ing) = ingress.as_ref().filter(|i| !i.load().rules.is_empty()) {
+                                            let stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin> =
+                                                Box::new(opentun_core::transport::quic::QuinnBiStream { send, recv });
+                                            crate::proxy::handle_predecoded_http_request(
+                                                head,
+                                                stream,
+                                                ing.clone(),
+                                                zero_copy,
+                                            )
+                                            .await;
+                                        } else {
+                                            handle_http_proxy(send, recv, head, http_upstream, &config, zero_copy).await;
+                                        }
                                     }))
                                     .await;
                                     if let Err(e) = result {
@@ -831,7 +821,7 @@ fn decode_hex_16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn resolve_tunnel_id(tunnel_id: &str, conn_index: u8) -> [u8; 16] {
+pub(crate) fn resolve_tunnel_id(tunnel_id: &str, conn_index: u8) -> [u8; 16] {
     decode_hex_16(tunnel_id)
         .unwrap_or_else(|| parse_tunnel_id(&format!("{tunnel_id}:{conn_index}")))
 }
@@ -843,7 +833,7 @@ fn parse_tunnel_id(s: &str) -> [u8; 16] {
     out
 }
 
-async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
+pub(crate) async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
     let mut buf = vec![0u8; 4];
     recv.read_exact(&mut buf).await?;
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
@@ -855,7 +845,10 @@ async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
     Ok(opentun_proto::decode(&payload)?)
 }
 
-async fn write_frame(send: &mut quinn::SendStream, env: &Envelope) -> anyhow::Result<()> {
+pub(crate) async fn write_frame(
+    send: &mut quinn::SendStream,
+    env: &Envelope,
+) -> anyhow::Result<()> {
     let bytes = opentun_proto::encode(env)?;
     send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     send.write_all(&bytes).await?;

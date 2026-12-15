@@ -632,8 +632,14 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/ui/partials/diagnostics", get(ui_diagnostics_partial))
         .route("/ui/actions/cordon", post(ui_cordon_action))
         .route("/ui/actions/tunnels", post(ui_create_tunnel_action))
-        .route("/ui/actions/tunnels/{id}/drain", post(ui_drain_tunnel_action))
-        .route("/ui/actions/hostname-mappings", post(ui_hostname_mapping_action))
+        .route(
+            "/ui/actions/tunnels/{id}/drain",
+            post(ui_drain_tunnel_action),
+        )
+        .route(
+            "/ui/actions/hostname-mappings",
+            post(ui_hostname_mapping_action),
+        )
         .route("/ping", get(ping))
         .route("/health", get(health))
         .route("/healthz", get(health))
@@ -641,10 +647,19 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/readyz", get(ready))
         .route("/version", get(version))
         .route("/metrics", get(metrics_handler))
-        .route("/admin/tunnels", get(list_tunnels).post(create_tunnel_handler))
+        .route(
+            "/admin/tunnels",
+            get(list_tunnels).post(create_tunnel_handler),
+        )
         .route("/tunnels", get(list_tunnels).post(create_tunnel_handler))
-        .route("/api/tunnels", get(list_tunnels).post(create_tunnel_handler))
-        .route("/api/v1/tunnels", get(list_tunnels).post(create_tunnel_handler))
+        .route(
+            "/api/tunnels",
+            get(list_tunnels).post(create_tunnel_handler),
+        )
+        .route(
+            "/api/v1/tunnels",
+            get(list_tunnels).post(create_tunnel_handler),
+        )
         .route("/admin/tunnels/{id}/drain", post(drain_tunnel_handler))
         .route("/api/v1/tunnels/{id}/drain", post(drain_tunnel_handler))
         .route("/admin/connections", get(list_connections))
@@ -956,12 +971,32 @@ async fn ui_cordon_action(
     };
     let cordoned = form.cordoned.as_deref() == Some("true");
     state.registry.set_cordoned(cordoned);
-    let action = if cordoned { "edge.cordon" } else { "edge.uncordon" };
+    let action = if cordoned {
+        "edge.cordon"
+    } else {
+        "edge.uncordon"
+    };
     let reason = form.reason.filter(|s| !s.trim().is_empty());
     let entry = state.audit_log.record(&actor, action, "edge", reason);
-    let msg = format!("{} (audit: {})", if cordoned { "Traffic paused" } else { "Traffic resumed" }, entry.id);
-    let body = format!("{}{}", crate::ui::render_toast_html(&msg), crate::ui::render_cordon_partials(cordoned));
-    ([("HX-Trigger", "refreshControl")], axum::response::Html(body)).into_response()
+    let msg = format!(
+        "{} (audit: {})",
+        if cordoned {
+            "Traffic paused"
+        } else {
+            "Traffic resumed"
+        },
+        entry.id
+    );
+    let body = format!(
+        "{}{}",
+        crate::ui::render_toast_html(&msg),
+        crate::ui::render_cordon_partials(cordoned)
+    );
+    (
+        [("HX-Trigger", "refreshControl")],
+        axum::response::Html(body),
+    )
+        .into_response()
 }
 
 struct CreatedTunnel {
@@ -1048,7 +1083,11 @@ async fn ui_create_tunnel_action(
         "<pre class=\"mono\" id=\"created-tunnel-out\" style=\"background:var(--surface-2);padding:10px;border-radius:6px;white-space:pre-wrap;\">{}</pre><hx-partial hx-target=\"#toast-slot\" hx-swap=\"innerHTML\">{toast}</hx-partial>",
         crate::ui::escape_html(&out)
     );
-    ([("HX-Trigger", "refreshControl")], axum::response::Html(html)).into_response()
+    (
+        [("HX-Trigger", "refreshControl")],
+        axum::response::Html(html),
+    )
+        .into_response()
 }
 
 async fn ui_drain_tunnel_action(
@@ -1068,13 +1107,25 @@ async fn ui_drain_tunnel_action(
     if !state.registry.drain_tunnel(&id) {
         return (
             StatusCode::NOT_FOUND,
-            axum::response::Html(crate::ui::render_toast_html(&format!("Tunnel {id} not found"))),
+            axum::response::Html(crate::ui::render_toast_html(&format!(
+                "Tunnel {id} not found"
+            ))),
         )
             .into_response();
     }
-    let entry = state.audit_log.record(&actor, "tunnel.drain", &id, Some("marked draining via admin UI".to_string()));
-    let toast = crate::ui::render_toast_html(&format!("Draining tunnel {id} (audit: {})", entry.id));
-    ([("HX-Trigger", "refreshControl")], axum::response::Html(toast)).into_response()
+    let entry = state.audit_log.record(
+        &actor,
+        "tunnel.drain",
+        &id,
+        Some("marked draining via admin UI".to_string()),
+    );
+    let toast =
+        crate::ui::render_toast_html(&format!("Draining tunnel {id} (audit: {})", entry.id));
+    (
+        [("HX-Trigger", "refreshControl")],
+        axum::response::Html(toast),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1126,7 +1177,10 @@ async fn ui_hostname_mapping_action(
         host,
         Some(format!("tunnel_id={tid_str}, applied={applied}")),
     );
-    let msg = format!("Saved mapping for {host} ({applied} applied, audit: {})", entry.id);
+    let msg = format!(
+        "Saved mapping for {host} ({applied} applied, audit: {})",
+        entry.id
+    );
     (
         [("HX-Trigger", "refreshControl")],
         axum::response::Html(crate::ui::render_toast_html(&msg)),
@@ -2574,7 +2628,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(drain_resp.starts_with("HTTP/1.1 200"), "drain_resp={drain_resp}");
+        assert!(
+            drain_resp.starts_with("HTTP/1.1 200"),
+            "drain_resp={drain_resp}"
+        );
         assert!(registry.is_tunnel_draining(&provisioned[0].tunnel_id));
         assert!(state
             .audit_log

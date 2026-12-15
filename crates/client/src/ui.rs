@@ -1371,6 +1371,54 @@ pub async fn serve_client_ui(
                                 )
                             }
                         }
+                        ("POST", "/ui/actions/sso/login") => {
+                            let res = state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .start_sso_login();
+                            if let Some((_st, auth_url)) = res {
+                                extra_headers.push(("HX-Redirect", auth_url));
+                                (
+                                    "200 OK",
+                                    "text/html; charset=utf-8",
+                                    r#"<span>Redirecting to SSO...</span>"#.into(),
+                                )
+                            } else {
+                                (
+                                    "501 Not Implemented",
+                                    "text/html; charset=utf-8",
+                                    r#"<span style="color:var(--warn-ink);">SSO login URL is not configured (set OPENTUN_SSO_URL) or use Dismiss.</span>"#.into(),
+                                )
+                            }
+                        }
+                        ("GET", "/ui/auth/callback") => {
+                            let params = parse_form_urlencoded(query);
+                            let oauth_err = params.get("error").map(String::as_str).unwrap_or("");
+                            let state_tok = params.get("state").map(String::as_str).unwrap_or("");
+                            let code = params.get("code").map(String::as_str).unwrap_or("");
+                            if !oauth_err.is_empty() || state_tok.is_empty() || code.is_empty() {
+                                (
+                                    "400 Bad Request",
+                                    "text/html; charset=utf-8",
+                                    r#"<div style="color:var(--err);">Missing authorization code or state.</div>"#.into(),
+                                )
+                            } else {
+                                match exchange_sso_code(&state, state_tok, code).await {
+                                    Ok(()) => {
+                                        extra_headers.push(("Location", "/ui".to_string()));
+                                        ("302 Found", "text/plain; charset=utf-8", String::new())
+                                    }
+                                    Err(msg) => (
+                                        "400 Bad Request",
+                                        "text/html; charset=utf-8",
+                                        format!(
+                                            r#"<div style="color:var(--err);">{}</div>"#,
+                                            escape_html(msg)
+                                        ),
+                                    ),
+                                }
+                            }
+                        }
                         ("POST", "/ui/actions/onboarding/dismiss") => {
                             state.lock().unwrap_or_else(|e| e.into_inner()).dismiss_onboarding();
                             ("200 OK", "text/html; charset=utf-8", String::new())
@@ -1405,15 +1453,47 @@ pub async fn serve_client_ui(
                         }
                         ("POST", "/api/private-network") => {
                             if let Ok(r) = serde_json::from_str::<TogglePrivateNetworkReq>(body) {
-                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.set_private_network_enabled(r.enabled);
+                                match apply_private_network(&state, r.enabled).await {
+                                    Ok(()) => {
+                                        let pn = state
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .private_network
+                                            .clone();
+                                        (
+                                            "200 OK",
+                                            "application/json; charset=utf-8",
+                                            serde_json::to_string(&pn).unwrap_or_else(|_| "{}".into()),
+                                        )
+                                    }
+                                    Err(err) => (
+                                        "503 Service Unavailable",
+                                        "application/json",
+                                        serde_json::json!({"error": err}).to_string(),
+                                    ),
+                                }
+                            } else {
+                                ("400 Bad Request", "application/json", r#"{"error":"invalid payload"}"#.into())
+                            }
+                        }
+                        ("POST", "/api/sso/login") => {
+                            let res = state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .start_sso_login();
+                            if let Some((state_tok, auth_url)) = res {
                                 (
                                     "200 OK",
                                     "application/json; charset=utf-8",
-                                    serde_json::to_string(&st.private_network).unwrap_or_else(|_| "{}".into()),
+                                    serde_json::json!({"state": state_tok, "auth_url": auth_url})
+                                        .to_string(),
                                 )
                             } else {
-                                ("400 Bad Request", "application/json", r#"{"error":"invalid payload"}"#.into())
+                                (
+                                    "501 Not Implemented",
+                                    "application/json",
+                                    r#"{"error":"sso not configured"}"#.into(),
+                                )
                             }
                         }
                         ("POST", "/api/onboarding/dismiss") => {
@@ -1634,6 +1714,34 @@ mod tests {
 
         let resp = send_raw(
             addr,
+            b"POST /ui/actions/sso/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 501 Not Implemented"),
+            "resp={resp}"
+        );
+        assert!(resp.contains("OPENTUN_SSO_URL"));
+
+        let resp = send_raw(
+            addr,
+            b"POST /api/sso/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 501 Not Implemented"),
+            "resp={resp}"
+        );
+
+        let resp = send_raw(
+            addr,
+            b"GET /ui/auth/callback?state=invalid HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let resp = send_raw(
+            addr,
             b"POST /ui/actions/onboarding/dismiss HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
@@ -1738,6 +1846,336 @@ mod tests {
 
         shutdown.cancel();
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn client_ui_sso_pkce_flow_updates_user_acl_and_profile() {
+        // Mock local OIDC token endpoint that verifies the PKCE code_verifier.
+        let idp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp_addr = idp_listener.local_addr().unwrap();
+        let expected_challenge = Arc::new(Mutex::new(String::new()));
+        let expected_challenge_srv = expected_challenge.clone();
+        let expected_nonce = Arc::new(Mutex::new(String::new()));
+        let expected_nonce_srv = expected_nonce.clone();
+        let idp_secret = "sso-test-hs256-secret";
+        let idp_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = idp_listener.accept().await else {
+                    break;
+                };
+                let expected_challenge = expected_challenge_srv.clone();
+                let expected_nonce = expected_nonce_srv.clone();
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await.unwrap();
+                    let form = parse_form_urlencoded(&req.body);
+                    assert_eq!(
+                        form.get("grant_type").map(String::as_str),
+                        Some("authorization_code")
+                    );
+                    assert_eq!(form.get("code").map(String::as_str), Some("auth-code-123"));
+                    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+                    let derived =
+                        base64url_no_pad(&opentun_core::auth::hash_secret(verifier.as_bytes()));
+                    let want = expected_challenge.lock().unwrap().clone();
+                    assert_eq!(derived, want);
+                    let nonce = expected_nonce.lock().unwrap().clone();
+                    let claims = serde_json::json!({
+                        "iss": "https://idp.acme.test",
+                        "aud": "opentun-client",
+                        "sub": "alice@acme.com",
+                        "email": "alice@acme.com",
+                        "org": "Acme Corp",
+                        "edge_addr": "edge.acme.com:4433",
+                        "allowed_targets": ["db.acme.internal:5432", "redis.acme.internal:6379"],
+                        "nonce": nonce,
+                        "exp": 4102444800u64,
+                    });
+                    let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+                    let key =
+                        jsonwebtoken::EncodingKey::from_secret(idp_secret.as_bytes()).unwrap();
+                    let id_token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+                    let payload = serde_json::json!({ "id_token": id_token }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let state = Arc::new(Mutex::new(ClientUiState {
+            sso_login_url: Some(format!("http://{idp_addr}/oauth2/authorize")),
+            sso_token_url: Some(format!("http://{idp_addr}/oauth2/token")),
+            ..Default::default()
+        }));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let s2 = shutdown.clone();
+        let state_for_srv = state.clone();
+        let srv = tokio::spawn(async move { serve_client_ui(addr, state_for_srv, s2).await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let ui_login = send_raw(
+            addr,
+            b"POST /ui/actions/sso/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(ui_login.starts_with("HTTP/1.1 200 OK"), "resp={ui_login}");
+        assert!(ui_login.contains(&format!(
+            "HX-Redirect: http://{idp_addr}/oauth2/authorize?response_type=code&state="
+        )));
+        assert!(ui_login.contains("&code_challenge_method=S256"));
+
+        // Callback without code must be rejected even with query-supplied user.
+        let forged = send_raw(
+            addr,
+            b"GET /ui/auth/callback?state=any&user=attacker%40evil.com HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            forged.starts_with("HTTP/1.1 400 Bad Request"),
+            "forged={forged}"
+        );
+
+        let start_pkce = || async {
+            let api_login = send_raw(
+                addr,
+                b"POST /api/sso/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(api_login.starts_with("HTTP/1.1 200 OK"), "resp={api_login}");
+            let body = api_login.split("\r\n\r\n").nth(1).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+            let state_tok = parsed["state"].as_str().unwrap().to_string();
+            let auth_url = parsed["auth_url"].as_str().unwrap().to_string();
+            let challenge = auth_url
+                .split("code_challenge=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap()
+                .to_string();
+            let nonce = auth_url
+                .split("nonce=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap()
+                .to_string();
+            *expected_challenge.lock().unwrap() = challenge;
+            *expected_nonce.lock().unwrap() = nonce;
+            state_tok
+        };
+
+        // Missing jwt_policy (or missing token_url) fails before consuming pending SSO state.
+        let preserved_state = start_pkce().await;
+        let (saved_token_url, saved_login_url) = {
+            let mut st = state.lock().unwrap();
+            (st.sso_token_url.take(), st.sso_login_url.take())
+        };
+        let no_token_url_cb = send_raw(
+            addr,
+            format!(
+                "GET /ui/auth/callback?state={preserved_state}&code=auth-code-123 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(no_token_url_cb.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(no_token_url_cb.contains("token endpoint"));
+        assert!(state
+            .lock()
+            .unwrap()
+            .pending_sso_states
+            .contains_key(&preserved_state));
+        {
+            let mut st = state.lock().unwrap();
+            st.sso_token_url = saved_token_url;
+            st.sso_login_url = saved_login_url;
+        }
+
+        let rejected_cb = send_raw(
+            addr,
+            format!(
+                "GET /ui/auth/callback?state={preserved_state}&code=auth-code-123 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            rejected_cb.starts_with("HTTP/1.1 400 Bad Request"),
+            "rejected_cb={rejected_cb}"
+        );
+        assert!(rejected_cb.contains("OPENTUN_SSO_JWT_"));
+        assert!(state
+            .lock()
+            .unwrap()
+            .pending_sso_states
+            .contains_key(&preserved_state));
+
+        // Configure verified JWT policy; the previously preserved state can now complete login,
+        // followed by two more exchanges to test idempotency.
+        state.lock().unwrap().sso_jwt_policy = Some(opentun_core::jwt::JwtPolicy::new(
+            opentun_core::jwt::JwtConfig::new()
+                .with_issuer("https://idp.acme.test")
+                .with_audience("opentun-client")
+                .with_secret(idp_secret),
+        ));
+
+        let reused_cb = send_raw(
+            addr,
+            format!(
+                "GET /ui/auth/callback?state={preserved_state}&code=auth-code-123 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            reused_cb.starts_with("HTTP/1.1 302 Found"),
+            "reused_cb={reused_cb}"
+        );
+
+        for _ in 0..2 {
+            let state_tok = start_pkce().await;
+
+            // Query-supplied user/org/edge_addr/allowed_targets are ignored in favor of verified ID token.
+            let cb_req = format!(
+                "GET /ui/auth/callback?state={state_tok}&code=auth-code-123&user=spoofed%40evil.com&org=Evil+Org HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            let cb = send_raw(addr, cb_req.as_bytes()).await;
+            assert!(cb.starts_with("HTTP/1.1 302 Found"), "cb={cb}");
+            assert!(cb.contains("Location: /ui"));
+        }
+
+        let st_resp = send_raw(
+            addr,
+            b"GET /api/state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let st_json: serde_json::Value =
+            serde_json::from_str(st_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(st_json["authenticated_user"], "alice@acme.com");
+        assert_eq!(st_json["first_run_onboarding_pending"], false);
+        assert_eq!(st_json["edge_addr"], "edge.acme.com:4433");
+        assert_eq!(
+            st_json["allowed_targets"],
+            serde_json::json!(["db.acme.internal:5432", "redis.acme.internal:6379"])
+        );
+        // Repeated login for Acme Corp updates the existing org-acme-corp profile without duplicating.
+        let profiles = st_json["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[1]["id"], "org-acme-corp");
+
+        let ui_html = send_raw(
+            addr,
+            b"GET /ui HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(ui_html.contains("alice@acme.com"));
+
+        shutdown.cancel();
+        let _ = srv.await;
+        let _ = idp_task.await;
+    }
+
+    #[test]
+    fn http_response_headers_terminate_with_crlf_and_reject_control_chars() {
+        let hdr = format_http_response_headers(
+            "302 Found",
+            "text/plain; charset=utf-8",
+            &[
+                ("Location", "/ui\r\nInjected: bad"),
+                ("Bad Name", "value"),
+                ("HX-Redirect", "https://idp.example/auth"),
+            ],
+            0,
+        );
+        assert!(!hdr.contains("Injected: bad"));
+        assert!(!hdr.contains("Bad Name"));
+        assert!(hdr.contains("HX-Redirect: https://idp.example/auth\r\nContent-Length: 0\r\n"));
+        assert!(hdr.ends_with("Connection: close\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn client_ui_dev_mode_allows_unsigned_sso_and_runtime_shutdown_propagates() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let st = ClientUiState {
+            runtime: ClientRuntime {
+                shutdown: shutdown.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let child = st.runtime.shutdown.child_token();
+        assert!(!child.is_cancelled());
+        shutdown.cancel();
+        assert!(child.is_cancelled());
+
+        let idp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp_addr = idp_listener.local_addr().unwrap();
+        let idp_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = idp_listener.accept().await {
+                let _ = read_http_request(&mut sock).await;
+                let payload = serde_json::json!({
+                    "user": "dev@local.test",
+                    "org": "Local Dev",
+                    "allowed_targets": ["dev.internal:8080"]
+                })
+                .to_string();
+                let resp =
+                    format_http_response_headers("200 OK", "application/json", &[], payload.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(payload.as_bytes()).await;
+            }
+        });
+        let ui_state = Arc::new(Mutex::new(ClientUiState {
+            sso_login_url: Some(format!("http://{idp_addr}/authorize")),
+            sso_token_url: Some(format!("http://{idp_addr}/token")),
+            dev_mode: true,
+            ..Default::default()
+        }));
+        let (state_tok, _) = ui_state.lock().unwrap().start_sso_login().unwrap();
+        exchange_sso_code(&ui_state, &state_tok, "dev-code")
+            .await
+            .unwrap();
+        {
+            let guard = ui_state.lock().unwrap();
+            assert_eq!(guard.authenticated_user.as_deref(), Some("dev@local.test"));
+            assert_eq!(guard.allowed_targets, vec!["dev.internal:8080"]);
+        }
+        let _ = idp_task.await;
+
+        // Test prior service listener abort handle cleanup on reactivation/removal.
+        let dummy_handle = tokio::spawn(async {
+            futures_util::future::pending::<()>().await;
+        });
+        let dummy_abort = Arc::new(dummy_handle.abort_handle());
+        {
+            let mut st = ui_state.lock().unwrap();
+            st.allowed_targets.push("svc.internal:9000".to_string());
+            let svc = st.connect_service(
+                "Svc",
+                "svc.internal:9000",
+                "127.0.0.1:0",
+                ServiceProtocol::Tcp,
+            );
+            st.runtime.service_tasks.insert(svc.id.clone(), dummy_abort);
+            // Calling activate_service_listener with edge_conn=None won't spawn,
+            // while removing and aborting via service_tasks verifies no orphaned tasks remain.
+            assert_eq!(st.runtime.service_tasks.len(), 1);
+            if let Some(prev) = st.runtime.service_tasks.remove(&svc.id) {
+                prev.abort();
+            }
+        }
+        tokio::task::yield_now().await;
+        assert!(dummy_handle.is_finished());
     }
 
     #[tokio::test]

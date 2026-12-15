@@ -152,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
                 normalize_signing_key(args.sync_signing_key.clone().unwrap_or_default());
             let shutdown_sync = shutdown.clone();
             let sync_registry = registry.clone();
+            let sync_edge_state = edge_state.clone();
             let handle = tokio::spawn(async move {
                 run_sync_listener(
                     sync_addr,
@@ -160,6 +161,7 @@ async fn main() -> anyhow::Result<()> {
                     &key,
                     signing_key,
                     sync_registry,
+                    sync_edge_state,
                     shutdown_sync,
                 )
                 .await
@@ -303,14 +305,27 @@ fn build_control_snapshot(
     version: u64,
     now: u64,
     registry: &Registry,
+    edge_state: &ControlState,
     signing_key: &[u8],
 ) -> opentun_proto::EdgeSnapshot {
     let provisioned_bytes = serde_json::to_vec(&registry.provisioned_tunnels()).unwrap_or_default();
+    let mut routes: Vec<opentun_proto::RouteMapping> = edge_state
+        .hostname_to_tunnel
+        .iter()
+        .map(|entry| opentun_proto::RouteMapping {
+            host: entry.key().clone(),
+            hostname: entry.key().clone(),
+            tunnel_id: *entry.value(),
+            target: String::new(),
+        })
+        .collect();
+    routes.sort_by(|a, b| a.host.cmp(&b.host));
     let mut snap = opentun_proto::EdgeSnapshot {
         version,
         snapshot_version: version,
         issued_at: now,
         timestamp: now,
+        routes,
         compiled_policy: opentun_proto::CompiledPolicy {
             data: provisioned_bytes,
             ..Default::default()
@@ -323,6 +338,7 @@ fn build_control_snapshot(
     snap
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sync_listener(
     addr: SocketAddr,
     ca: &str,
@@ -330,6 +346,7 @@ async fn run_sync_listener(
     key: &str,
     signing_key: Vec<u8>,
     registry: Registry,
+    edge_state: Arc<ControlState>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     use tokio_rustls::TlsAcceptor;
@@ -351,6 +368,7 @@ async fn run_sync_listener(
                         let shutdown_conn = shutdown.clone();
                         let signing_key = signing_key.clone();
                         let registry = registry.clone();
+                        let edge_state = edge_state.clone();
                         conn_tasks.spawn(async move {
                             let accepted = tokio::select! {
                                 _ = shutdown_conn.cancelled() => {
@@ -377,6 +395,7 @@ async fn run_sync_listener(
                                             version,
                                             now,
                                             &registry,
+                                            &edge_state,
                                             &signing_key,
                                         );
                                         let bytes = match opentun_proto::encode(&snap) {
@@ -454,19 +473,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_control_snapshot_embeds_provisioned_tunnels_and_signs() {
+    fn build_control_snapshot_embeds_provisioned_tunnels_routes_and_signs() {
         let reg = Registry::new();
+        let es = ControlState::new();
         let tid = [0x12u8; 16];
         reg.register_provisioned_tunnel(tid, "ctrl-tun".into(), "acme".into(), "ot_orig_test");
-        let unsigned = build_control_snapshot(7, 1_700_000_000, &reg, &[]);
+        es.hostname_to_tunnel
+            .insert("app.acme.internal".into(), tid);
+        let unsigned = build_control_snapshot(7, 1_700_000_000, &reg, &es, &[]);
         assert_eq!(unsigned.version, 7);
         assert!(unsigned.signature.is_empty());
+        assert_eq!(unsigned.routes.len(), 1);
+        assert_eq!(unsigned.routes[0].host, "app.acme.internal");
+        assert_eq!(unsigned.routes[0].tunnel_id, tid);
         let decoded: Vec<admin::ProvisionedTunnel> =
             serde_json::from_slice(&unsigned.compiled_policy.data).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].tunnel_id, admin::hex_encode(&tid));
 
-        let signed = build_control_snapshot(8, 1_700_000_001, &reg, b"signing-key");
+        let signed = build_control_snapshot(8, 1_700_000_001, &reg, &es, b"signing-key");
         assert!(!signed.signature.is_empty());
     }
 }

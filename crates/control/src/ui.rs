@@ -164,10 +164,8 @@ pub fn render_tunnels_rows(state: &AdminState) -> String {
     for p in pending {
         let tid_esc = escape_html(&p.tunnel_id);
         let status_label = format!("{} (awaiting origin)", escape_html(&p.name));
-        let action = render_tunnel_action_cell(
-            &tid_esc,
-            state.registry.is_tunnel_draining(&p.tunnel_id),
-        );
+        let action =
+            render_tunnel_action_cell(&tid_esc, state.registry.is_tunnel_draining(&p.tunnel_id));
         rows.push(format!(
             r#"<tr><td class="mono">{tid_esc}</td><td>{}</td><td>0</td><td class="mono">{status_label}</td><td>{action}</td></tr>"#,
             escape_html(&p.tenant),

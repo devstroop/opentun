@@ -2258,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-client"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "askama",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-control"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-edge"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-k8s"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-origin"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "postcard",

@@ -390,12 +390,26 @@ async fn read_chunked_body(
                 if buf.len() >= pos + 2 && &buf[pos..pos + 2] == b"\r\n" {
                     return Ok(out);
                 }
-                if let Some(rel) = buf[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
-                    let _ = rel;
+                if let Some(rel) = find_header_end(&buf[pos..]) {
+                    if rel + 4 > MAX_HEADER_BYTES {
+                        return Err(HttpReadError::Status(
+                            "431 Request Header Fields Too Large",
+                            "Trailers Too Large",
+                        ));
+                    }
                     return Ok(out);
                 }
+                if buf.len().saturating_sub(pos) > MAX_HEADER_BYTES {
+                    return Err(HttpReadError::Status(
+                        "431 Request Header Fields Too Large",
+                        "Trailers Too Large",
+                    ));
+                }
                 if read_more_bytes(stream, buf).await? == 0 {
-                    return Ok(out);
+                    return Err(HttpReadError::Status(
+                        "400 Bad Request",
+                        "Incomplete chunked trailers",
+                    ));
                 }
             }
         }
@@ -1005,6 +1019,16 @@ mod tests {
         );
         assert_eq!(huge_hdr.len(), MAX_HEADER_BYTES + 1);
         let resp = send_raw(addr, huge_hdr.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "resp={resp}"
+        );
+
+        let huge_trailers = format!(
+            "POST /api/services HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\nX-Trailer: {}\r\n\r\n",
+            "x".repeat(MAX_HEADER_BYTES + 128)
+        );
+        let resp = send_raw(addr, huge_trailers.as_bytes()).await;
         assert!(
             resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
             "resp={resp}"

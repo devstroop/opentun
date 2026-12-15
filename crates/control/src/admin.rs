@@ -9,7 +9,7 @@ pub type EdgeConnectionMap =
     Arc<dashmap::DashMap<[u8; 16], Arc<dyn opentun_core::TunnelTransport + Send + Sync>>>;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, FromRequestParts, Path, Query};
+use axum::extract::{ConnectInfo, Form, FromRequestParts, Path, Query};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -42,6 +42,15 @@ pub struct ConnectionInfo {
 pub struct TunnelStatus {
     pub tunnel_id: String,
     pub connections: Vec<ConnectionInfo>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProvisionedTunnel {
+    pub tunnel_id: String,
+    pub name: String,
+    pub tenant: String,
+    pub token_sha256: String,
+    pub created_at_epoch_secs: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -112,6 +121,9 @@ pub struct Registry {
     pub local_configurations: Arc<
         std::sync::Mutex<std::collections::HashMap<String, opentun_proto::SendLocalConfiguration>>,
     >,
+    /// Tunnels provisioned via the admin API/UI (metadata + hashed token).
+    pub provisioned_tunnels:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, ProvisionedTunnel>>>,
 }
 
 impl Default for Registry {
@@ -124,6 +136,7 @@ impl Default for Registry {
             edge_conns: None,
             edge_registry: None,
             local_configurations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            provisioned_tunnels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -153,6 +166,47 @@ impl Registry {
     }
     pub fn insert(&self, tunnel_id: [u8; 16], conn: ConnectionInfo) {
         self.register(tunnel_id, conn);
+    }
+
+    pub fn register_provisioned_tunnel(
+        &self,
+        tunnel_id: [u8; 16],
+        name: String,
+        tenant: String,
+        origin_token: &str,
+    ) {
+        use sha2::{Digest, Sha256};
+        let key = hex_encode(&tunnel_id);
+        let digest = Sha256::digest(origin_token.as_bytes());
+        let token_sha256 = hex_encode(&digest);
+        let created_at_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut g = self
+            .provisioned_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.insert(
+            key.clone(),
+            ProvisionedTunnel {
+                tunnel_id: key,
+                name,
+                tenant,
+                token_sha256,
+                created_at_epoch_secs,
+            },
+        );
+    }
+
+    pub fn provisioned_tunnels(&self) -> Vec<ProvisionedTunnel> {
+        let g = self
+            .provisioned_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<ProvisionedTunnel> = g.values().cloned().collect();
+        out.sort_by(|a, b| a.tunnel_id.cmp(&b.tunnel_id));
+        out
     }
 
     pub fn unregister_tunnel(&self, tunnel_id: [u8; 16]) {
@@ -372,6 +426,12 @@ impl Registry {
         let exists = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.contains_key(&key)
+        } || {
+            let p = self
+                .provisioned_tunnels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.contains_key(&key)
         } || bytes
             .map(|b| {
                 self.edge_connections
@@ -519,15 +579,66 @@ pub struct AdminState {
     pub rate_limiter: Arc<opentun_core::auth::RateLimiter>,
     pub audit_log: Arc<AuditLog>,
     pub edge_state: Option<Arc<crate::ControlState>>,
+    pub edge_addr: Option<String>,
+    pub listen_addr: Option<String>,
+}
+
+fn resolve_configured_addr(explicit: Option<&str>, env_var: &str, default: &str) -> String {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var(env_var)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| default.to_string())
+}
+
+pub fn advertised_bind_addr(bind: SocketAddr) -> String {
+    if bind.ip().is_unspecified() {
+        match bind {
+            SocketAddr::V4(v4) => format!("127.0.0.1:{}", v4.port()),
+            SocketAddr::V6(v6) => format!("[::1]:{}", v6.port()),
+        }
+    } else {
+        bind.to_string()
+    }
+}
+
+pub fn resolve_advertised_admin_addr(explicit: Option<&str>, bind: SocketAddr) -> String {
+    let fallback = advertised_bind_addr(bind);
+    resolve_configured_addr(explicit, "OPENTUN_ADMIN_PUBLIC_ADDR", &fallback)
+}
+
+impl AdminState {
+    pub fn resolved_edge_addr(&self) -> String {
+        resolve_configured_addr(
+            self.edge_addr.as_deref(),
+            "OPENTUN_EDGE_ADDR",
+            "127.0.0.1:4433",
+        )
+    }
+
+    pub fn resolved_listen_addr(&self) -> String {
+        resolve_configured_addr(
+            self.listen_addr.as_deref(),
+            "OPENTUN_ADMIN_PUBLIC_ADDR",
+            "127.0.0.1:20242",
+        )
+    }
 }
 
 static ADMIN_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 #[derive(Clone)]
-
 pub struct AdminConfig {
     pub listen: SocketAddr,
     pub admin_token: Option<String>,
+    pub edge_addr: Option<String>,
+    pub admin_public_addr: Option<String>,
 }
 
 async fn local_configuration_handler(
@@ -545,6 +656,23 @@ async fn local_configuration_handler(
 
 pub fn build_admin_router(state: Arc<AdminState>) -> Router {
     Router::new()
+        .route("/", get(ui_handler))
+        .route("/ui", get(ui_handler))
+        .route("/ui/partials/overview", get(ui_overview_partial))
+        .route("/ui/partials/tunnels", get(ui_tunnels_partial))
+        .route("/ui/partials/tenants", get(ui_tenants_partial))
+        .route("/ui/partials/audit", get(ui_audit_partial))
+        .route("/ui/partials/diagnostics", get(ui_diagnostics_partial))
+        .route("/ui/actions/cordon", post(ui_cordon_action))
+        .route("/ui/actions/tunnels", post(ui_create_tunnel_action))
+        .route(
+            "/ui/actions/tunnels/{id}/drain",
+            post(ui_drain_tunnel_action),
+        )
+        .route(
+            "/ui/actions/hostname-mappings",
+            post(ui_hostname_mapping_action),
+        )
         .route("/ping", get(ping))
         .route("/health", get(health))
         .route("/healthz", get(health))
@@ -552,10 +680,19 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/readyz", get(ready))
         .route("/version", get(version))
         .route("/metrics", get(metrics_handler))
-        .route("/admin/tunnels", get(list_tunnels))
-        .route("/tunnels", get(list_tunnels))
-        .route("/api/tunnels", get(list_tunnels))
-        .route("/api/v1/tunnels", get(list_tunnels))
+        .route(
+            "/admin/tunnels",
+            get(list_tunnels).post(create_tunnel_handler),
+        )
+        .route("/tunnels", get(list_tunnels).post(create_tunnel_handler))
+        .route(
+            "/api/tunnels",
+            get(list_tunnels).post(create_tunnel_handler),
+        )
+        .route(
+            "/api/v1/tunnels",
+            get(list_tunnels).post(create_tunnel_handler),
+        )
         .route("/admin/tunnels/{id}/drain", post(drain_tunnel_handler))
         .route("/api/v1/tunnels/{id}/drain", post(drain_tunnel_handler))
         .route("/admin/connections", get(list_connections))
@@ -750,6 +887,11 @@ async fn serve_admin_inner(
         )),
         audit_log: audit_log.unwrap_or_else(|| Arc::new(AuditLog::default())),
         edge_state,
+        edge_addr: config.edge_addr.clone(),
+        listen_addr: Some(resolve_advertised_admin_addr(
+            config.admin_public_addr.as_deref(),
+            config.listen,
+        )),
     });
 
     let router = build_admin_router(state);
@@ -774,6 +916,362 @@ async fn serve_admin_inner(
 }
 
 // handlers
+
+async fn ui_handler(Extension(state): Extension<Arc<AdminState>>) -> Response {
+    crate::ui::control_ui_response_for_host(&state.resolved_listen_addr())
+}
+
+async fn ui_overview_partial(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::response::Html(crate::ui::render_overview_partial(&state)).into_response()
+}
+
+async fn ui_tunnels_partial(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::response::Html(crate::ui::render_tunnels_rows(&state)).into_response()
+}
+
+async fn ui_tenants_partial(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::response::Html(crate::ui::render_tenants_rows(&state)).into_response()
+}
+
+async fn ui_audit_partial(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    axum::response::Html(crate::ui::render_audit_rows(&state)).into_response()
+}
+
+async fn ui_diagnostics_partial(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let bundle = build_diagnostic_bundle(&state);
+    serde_json::to_string_pretty(&bundle)
+        .unwrap_or_else(|_| "{}".into())
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct UiCordonForm {
+    #[serde(default)]
+    cordoned: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn ui_cordon_action(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    Form(form): Form<UiCordonForm>,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let cordoned = form.cordoned.as_deref() == Some("true");
+    state.registry.set_cordoned(cordoned);
+    let action = if cordoned {
+        "edge.cordon"
+    } else {
+        "edge.uncordon"
+    };
+    let reason = form.reason.filter(|s| !s.trim().is_empty());
+    let entry = state.audit_log.record(&actor, action, "edge", reason);
+    let msg = format!(
+        "{} (audit: {})",
+        if cordoned {
+            "Traffic paused"
+        } else {
+            "Traffic resumed"
+        },
+        entry.id
+    );
+    let body = format!(
+        "{}{}",
+        crate::ui::render_toast_html(&msg),
+        crate::ui::render_cordon_partials(cordoned)
+    );
+    (
+        [("HX-Trigger", "refreshControl")],
+        axum::response::Html(body),
+    )
+        .into_response()
+}
+
+struct CreatedTunnel {
+    tunnel_id: String,
+    name: String,
+    tenant: String,
+    origin_token: String,
+    cli_command: String,
+    audit_id: String,
+}
+
+fn provision_tunnel(state: &AdminState, actor: &str, req: CreateTunnelRequest) -> CreatedTunnel {
+    use rand::RngCore;
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("origin-tunnel")
+        .to_string();
+    let tenant = req
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dev")
+        .to_string();
+    let mut tid = [0u8; 16];
+    let mut token_bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut tid);
+    rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+    let tunnel_id = hex_encode(&tid);
+    let origin_token = format!("ot_orig_{}", hex_encode(&token_bytes));
+    state
+        .registry
+        .register_provisioned_tunnel(tid, name.clone(), tenant.clone(), &origin_token);
+    if let Some(es) = &state.edge_state {
+        es.connection_tenants.insert(tid, tenant.clone());
+    }
+    let entry = state.audit_log.record(
+        actor,
+        "tunnel.create",
+        &tunnel_id,
+        Some(format!("name={name}, tenant={tenant}")),
+    );
+    let edge_addr = state.resolved_edge_addr();
+    let cli_command = format!(
+        "opentun-origin --edge {edge_addr} --account-tag {tenant} --tunnel-secret {origin_token}"
+    );
+    CreatedTunnel {
+        tunnel_id,
+        name,
+        tenant,
+        origin_token,
+        cli_command,
+        audit_id: entry.id.to_string(),
+    }
+}
+
+async fn ui_create_tunnel_action(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    Form(req): Form<CreateTunnelRequest>,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let created = provision_tunnel(&state, &actor, req);
+    let out = format!(
+        "Tunnel ID: {}\nOrigin Token: {}\n\nCLI:\n{}",
+        created.tunnel_id, created.origin_token, created.cli_command
+    );
+    let toast = crate::ui::render_toast_html(&format!(
+        "Created tunnel {} (audit: {})",
+        created.tunnel_id, created.audit_id
+    ));
+    let html = format!(
+        "<pre class=\"mono\" id=\"created-tunnel-out\" style=\"background:var(--surface-2);padding:10px;border-radius:6px;white-space:pre-wrap;\">{}</pre><hx-partial hx-target=\"#toast-slot\" hx-swap=\"innerHTML\">{toast}</hx-partial>",
+        crate::ui::escape_html(&out)
+    );
+    (
+        [("HX-Trigger", "refreshControl")],
+        axum::response::Html(html),
+    )
+        .into_response()
+}
+
+async fn ui_drain_tunnel_action(
+    Extension(state): Extension<Arc<AdminState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !state.registry.drain_tunnel(&id) {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::response::Html(crate::ui::render_toast_html(&format!(
+                "Tunnel {id} not found"
+            ))),
+        )
+            .into_response();
+    }
+    let entry = state.audit_log.record(
+        &actor,
+        "tunnel.drain",
+        &id,
+        Some("marked draining via admin UI".to_string()),
+    );
+    let toast =
+        crate::ui::render_toast_html(&format!("Draining tunnel {id} (audit: {})", entry.id));
+    (
+        [("HX-Trigger", "refreshControl")],
+        axum::response::Html(toast),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct UiHostnameMappingForm {
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    tunnel_id: String,
+}
+
+async fn ui_hostname_mapping_action(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    Form(form): Form<UiHostnameMappingForm>,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let host = form.host.trim();
+    let tid_str = form.tunnel_id.trim();
+    let mut applied = 0usize;
+    if let Some(es) = &state.edge_state {
+        if !host.is_empty() && tid_str.len() == 32 {
+            let mut out = [0u8; 16];
+            let mut ok = true;
+            for i in 0..16 {
+                if let Ok(b) = u8::from_str_radix(&tid_str[i * 2..i * 2 + 2], 16) {
+                    out[i] = b;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                es.hostname_to_tunnel.insert(host.to_string(), out);
+                applied = 1;
+            }
+        }
+    }
+    let entry = state.audit_log.record(
+        &actor,
+        "routing.mapping",
+        host,
+        Some(format!("tunnel_id={tid_str}, applied={applied}")),
+    );
+    let msg = format!(
+        "Saved mapping for {host} ({applied} applied, audit: {})",
+        entry.id
+    );
+    (
+        [("HX-Trigger", "refreshControl")],
+        axum::response::Html(crate::ui::render_toast_html(&msg)),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct CreateTunnelRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+}
+
+async fn create_tunnel_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    body: axum::body::Bytes,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let req: CreateTunnelRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CreateTunnelRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid JSON body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let created = provision_tunnel(&state, &actor, req);
+    Json(json!({
+        "tunnel_id": created.tunnel_id,
+        "name": created.name,
+        "tenant": created.tenant,
+        "origin_token": created.origin_token,
+        "cli_command": created.cli_command,
+        "audit_id": created.audit_id,
+    }))
+    .into_response()
+}
 
 async fn ping(
     Extension(state): Extension<Arc<AdminState>>,
@@ -1643,6 +2141,8 @@ mod tests {
             )),
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
+            edge_addr: None,
+            listen_addr: None,
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1721,6 +2221,8 @@ mod tests {
             )),
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
+            edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1773,6 +2275,8 @@ mod tests {
             )),
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
+            edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1839,6 +2343,8 @@ mod tests {
             )),
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
+            edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1876,6 +2382,8 @@ mod tests {
             )),
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
+            edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2011,6 +2519,8 @@ mod tests {
             )),
             audit_log: Arc::new(AuditLog::default()),
             edge_state: Some(edge_state.clone()),
+            edge_addr: None,
+            listen_addr: None,
         });
 
         assert!(diagnostic_bundle_build(&state).get("status").is_some());
@@ -2096,6 +2606,8 @@ mod tests {
         let cfg = AdminConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             admin_token: Some("tok".into()),
+            edge_addr: None,
+            admin_public_addr: None,
         };
         let t2 = token.clone();
         tokio::spawn(async move {
@@ -2104,5 +2616,303 @@ mod tests {
         });
         let res = serve_admin_with_shutdown(cfg, Registry::new(), token).await;
         assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn create_tunnel_handler_handles_empty_body_and_persists_to_registry() {
+        let registry = Registry::default();
+        let edge_state = Arc::new(ControlState::default());
+        let state = Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: Some(edge_state.clone()),
+            edge_addr: Some("edge.example.com:4433".into()),
+            listen_addr: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // Empty body should fall back to defaults and register in Registry
+        let resp = send_http(
+            addr,
+            "POST /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(resp.contains("ot_orig_"), "resp={resp}");
+        assert!(resp.contains("--edge edge.example.com:4433"), "resp={resp}");
+        let provisioned = registry.provisioned_tunnels();
+        assert_eq!(provisioned.len(), 1);
+        assert_eq!(provisioned[0].name, "origin-tunnel");
+        assert_eq!(provisioned[0].tenant, "dev");
+        assert!(!provisioned[0].token_sha256.is_empty());
+        assert_eq!(edge_state.connection_tenants.len(), 1);
+        assert!(crate::ui::render_tunnels_rows(&state).contains(&provisioned[0].tunnel_id));
+
+        // Draining a provisioned-but-pending tunnel via UI action succeeds and records audit
+        let drain_resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/tunnels/{}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                provisioned[0].tunnel_id
+            ),
+        )
+        .await;
+        assert!(
+            drain_resp.starts_with("HTTP/1.1 200"),
+            "drain_resp={drain_resp}"
+        );
+        assert!(registry.is_tunnel_draining(&provisioned[0].tunnel_id));
+        assert!(state
+            .audit_log
+            .list(Some(10))
+            .iter()
+            .any(|e| e.action == "tunnel.drain" && e.target == provisioned[0].tunnel_id));
+        assert!(crate::ui::render_tunnels_rows(&state).contains("Draining"));
+
+        // Invalid non-empty JSON returns 400
+        let bad = "{not-json";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad.len(),
+                bad
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "resp={resp}");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
+        let registry = Registry::default();
+        let edge_state = Arc::new(ControlState::default());
+        let state = Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: Some(edge_state.clone()),
+            edge_addr: Some("  ".into()),
+            listen_addr: Some("10.0.0.10:20242".into()),
+        });
+        assert_eq!(state.resolved_edge_addr(), "127.0.0.1:4433");
+        assert_eq!(
+            advertised_bind_addr("0.0.0.0:20242".parse().unwrap()),
+            "127.0.0.1:20242"
+        );
+        assert_eq!(
+            advertised_bind_addr("[::]:8443".parse().unwrap()),
+            "[::1]:8443"
+        );
+        assert_eq!(
+            advertised_bind_addr("10.0.1.5:20242".parse().unwrap()),
+            "10.0.1.5:20242"
+        );
+        assert_eq!(
+            resolve_advertised_admin_addr(
+                Some("control.acme.internal:8443"),
+                "0.0.0.0:20242".parse().unwrap(),
+            ),
+            "control.acme.internal:8443"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_admin_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // UI shell routes render configured listen_addr and ignore spoofed Host headers
+        for path in ["/", "/ui"] {
+            let resp = send_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
+            assert!(resp.contains("Opentun Control"));
+            assert!(resp.contains("10.0.0.10:20242"), "{resp}");
+            assert!(!resp.contains("evil.example"), "{resp}");
+        }
+
+        // UI partials require auth and succeed with bearer token
+        for path in [
+            "/ui/partials/overview",
+            "/ui/partials/tunnels",
+            "/ui/partials/tenants",
+            "/ui/partials/audit",
+            "/ui/partials/diagnostics",
+        ] {
+            let unauth = send_http(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(unauth.starts_with("HTTP/1.1 401"), "{path}: {unauth}");
+
+            let auth = send_http(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(auth.starts_with("HTTP/1.1 200"), "{path}: {auth}");
+        }
+
+        // UI cordon action (unauth -> 401, cordon -> 200, uncordon -> 200)
+        let unauth_cordon = send_http(
+            addr,
+            "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\nConnection: close\r\n\r\ncordoned=true",
+        )
+        .await;
+        assert!(unauth_cordon.starts_with("HTTP/1.1 401"), "{unauth_cordon}");
+
+        let cordon_body = "cordoned=true&reason=maintenance";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cordon_body}",
+                cordon_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(registry.is_cordoned());
+
+        let uncordon_body = "cordoned=false";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{uncordon_body}",
+                uncordon_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(!registry.is_cordoned());
+
+        // UI create tunnel action (unauth -> 401, auth -> 200)
+        let unauth_tun = send_http(
+            addr,
+            "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\nConnection: close\r\n\r\nname=web",
+        )
+        .await;
+        assert!(unauth_tun.starts_with("HTTP/1.1 401"), "{unauth_tun}");
+
+        let tun_body = "name=web&tenant=acme";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tun_body}",
+                tun_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("ot_orig_"), "{resp}");
+        let tid_hex = registry.provisioned_tunnels()[0].tunnel_id.clone();
+
+        // UI drain action (unauth -> 401, missing -> 404, valid -> 200)
+        let unauth_drain = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(unauth_drain.starts_with("HTTP/1.1 401"), "{unauth_drain}");
+
+        let missing_drain = send_http(
+            addr,
+            "POST /ui/actions/tunnels/00000000000000000000000000000000/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(missing_drain.starts_with("HTTP/1.1 404"), "{missing_drain}");
+
+        let valid_drain = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(valid_drain.starts_with("HTTP/1.1 200"), "{valid_drain}");
+        assert!(valid_drain.contains("Draining tunnel"), "{valid_drain}");
+        assert!(registry.is_tunnel_draining(&tid_hex));
+        assert!(state
+            .audit_log
+            .list(Some(10))
+            .iter()
+            .any(|e| e.action == "tunnel.drain" && e.target == tid_hex));
+
+        // UI hostname mapping action (unauth -> 401, valid -> 200 + applied=1, invalid hex -> 200 + applied=0)
+        let map_body = format!("host=app.acme.internal&tunnel_id={tid_hex}");
+        let unauth_map = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+                map_body.len()
+            ),
+        )
+        .await;
+        assert!(unauth_map.starts_with("HTTP/1.1 401"), "{unauth_map}");
+
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+                map_body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("1 applied"), "{resp}");
+        assert!(edge_state
+            .hostname_to_tunnel
+            .contains_key("app.acme.internal"));
+
+        let bad_map = "host=bad.acme.internal&tunnel_id=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_map}",
+                bad_map.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("0 applied"), "{resp}");
+
+        srv.abort();
     }
 }

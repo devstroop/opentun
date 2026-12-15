@@ -383,6 +383,31 @@ async fn handle_request_inner(
         return Ok(resp);
     }
 
+    // Authorized-app launcher page.
+    if path == "/_edge/apps" || path == "/auth/apps" {
+        return Ok(handle_app_launcher(&state, jwt_claims.as_ref()));
+    }
+
+    // Ephemeral quick-preview interstitial warning for unverified preview hosts.
+    if is_ephemeral_preview_host(&host)
+        && req.method() == hyper::Method::GET
+        && crate::ui::wants_html(&req_headers)
+        && !has_preview_ack(&req_headers, &query)
+    {
+        let proceed_url = if query.is_empty() {
+            format!("{path}?opentun_preview_ack=1")
+        } else {
+            format!("{path}?{query}&opentun_preview_ack=1")
+        };
+        let pop = state.mesh.local_id();
+        let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
+        return Ok(crate::ui::errors::quick_preview_warning_response(
+            &host,
+            &proceed_url,
+            pop_str,
+        ));
+    }
+
     // Policy hooks.
     {
         let headers: Vec<(String, String)> = req
@@ -1404,7 +1429,11 @@ async fn handle_oidc_callback(
         cookie_name, cookie_val, max_age
     );
 
-    let redirect = safe_redirect(&auth_req.redirect.unwrap_or_else(|| "/".into()));
+    let redirect = match auth_req.redirect.as_deref() {
+        None | Some("/") if !state.hostname_to_tunnel.is_empty() => "/_edge/apps".to_string(),
+        Some(r) => safe_redirect(r),
+        None => "/".to_string(),
+    };
     let mut resp = Response::new(
         http_body_util::Full::new(bytes::Bytes::from(""))
             .map_err(|never| match never {})
@@ -1550,6 +1579,88 @@ async fn send_proto<T: serde::Serialize>(
     }
     Ok(())
 }
+fn is_ephemeral_preview_host(host: &str) -> bool {
+    let h = opentun_core::strip_port(host.trim())
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if h.ends_with(".tryopentun.dev")
+        || h.ends_with(".quick.opentun.dev")
+        || h.ends_with(".preview.opentun.dev")
+        || h.ends_with(".try.opentun.dev")
+    {
+        return true;
+    }
+    if let Some((first_label, rest)) = h.split_once('.') {
+        if first_label.len() == 32 && first_label.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let first_rest_label = rest.split('.').next().unwrap_or("");
+            if rest == "opentun.dev"
+                || matches!(first_rest_label, "preview" | "quick" | "try" | "tryopentun")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_preview_ack(req_headers: &HeaderMap, query: &str) -> bool {
+    if query.split('&').any(|p| p == "opentun_preview_ack=1") {
+        return true;
+    }
+    req_headers
+        .get_all(hyper::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|c| c.split(';').any(|kv| kv.trim() == "opentun_preview_ack=1"))
+}
+
+fn handle_app_launcher(
+    state: &EdgeState,
+    claims: Option<&opentun_core::jwt::JwtClaims>,
+) -> Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>> {
+    let user_email = claims
+        .and_then(|c| {
+            opentun_control::policy::RbacRule::claim_strings(c, "email")
+                .into_iter()
+                .next()
+                .or_else(|| c.sub.clone())
+        })
+        .unwrap_or_default();
+    let mut rules = Vec::new();
+    if let Ok(g) = state.rbac_rules.lock() {
+        rules.extend(g.clone());
+    }
+    if let Ok(g) = state.resource_policies.lock() {
+        rules.extend(g.clone());
+    }
+    let mut hostnames: Vec<String> = state
+        .hostname_to_tunnel
+        .iter()
+        .map(|e| e.key().clone())
+        .filter(|h| {
+            let mut matching = rules.iter().filter(|r| r.matches(h, "/")).peekable();
+            matching.peek().is_some() && matching.all(|r| r.evaluate(claims).allow)
+        })
+        .collect();
+    hostnames.sort();
+    hostnames.dedup();
+    let launch_urls: Vec<String> = hostnames.iter().map(|h| format!("https://{h}/")).collect();
+    let apps: Vec<crate::ui::auth::AuthorizedApp<'_>> = hostnames
+        .iter()
+        .zip(launch_urls.iter())
+        .map(|(h, url)| crate::ui::auth::AuthorizedApp {
+            name: h.as_str(),
+            hostname: h.as_str(),
+            kind: "HTTP",
+            description: "Published tunnel application",
+            launch_url: url.as_str(),
+        })
+        .collect();
+    let pop = state.mesh.local_id();
+    let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
+    crate::ui::auth::app_launcher_response(&user_email, &apps, "/auth/logout", pop_str)
+}
+
 fn error_response_for_req(
     state: &EdgeState,
     req_headers: &HeaderMap,
@@ -1711,5 +1822,28 @@ mod tests {
         assert_eq!(s, "YWJj");
         let h = base64_url_sha256("abc");
         assert!(!h.is_empty());
+    }
+
+    #[test]
+    fn ephemeral_preview_host_normalizes_port_and_avoids_false_positives() {
+        assert!(is_ephemeral_preview_host("demo.tryopentun.dev"));
+        assert!(is_ephemeral_preview_host("demo.tryopentun.dev:8443"));
+        assert!(is_ephemeral_preview_host("DEMO.QUICK.OPENTUN.DEV:443."));
+        assert!(is_ephemeral_preview_host("foo.preview.opentun.dev:8080"));
+        assert!(is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.opentun.dev:8443"
+        ));
+        assert!(is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.preview.acme.internal:8443"
+        ));
+
+        // 32-hex first labels on non-preview domains must not trigger preview warning
+        assert!(!is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.example.com"
+        ));
+        assert!(!is_ephemeral_preview_host(
+            "0123456789abcdef0123456789abcdef.api.acme.com:8443"
+        ));
+        assert!(!is_ephemeral_preview_host("app.example.com:8443"));
     }
 }

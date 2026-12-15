@@ -1,6 +1,11 @@
 use super::layout::{NodeHealth, NodeKind, TopologyNode, TOKENS_CSS};
+use super::{format_utc_timestamp, generate_ray_id, security_headers};
 use askama::Template;
-use http::StatusCode;
+use bytes::Bytes;
+use http::{HeaderValue, StatusCode};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use std::time::SystemTime;
 
 struct ErrorDescriptor {
     title: &'static str,
@@ -25,6 +30,17 @@ struct ErrorTemplate<'a> {
     pop: &'a str,
     timestamp_utc: &'a str,
     nodes: [TopologyNode<'a>; 3],
+}
+
+#[derive(Template)]
+#[template(path = "quick_preview.html")]
+struct QuickPreviewTemplate<'a> {
+    tokens_css: &'static str,
+    host: &'a str,
+    proceed_url: &'a str,
+    ray_id: &'a str,
+    pop: &'a str,
+    timestamp_utc: &'a str,
 }
 
 fn describe_error(status: StatusCode) -> ErrorDescriptor {
@@ -71,6 +87,15 @@ fn describe_error(status: StatusCode) -> ErrorDescriptor {
             what_to_do: "Reduce the request payload size and try again.",
             edge_health: NodeHealth::Warn,
             edge_state: "Rejected",
+            origin_health: NodeHealth::Unknown,
+            origin_state: "Unreached",
+        },
+        StatusCode::TOO_MANY_REQUESTS => ErrorDescriptor {
+            title: "Too many requests",
+            what_happened: "You have exceeded the allowed request rate for this edge endpoint.",
+            what_to_do: "Wait for the retry window to elapse before sending another request.",
+            edge_health: NodeHealth::Warn,
+            edge_state: "Rate limited",
             origin_health: NodeHealth::Unknown,
             origin_state: "Unreached",
         },
@@ -164,4 +189,54 @@ pub fn render_error_html(
     };
 
     tpl.render().unwrap_or_else(|_| status.to_string())
+}
+
+pub fn render_quick_preview_warning_html(
+    host: &str,
+    proceed_url: &str,
+    ray_id: &str,
+    pop: &str,
+    timestamp_utc: &str,
+) -> String {
+    let display_host = if host.is_empty() {
+        "preview tunnel"
+    } else {
+        host
+    };
+    let safe_proceed = if proceed_url.is_empty() {
+        "/"
+    } else {
+        proceed_url
+    };
+    let tpl = QuickPreviewTemplate {
+        tokens_css: TOKENS_CSS,
+        host: display_host,
+        proceed_url: safe_proceed,
+        ray_id,
+        pop,
+        timestamp_utc,
+    };
+    tpl.render()
+        .unwrap_or_else(|_| "Temporary Tunnel Preview".to_string())
+}
+
+pub fn quick_preview_warning_response(
+    host: &str,
+    proceed_url: &str,
+    pop: &str,
+) -> hyper::Response<BoxBody<Bytes, hyper::Error>> {
+    let ray_id = generate_ray_id();
+    let ts = format_utc_timestamp(SystemTime::now());
+    let html = render_quick_preview_warning_html(host, proceed_url, &ray_id, pop, &ts);
+    let body = Full::new(Bytes::from(html))
+        .map_err(|never| match never {})
+        .boxed();
+    let mut resp = hyper::Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    security_headers(&mut resp, &ray_id);
+    resp
 }

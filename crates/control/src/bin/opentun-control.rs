@@ -14,6 +14,10 @@ struct Args {
     admin_listen: String,
     #[arg(long, default_value = "", aliases = ["admin-token", "token", "admin_password", "password"])]
     admin_token: String,
+    #[arg(long, aliases = ["edge-address", "edge-endpoint", "public-edge-addr"])]
+    edge_addr: Option<String>,
+    #[arg(long, aliases = ["admin-advertised-addr", "public-admin-addr"])]
+    admin_public_addr: Option<String>,
 
     // mTLS control-sync listen (edges dial outbound to this)
     #[arg(long, aliases = ["sync-listen", "sync-listen-address", "sync-addr", "sync-address", "sync_listen_address", "mtls-listen", "mtls-listen-address", "control-sync-listen", "control_sync_listen", "mtls-sync-listen", "sync-mtls-listen", "control-sync-listen-address"])]
@@ -89,6 +93,8 @@ async fn main() -> anyhow::Result<()> {
         } else {
             Some(args.admin_token.clone())
         },
+        edge_addr: args.edge_addr.clone(),
+        admin_public_addr: args.admin_public_addr.clone(),
     };
 
     let admin_state = Arc::new(admin::AdminState {
@@ -102,6 +108,11 @@ async fn main() -> anyhow::Result<()> {
         )),
         audit_log: audit_log.clone(),
         edge_state: Some(edge_state.clone()),
+        edge_addr: admin_cfg.edge_addr.clone(),
+        listen_addr: Some(admin::resolve_advertised_admin_addr(
+            admin_cfg.admin_public_addr.as_deref(),
+            admin_addr,
+        )),
     });
 
     let router = admin::build_admin_router(admin_state.clone());

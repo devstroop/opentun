@@ -153,6 +153,9 @@ async fn serve_management_inner(
     });
 
     let mut router = Router::new()
+        .route("/", get(ui_handler))
+        .route("/ui", get(ui_handler))
+        .route("/ui/partials/health", get(ui_health_partial_handler))
         .route("/ping", get(ping).head(ping_head))
         .route("/health", get(origin_health))
         .route("/healthz", get(origin_health))
@@ -210,6 +213,30 @@ async fn serve_management_inner(
 }
 
 // ---- handlers ----
+
+/// Serves the browser UI shell. Intentionally reachable without a token so
+/// operators can enter a management token in the page; all data, metrics,
+/// logs, and partial endpoints remain gated by `authorized()`, and version
+/// metadata is withheld from the shell when unauthenticated.
+async fn ui_handler(
+    Extension(state): Extension<Arc<ManagementState>>,
+    headers: HeaderMap,
+    Query(q): Query<HostDetailsQuery>,
+) -> Response {
+    let is_auth = authorized(&state, &headers, &q.access_token, &q.token);
+    crate::ui::origin_ui_response(is_auth)
+}
+
+async fn ui_health_partial_handler(
+    Extension(state): Extension<Arc<ManagementState>>,
+    headers: HeaderMap,
+    Query(q): Query<HostDetailsQuery>,
+) -> Response {
+    if !authorized(&state, &headers, &q.access_token, &q.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    crate::ui::origin_health_partial_response(&state)
+}
 
 async fn origin_health(
     Extension(state): Extension<Arc<ManagementState>>,
@@ -1203,6 +1230,60 @@ mod tests {
         let mut hdrs2 = HeaderMap::new();
         hdrs2.insert("x-admin-token", "secret-tok".parse().unwrap());
         assert!(authorized(&st, &hdrs2, &None, &None));
+    }
+
+    #[tokio::test]
+    async fn ui_handlers_enforce_auth_and_render_health_partial() {
+        let mut st = (*make_state()).clone();
+        st.admin_token = Some("secret-tok".into());
+        st.loopback = false;
+        let state = Arc::new(st);
+
+        // Unauthenticated shell renders without package version, partial returns 401
+        let shell_unauth = ui_handler(
+            Extension(state.clone()),
+            HeaderMap::new(),
+            Query(HostDetailsQuery::default()),
+        )
+        .await;
+        assert_eq!(shell_unauth.status(), StatusCode::OK);
+        let shell_unauth_body = axum::body::to_bytes(shell_unauth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&shell_unauth_body).contains("auth-required"));
+
+        let partial_unauth = ui_health_partial_handler(
+            Extension(state.clone()),
+            HeaderMap::new(),
+            Query(HostDetailsQuery::default()),
+        )
+        .await;
+        assert_eq!(partial_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated shell renders version, partial returns 200 HTML
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("authorization", "Bearer secret-tok".parse().unwrap());
+
+        let shell_auth = ui_handler(
+            Extension(state.clone()),
+            hdrs.clone(),
+            Query(HostDetailsQuery::default()),
+        )
+        .await;
+        assert_eq!(shell_auth.status(), StatusCode::OK);
+        let shell_auth_body = axum::body::to_bytes(shell_auth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&shell_auth_body).contains(env!("CARGO_PKG_VERSION")));
+
+        let partial_auth =
+            ui_health_partial_handler(Extension(state), hdrs, Query(HostDetailsQuery::default()))
+                .await;
+        assert_eq!(partial_auth.status(), StatusCode::OK);
+        let partial_body = axum::body::to_bytes(partial_auth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&partial_body).contains("Published Ingress Routes"));
     }
 
     #[test]

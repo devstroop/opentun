@@ -168,7 +168,14 @@ function connectLogsWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(proto + '//' + location.host + '/logs' + authQuery());
   const st = document.getElementById('ws-status');
-  ws.onopen = () => { st.textContent = 'Live'; st.className = 'badge badge-ok'; };
+  ws.onopen = () => {
+    st.textContent = 'Live';
+    st.className = 'badge badge-ok';
+    if (pendingLogFilter) {
+      ws.send(JSON.stringify(pendingLogFilter));
+      pendingLogFilter = null;
+    }
+  };
   ws.onclose = () => { st.textContent = 'Closed'; st.className = 'badge badge-warn'; };
   ws.onmessage = (ev) => {
     const box = document.getElementById('log-box');
@@ -180,13 +187,19 @@ function connectLogsWs() {
     box.scrollTop = box.scrollHeight;
   };
 }
+let pendingLogFilter = null;
 function applyLogFilter() {
-  if (!ws || ws.readyState !== 1) { connectLogsWs(); return; }
   const payload = {
     level: document.getElementById('log-level').value,
     target: document.getElementById('log-target').value.trim(),
     search: document.getElementById('log-search').value.trim()
   };
+  if (!ws || ws.readyState !== 1) {
+    pendingLogFilter = payload;
+    connectLogsWs();
+    return;
+  }
+  pendingLogFilter = null;
   ws.send(JSON.stringify(payload));
 }
 async function downloadBundle() {
@@ -194,10 +207,12 @@ async function downloadBundle() {
   if (!r.ok) return;
   const data = await r.json();
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = url;
   a.download = 'opentun-origin-diagnostics.json';
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 </script>
 </body>

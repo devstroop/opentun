@@ -209,6 +209,55 @@ impl Registry {
         out
     }
 
+    pub fn has_provisioned_tunnel(&self, tunnel_id: [u8; 16]) -> bool {
+        let key = hex_encode(&tunnel_id);
+        let g = self
+            .provisioned_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.contains_key(&key)
+    }
+
+    pub fn verify_provisioned_token(
+        &self,
+        tunnel_id: [u8; 16],
+        tenant: &str,
+        secret: &[u8],
+    ) -> bool {
+        let key = hex_encode(&tunnel_id);
+        let entry = {
+            let g = self
+                .provisioned_tunnels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.get(&key).cloned()
+        };
+        let Some(p) = entry else {
+            return false;
+        };
+        let tenant = tenant.trim();
+        let provisioned_tenant = p.tenant.trim();
+        if provisioned_tenant.is_empty() || tenant.is_empty() || provisioned_tenant != tenant {
+            return false;
+        }
+        let Some(expected) = opentun_core::auth::hex_decode_32(&p.token_sha256) else {
+            return false;
+        };
+        opentun_core::auth::verify_secret(secret, &expected)
+    }
+
+    pub fn replace_provisioned_tunnels(&self, tunnels: Vec<ProvisionedTunnel>) {
+        let mut g = self
+            .provisioned_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.clear();
+        for mut t in tunnels {
+            t.tunnel_id = t.tunnel_id.trim().to_ascii_lowercase();
+            g.insert(t.tunnel_id.clone(), t);
+        }
+    }
+
     pub fn unregister_tunnel(&self, tunnel_id: [u8; 16]) {
         let key = hex_encode(&tunnel_id);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1081,7 +1130,7 @@ fn provision_tunnel(state: &AdminState, actor: &str, req: CreateTunnelRequest) -
     );
     let edge_addr = state.resolved_edge_addr();
     let cli_command = format!(
-        "opentun-origin --edge {edge_addr} --account-tag {tenant} --tunnel-secret {origin_token}"
+        "opentun-origin --edge {edge_addr} --tunnel-id {tunnel_id} --account-tag {tenant} --tunnel-secret {origin_token}"
     );
     CreatedTunnel {
         tunnel_id,
@@ -2656,12 +2705,54 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
         assert!(resp.contains("ot_orig_"), "resp={resp}");
         assert!(resp.contains("--edge edge.example.com:4433"), "resp={resp}");
+        assert!(resp.contains("--tunnel-id "), "resp={resp}");
         let provisioned = registry.provisioned_tunnels();
         assert_eq!(provisioned.len(), 1);
         assert_eq!(provisioned[0].name, "origin-tunnel");
         assert_eq!(provisioned[0].tenant, "dev");
         assert!(!provisioned[0].token_sha256.is_empty());
         assert_eq!(edge_state.connection_tenants.len(), 1);
+        assert!(resp.contains(&format!("--tunnel-id {}", provisioned[0].tunnel_id)));
+        let tid_bytes: [u8; 16] = (0..16)
+            .map(|i| u8::from_str_radix(&provisioned[0].tunnel_id[i * 2..i * 2 + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let token_start = resp.find("ot_orig_").unwrap();
+        let token_end = resp[token_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|rel| token_start + rel)
+            .unwrap_or(resp.len());
+        let raw_token = &resp[token_start..token_end];
+        assert!(registry.has_provisioned_tunnel(tid_bytes));
+        assert!(!registry.has_provisioned_tunnel([0xabu8; 16]));
+        assert!(!registry.verify_provisioned_token([0xabu8; 16], "dev", raw_token.as_bytes()));
+        assert!(registry.verify_provisioned_token(tid_bytes, "dev", raw_token.as_bytes()));
+        assert!(!registry.verify_provisioned_token(tid_bytes, "", raw_token.as_bytes()));
+        assert!(!registry.verify_provisioned_token(
+            tid_bytes,
+            "other-tenant",
+            raw_token.as_bytes()
+        ));
+        assert!(!registry.verify_provisioned_token(tid_bytes, "dev", b"wrong-secret"));
+        registry.replace_provisioned_tunnels(vec![
+            ProvisionedTunnel {
+                tunnel_id: format!("  {}  ", provisioned[0].tunnel_id.to_ascii_uppercase()),
+                name: "replaced".into(),
+                tenant: "dev".into(),
+                token_sha256: provisioned[0].token_sha256.clone(),
+                created_at_epoch_secs: 10,
+            },
+            ProvisionedTunnel {
+                tunnel_id: "ffffffffffffffffffffffffffffffff".into(),
+                name: "bad-hex".into(),
+                tenant: "dev".into(),
+                token_sha256: "not-valid-hex".into(),
+                created_at_epoch_secs: 11,
+            },
+        ]);
+        assert!(registry.verify_provisioned_token(tid_bytes, "dev", raw_token.as_bytes()));
+        assert!(!registry.verify_provisioned_token([0xffu8; 16], "dev", b"anything"));
         assert!(crate::ui::render_tunnels_rows(&state).contains(&provisioned[0].tunnel_id));
 
         // Draining a provisioned-but-pending tunnel via UI action succeeds and records audit

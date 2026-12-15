@@ -202,6 +202,7 @@ impl ControlSyncClient {
                 if let Err(e) = self.state.snapshot_guard.accept(version) {
                     warn!(%e, "unsigned control-sync snapshot rejected by version guard");
                 } else {
+                    self.state.sync_provisioned_from_snapshot(&snap);
                     self.state.snapshot.store(Arc::new(snap));
                 }
             } else {
@@ -308,5 +309,45 @@ mod tests {
         if let Some(v) = prev_unsigned {
             std::env::set_var("OPENTUN_ALLOW_UNSIGNED_SNAPSHOTS", v);
         }
+    }
+
+    #[tokio::test]
+    async fn unsigned_run_once_syncs_provisioned_tunnels_into_admin_registry() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tid = [0x55u8; 16];
+        let payload_reg = opentun_control::admin::Registry::new();
+        payload_reg.register_provisioned_tunnel(
+            tid,
+            "unsigned-sync".into(),
+            "acme".into(),
+            "ot_orig_unsigned",
+        );
+        let data = serde_json::to_vec(&payload_reg.provisioned_tunnels()).unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let snap = EdgeSnapshot {
+                    version: 1,
+                    snapshot_version: 1,
+                    compiled_policy: opentun_proto::CompiledPolicy {
+                        data,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let bytes = opentun_proto::encode(&snap).unwrap();
+                let _ = sock.write_all(&(bytes.len() as u32).to_be_bytes()).await;
+                let _ = sock.write_all(&bytes).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let st = Arc::new(crate::registry::EdgeState::default());
+        let client = ControlSyncClient::new(addr.to_string(), st.clone()).with_unsigned(true);
+        client.run_once().await.unwrap();
+        let _ = srv.await;
+        assert!(st
+            .admin_registry
+            .verify_provisioned_token(tid, "acme", b"ot_orig_unsigned"));
     }
 }

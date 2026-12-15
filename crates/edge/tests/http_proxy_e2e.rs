@@ -4,7 +4,7 @@ use opentun_core::tls::dev_client_config;
 use opentun_edge::registry::EdgeState;
 use opentun_edge::server::{run_edge, EdgeConfig};
 use opentun_origin::ingress::{IngressRule, IngressTable};
-use opentun_origin::{run_origin, SharedIngress};
+use opentun_origin::{run_origin_with_secret, SharedIngress};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,6 +50,12 @@ async fn http_get_end_to_end() {
     let tunnel_id = [1u8; 16];
     let state = Arc::new(EdgeState::new());
     state.claim_hostname("dev", "example.com", tunnel_id);
+    state.admin_registry.register_provisioned_tunnel(
+        tunnel_id,
+        "http-proxy-e2e".into(),
+        "dev".into(),
+        "test-secret",
+    );
 
     let edge_cfg = EdgeConfig {
         quic_listen: quic_addr,
@@ -97,7 +103,13 @@ async fn http_get_end_to_end() {
         ..Default::default()
     };
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));
-    tokio::spawn(run_origin(quic_addr, tunnel_id, shared, "dev".into()));
+    tokio::spawn(run_origin_with_secret(
+        quic_addr,
+        tunnel_id,
+        shared,
+        "dev".into(),
+        Some(b"test-secret".to_vec()),
+    ));
 
     // client with bounded retries until the origin has registered.
     let connector = tokio_rustls::TlsConnector::from(dev_client_config());

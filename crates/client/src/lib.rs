@@ -579,6 +579,26 @@ pub fn spawn_cli_ui_server(
     }))
 }
 
+fn build_cli_ui_state(
+    edge: std::net::SocketAddr,
+    allowed: &[String],
+    dev_mode: bool,
+    service_token: &str,
+    shutdown: opentun_core::CancellationToken,
+) -> std::sync::Arc<std::sync::Mutex<ui::ClientUiState>> {
+    std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState {
+        edge_addr: edge.to_string(),
+        allowed_targets: allowed.to_vec(),
+        dev_mode,
+        runtime: ui::ClientRuntime {
+            service_token: service_token.to_string(),
+            shutdown,
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+}
+
 async fn run_tcp_with_allowed_and_ui<L: ToString>(
     edge: std::net::SocketAddr,
     listen: L,
@@ -605,17 +625,7 @@ async fn run_tcp_with_allowed_and_ui<L: ToString>(
     enforce_target_acl(&target, &allowed)?;
 
     let shutdown = opentun_core::shutdown::signal_token();
-    let ui_state = std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState {
-        edge_addr: edge.to_string(),
-        allowed_targets: allowed.clone(),
-        dev_mode,
-        runtime: ui::ClientRuntime {
-            service_token: service_token.clone(),
-            shutdown: shutdown.clone(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }));
+    let ui_state = build_cli_ui_state(edge, &allowed, dev_mode, &service_token, shutdown.clone());
     let ui_handle = ui_listen
         .as_deref()
         .and_then(|addr| spawn_cli_ui_server(addr, ui_state.clone(), shutdown.clone()));

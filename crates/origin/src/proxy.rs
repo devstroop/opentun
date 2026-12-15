@@ -2572,17 +2572,23 @@ mod tests {
         assert_eq!(head_env.kind, MessageKind::HttpResponseHead);
         let head: HttpResponseHead = opentun_proto::decode(&head_env.payload).unwrap();
         let mut body = Vec::new();
-        while let Some(Ok(b)) = framed.next().await {
+        let mut saw_end = false;
+        while let Some(frame) = framed.next().await {
+            let b = frame.expect("response frame error before BodyEnd");
             let env: Envelope = opentun_proto::decode(&b).unwrap();
             match env.kind {
                 MessageKind::BodyChunk => {
                     let c: BodyChunk = opentun_proto::decode(&env.payload).unwrap();
                     body.extend(c.bytes);
                 }
-                MessageKind::BodyEnd => break,
+                MessageKind::BodyEnd => {
+                    saw_end = true;
+                    break;
+                }
                 _ => {}
             }
         }
+        assert!(saw_end, "response stream ended before BodyEnd");
         (head, body)
     }
 

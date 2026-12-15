@@ -22,11 +22,10 @@ tokio::task_local! {
 /// refers to a network endpoint. Returns `None` for built-in/unix targets.
 fn service_url_target(service_url: &str) -> Option<String> {
     let url = url::Url::parse(service_url).ok()?;
-    let host = url.host_str()?;
-    let host = if matches!(url.host(), Some(url::Host::Ipv6(_))) {
-        format!("[{}]", host)
-    } else {
-        host.to_string()
+    let host = match url.host()? {
+        url::Host::Domain(s) => s.to_string(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{}]", ip),
     };
     let port = url.port_or_known_default()?;
     Some(format!("{}:{}", host, port))

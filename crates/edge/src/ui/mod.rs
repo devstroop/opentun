@@ -293,6 +293,7 @@ mod tests {
             (StatusCode::UNAUTHORIZED, "Authentication required"),
             (StatusCode::FORBIDDEN, "Access denied"),
             (StatusCode::BAD_REQUEST, "Bad request"),
+            (StatusCode::TOO_MANY_REQUESTS, "Too many requests"),
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         ] {
             let html = errors::render_error_html(

@@ -90,6 +90,15 @@ fn describe_error(status: StatusCode) -> ErrorDescriptor {
             origin_health: NodeHealth::Unknown,
             origin_state: "Unreached",
         },
+        StatusCode::TOO_MANY_REQUESTS => ErrorDescriptor {
+            title: "Too many requests",
+            what_happened: "You have exceeded the allowed request rate for this edge endpoint.",
+            what_to_do: "Wait for the retry window to elapse before sending another request.",
+            edge_health: NodeHealth::Warn,
+            edge_state: "Rate limited",
+            origin_health: NodeHealth::Unknown,
+            origin_state: "Unreached",
+        },
         StatusCode::UNAUTHORIZED => ErrorDescriptor {
             title: "Authentication required",
             what_happened: "Valid authentication credentials are required to access this resource.",

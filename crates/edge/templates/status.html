@@ -35,11 +35,11 @@
 <dt>Healthy Mesh Peers</dt>
 <dd>{{ healthy_peers }}</dd>
 </dl>
+</div>
+</section>
 <div class="ot-actions" style="margin-top: 20px;">
 <button class="ot-btn ot-btn--primary" type="button" hx-get="/_edge/status" hx-select="#edge-status-live" hx-target="#edge-status-live" hx-swap="outerHTML">Refresh Status</button>
 <a class="ot-btn" href="/cdn-cgi/trace">View /cdn-cgi/trace</a>
 </div>
-</div>
-</section>
 </div>
 {% endblock %}

@@ -1266,11 +1266,15 @@ async fn handle_oidc_callback(
             return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
         }
     };
+    if !token_resp.status().is_success() {
+        tracing::warn!(status = %token_resp.status(), "oidc token endpoint returned error status");
+        return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
+    }
     let token_json: serde_json::Value = match token_resp.json().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(%e, "oidc token response json parse failed");
-            return error_response_for_req(state, req_headers, StatusCode::BAD_REQUEST, host);
+            return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
         }
     };
 

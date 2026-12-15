@@ -52,6 +52,9 @@ input,select{border:1px solid var(--border);border-radius:6px;padding:7px 10px;f
       <span class="badge badge-ok" id="transport-badge">{{ transport_label }}</span>
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
+      {% if let Some(user) = authenticated_user %}
+      <span class="badge badge-ok" id="user-badge">{{ user }}</span>
+      {% endif %}
       <span class="mono" id="edge-label">{{ edge_addr }}</span>
       <button class="btn btn-primary" type="button" onclick="showTab('service')">+ Connect Service</button>
     </div>
@@ -62,9 +65,11 @@ input,select{border:1px solid var(--border);border-radius:6px;padding:7px 10px;f
     <div>
       <strong>First-Run SSO Onboarding</strong>
       <div style="color:var(--ink-2);font-size:13px;">Sign in via OIDC + PKCE to fetch your organization&rsquo;s Target ACL and Private Network profile.</div>
+      <div id="sso-status" style="margin-top:6px;font-size:12px;"></div>
     </div>
     <div style="display:flex;gap:8px;">
-      <button class="btn btn-primary" type="button" hx-post="/ui/actions/onboarding/dismiss" hx-target="#onboarding-popover" hx-swap="delete">Sign in with SSO</button>
+      <button class="btn btn-primary" type="button" hx-post="/ui/actions/sso/login" hx-target="#sso-status" hx-swap="innerHTML">Sign in with SSO</button>
+      <button class="btn" type="button" hx-post="/ui/actions/onboarding/dismiss" hx-target="#onboarding-popover" hx-swap="delete">Dismiss</button>
     </div>
   </div>
   {% endif %}

@@ -193,7 +193,7 @@ mod tests {
         );
 
         assert!(!html.contains("<script>"));
-        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;.acme.local"));
+        assert!(html.contains("&#60;script&#62;alert(1)&#60;/script&#62;.acme.local"));
 
         for forbidden in [
             "is_cordoned",
@@ -236,7 +236,7 @@ mod tests {
             "2026-12-15 00:00:00 UTC",
         );
         assert!(!html.contains("<img "));
-        assert!(html.contains("&lt;img onerror=alert(1)&gt;.acme.local"));
+        assert!(html.contains("&#60;img onerror=alert(1)&#62;.acme.local"));
         assert!(html.contains("Sign in with SSO"));
         assert!(html.contains("idp.acme.local"));
 

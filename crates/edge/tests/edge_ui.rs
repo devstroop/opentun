@@ -326,4 +326,62 @@ async fn eyeball_error_paths_and_auth_enforcement() {
     .await;
     assert!(head.starts_with("HTTP/1.1 403"), "head: {head}");
     assert!(body.contains("Access denied"));
+    state.rbac_rules.lock().unwrap().clear();
+
+    // 8. Draining tunnel -> 503 Service Unavailable
+    let draining_tid = [0x11u8; 16];
+    state
+        .registry
+        .register(opentun_edge::registry::ActiveConn::new(draining_tid, 0));
+    state.drain_tunnel(draining_tid);
+    state
+        .hostname_to_tunnel
+        .insert("status.example.com".into(), draining_tid);
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: status.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 503"), "head: {head}");
+    assert!(body.contains("Service unavailable"));
+
+    // 9. Registered host with no active transport -> 502 Bad Gateway
+    state
+        .hostname_to_tunnel
+        .insert("unknown.example.com".into(), [0x22u8; 16]);
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: unknown.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 502"), "head: {head}");
+    assert!(body.contains("Error 502"));
+
+    // 10. Expired OIDC state -> 400 Bad Request
+    state.oidc_auth_states.lock().unwrap().insert(
+        "expired".into(),
+        opentun_control::policy::OidcAuthRequest {
+            state: "expired".into(),
+            nonce: "n2".into(),
+            code_verifier: "v2".into(),
+            redirect: None,
+            created_at: Some(1),
+        },
+    );
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET /auth/callback?code=abc&state=expired HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 400"), "head: {head}");
+
+    // 11. OIDC start=1 without discovery/issuer -> 502 Bad Gateway
+    *state.oidc_config.lock().unwrap() = Some(OidcConfig::default());
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET /auth/login?start=1 HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 502"), "head: {head}");
+    assert!(body.contains("Error 502"));
 }

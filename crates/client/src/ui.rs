@@ -2292,4 +2292,214 @@ mod tests {
         shutdown.cancel();
         let _ = srv.await;
     }
+
+    #[tokio::test]
+    async fn client_ui_parser_edge_cases_sso_errors_and_env_policy() {
+        // Test env JWT policy loader cleanly (restore previous env vars afterwards).
+        let keys = [
+            "OPENTUN_SSO_JWT_SECRET",
+            "OPENTUN_SSO_JWT_ISSUER",
+            "OPENTUN_SSO_JWT_AUDIENCE",
+            "OPENTUN_SSO_JWT_ALGORITHMS",
+            "OPENTUN_SSO_URL",
+            "OPENTUN_SSO_TOKEN_URL",
+            "OPENTUN_SSO_CLIENT_ID",
+            "OPENTUN_SSO_REDIRECT_URI",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        std::env::set_var("OPENTUN_SSO_JWT_SECRET", "env-secret");
+        std::env::set_var("OPENTUN_SSO_JWT_ISSUER", "https://issuer.test");
+        std::env::set_var("OPENTUN_SSO_JWT_AUDIENCE", "aud-test");
+        std::env::set_var("OPENTUN_SSO_JWT_ALGORITHMS", "HS256, HS384");
+        std::env::set_var("OPENTUN_SSO_URL", "https://idp.test/oauth2/authorize");
+        std::env::set_var("OPENTUN_SSO_CLIENT_ID", "cli-123");
+        std::env::set_var(
+            "OPENTUN_SSO_REDIRECT_URI",
+            "http://127.0.0.1:20243/ui/auth/callback",
+        );
+        let env_state = ClientUiState::default();
+        assert!(env_state.sso_jwt_policy.is_some());
+        assert_eq!(
+            env_state.effective_sso_token_url().as_deref(),
+            Some("https://idp.test/oauth2/token")
+        );
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+
+        // Non-/authorize login URL without explicit token URL -> None; start_sso_login eviction > 64 states.
+        let mut sso_state = ClientUiState {
+            sso_login_url: Some("https://idp.test/login".into()),
+            sso_client_id: Some("cid".into()),
+            sso_redirect_uri: Some("http://localhost/cb".into()),
+            ..Default::default()
+        };
+        assert!(sso_state.effective_sso_token_url().is_none());
+        for _ in 0..=MAX_PENDING_SSO_STATES + 2 {
+            assert!(sso_state.start_sso_login().is_some());
+        }
+        assert!(sso_state.pending_sso_states.len() <= MAX_PENDING_SSO_STATES);
+        assert!(sso_state.take_pending_sso_state("missing").is_none());
+
+        // Debug fmt + parse_cidr fallback + json_string_vec comma-string + activate_service_listener guard paths
+        assert!(format!("{:?}", ClientRuntime::default()).contains("ClientRuntime"));
+        assert_eq!(
+            parse_cidr_or_default("invalid-cidr"),
+            (
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                24
+            )
+        );
+        assert_eq!(
+            json_string_vec(Some(&serde_json::json!("a.internal:80, b.internal:443"))),
+            vec!["a.internal:80".to_string(), "b.internal:443".to_string()]
+        );
+
+        let svc_state = Arc::new(Mutex::new(ClientUiState {
+            allowed_targets: vec!["ok.internal:80".to_string()],
+            ..Default::default()
+        }));
+        let denied = svc_state.lock().unwrap().connect_service(
+            "Denied",
+            "no.internal:80",
+            "127.0.0.1:0",
+            ServiceProtocol::Tcp,
+        );
+        assert!(activate_service_listener(&svc_state, &denied.id)
+            .await
+            .is_none());
+        let udp = svc_state.lock().unwrap().connect_service(
+            "Udp",
+            "ok.internal:80",
+            "127.0.0.1:0",
+            ServiceProtocol::Udp,
+        );
+        assert!(activate_service_listener(&svc_state, &udp.id)
+            .await
+            .is_none());
+        let no_conn = svc_state.lock().unwrap().connect_service(
+            "NoConn",
+            "ok.internal:80",
+            "127.0.0.1:0",
+            ServiceProtocol::Tcp,
+        );
+        assert!(activate_service_listener(&svc_state, &no_conn.id)
+            .await
+            .is_none());
+        assert!(activate_service_listener(&svc_state, "nonexistent")
+            .await
+            .is_none());
+
+        // HTTP parser error variants: chunked errors, invalid UTF-8, oversized Content-Length, partial body, malformed head
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let srv_state = Arc::new(Mutex::new(ClientUiState::default()));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let s2 = shutdown.clone();
+        let srv = tokio::spawn(async move { serve_client_ui(addr, srv_state, s2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let cases: &[(&[u8], &str)] = &[
+            (b"GET\r\n\r\n", "HTTP/1.1 400 Bad Request"),
+            (b"GET /", "HTTP/1.1 400 Bad Request"),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999999\r\n\r\n",
+                "HTTP/1.1 413 Payload Too Large",
+            ),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhi",
+                "HTTP/1.1 400 Bad Request",
+            ),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n\xff\xfe",
+                "HTTP/1.1 400 Bad Request",
+            ),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzzzz\r\n",
+                "HTTP/1.1 400 Bad Request",
+            ),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+                "HTTP/1.1 400 Bad Request",
+            ),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhixx",
+                "HTTP/1.1 400 Bad Request",
+            ),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nfffffff\r\n",
+                "HTTP/1.1 413 Payload Too Large",
+            ),
+            (
+                b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Tr: v\r\n",
+                "HTTP/1.1 400 Bad Request",
+            ),
+            (b"GET /unknown-route HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 404 Not Found"),
+        ];
+        for (req, want_prefix) in cases {
+            let resp = send_raw(addr, req).await;
+            assert!(
+                resp.starts_with(want_prefix),
+                "req={:?} resp={resp}",
+                String::from_utf8_lossy(req)
+            );
+        }
+
+        // exchange_sso_code error paths: IdP 500, bad JSON, missing id_token, bad signature, missing user
+        let idp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp_addr = idp.local_addr().unwrap();
+        let idp_srv = tokio::spawn(async move {
+            let responses = [
+                ("500 Internal Server Error", "{}"),
+                ("200 OK", "not-json"),
+                ("200 OK", r#"{"access_token_none":true}"#),
+                ("200 OK", r#"{"id_token":"not.a.jwt"}"#),
+                ("200 OK", r#"{"org":"OnlyOrg"}"#),
+            ];
+            for (status, body) in responses {
+                if let Ok((mut s, _)) = idp.accept().await {
+                    let _ = read_http_request(&mut s).await;
+                    let hdr =
+                        format_http_response_headers(status, "application/json", &[], body.len());
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(body.as_bytes()).await;
+                }
+            }
+        });
+        let err_state = Arc::new(Mutex::new(ClientUiState {
+            sso_login_url: Some(format!("http://{idp_addr}/oauth2/authorize")),
+            sso_token_url: Some(format!("http://{idp_addr}/oauth2/token")),
+            sso_client_id: Some("cid".into()),
+            sso_redirect_uri: Some("http://localhost/cb".into()),
+            sso_jwt_policy: Some(opentun_core::jwt::JwtPolicy::new(
+                opentun_core::jwt::JwtConfig::new().with_secret("sec"),
+            )),
+            ..Default::default()
+        }));
+        for _ in 0..4 {
+            let (st_tok, _) = err_state.lock().unwrap().start_sso_login().unwrap();
+            assert!(exchange_sso_code(&err_state, &st_tok, "code")
+                .await
+                .is_err());
+        }
+        {
+            let mut g = err_state.lock().unwrap();
+            g.sso_jwt_policy = None;
+            g.dev_mode = true;
+        }
+        let (st_tok, _) = err_state.lock().unwrap().start_sso_login().unwrap();
+        assert_eq!(
+            exchange_sso_code(&err_state, &st_tok, "code").await,
+            Err("SSO response did not include an authenticated user.")
+        );
+        let _ = idp_srv.await;
+
+        shutdown.cancel();
+        let _ = srv.await;
+    }
 }

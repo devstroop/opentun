@@ -306,6 +306,36 @@ mod tests {
             assert!(html.contains(expected_title), "missing title for {status}");
             assert!(html.contains("requested host"));
         }
+
+        let preview = errors::render_quick_preview_warning_html(
+            "<script>x</script>.try.opentun.dev",
+            "/?preview=1",
+            "a1b2c3d4e5f60718",
+            "iad",
+            "2026-12-15 00:00:00 UTC",
+        );
+        assert!(!preview.contains("<script>"));
+        assert!(preview.contains("Temporary Tunnel Preview"));
+        assert!(preview.contains("Trace ID:"));
+
+        let apps = [auth::AuthorizedApp {
+            name: "Grafana Internal",
+            hostname: "grafana.internal.acme",
+            kind: "HTTP",
+            description: "Metrics and dashboards",
+            launch_url: "/launch/grafana",
+        }];
+        let launcher = auth::render_app_launcher_html(
+            "alice@acme.local",
+            &apps,
+            "/auth/logout",
+            "a1b2c3d4e5f60718",
+            "iad",
+            "2026-12-15 00:00:00 UTC",
+        );
+        assert!(launcher.contains("Authorized Applications"));
+        assert!(launcher.contains("Grafana Internal"));
+        assert!(launcher.contains("alice@acme.local"));
     }
 
     #[test]

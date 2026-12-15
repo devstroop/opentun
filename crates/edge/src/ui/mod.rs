@@ -39,13 +39,9 @@ pub fn wants_html(headers: &HeaderMap) -> bool {
             }
         }
         if media == "text/html" || media == "application/xhtml+xml" {
-            if q > html_q {
-                html_q = q;
-            }
+            html_q = html_q.max(q);
         } else if media == "application/json" || media == "text/plain" {
-            if q > non_html_q {
-                non_html_q = q;
-            }
+            non_html_q = non_html_q.max(q);
         }
     }
 

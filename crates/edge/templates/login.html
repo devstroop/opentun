@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Sign in | Opentun Access{% endblock %}
+{% block content %}
+<div class="ot-card--narrow">
+<header class="ot-header">
+<div class="ot-eyebrow">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+<span>Opentun Access</span>
+</div>
+<h1 class="ot-code">Sign in to continue</h1>
+<p class="ot-subtitle">Authenticate with your identity provider to access <code class="ot-host">{{ host }}</code></p>
+</header>
+<section class="ot-card">
+<dl class="ot-kv">
+<dt>Application</dt>
+<dd>{{ host }}</dd>
+<dt>Identity Provider</dt>
+<dd>{{ provider_label }}</dd>
+<dt>Verification</dt>
+<dd>OIDC + PKCE (S256)</dd>
+</dl>
+</section>
+<div class="ot-actions">
+<a class="ot-btn ot-btn--primary" href="{{ sso_start_url }}">Sign in with SSO</a>
+<a class="ot-btn" href="/_edge/status">Edge Status</a>
+</div>
+<p class="ot-copy" style="margin-top: 20px;">If you do not have access, contact your organization administrator.</p>
+</div>
+{% endblock %}

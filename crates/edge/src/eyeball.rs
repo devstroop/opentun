@@ -76,37 +76,67 @@ async fn handle_request_inner(
     state: Arc<EdgeState>,
     mut req: Request<hyper::body::Incoming>,
 ) -> Result<Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>, hyper::Error> {
-    let _bp_guard =
-        opentun_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
-    if !_bp_guard.acquired() {
-        return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE));
-    }
-    let host_header = req
-        .headers()
+    let req_headers = req.headers().clone();
+    let host_header = req_headers
         .get(hyper::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
     let host = opentun_core::strip_port(&host_header).to_string();
-    if opentun_proto::validation::validate_hostname(&host).is_err() {
-        return Ok(error_response(StatusCode::BAD_REQUEST));
+
+    let _bp_guard =
+        opentun_core::backpressure::BackpressureGuard::new(state.stream_limiter.clone());
+    if !_bp_guard.acquired() {
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &host,
+        ));
     }
+    if opentun_proto::validation::validate_hostname(&host).is_err() {
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::BAD_REQUEST,
+            &host,
+        ));
+    }
+
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    if path == "/cdn-cgi/trace" {
+        let pop = state.mesh.local_id();
+        let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
+        return Ok(crate::ui::status::trace_response(&host, pop_str));
+    }
+    if path == "/_edge/status" {
+        return Ok(crate::ui::status::status_response(
+            &req_headers,
+            &state,
+            &host,
+        ));
+    }
+
     // Reject new work when the edge is cordoned.
     if state.is_cordoned() {
-        return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &host,
+        ));
     }
 
     // OIDC interactive login routes (Badger-style).
-    let path = req.uri().path().to_string();
-    let query = req.uri().query().unwrap_or("").to_string();
     if path == "/auth/login" || path == "/oauth2/login" || path == "/oidc/login" {
-        return Ok(handle_oidc_login(&state, &host, &query).await);
+        return Ok(handle_oidc_login(&state, &req_headers, &host, &query).await);
     }
     if path == "/auth/callback" || path == "/oauth2/callback" || path == "/oidc/callback" {
-        return Ok(handle_oidc_callback(&state, &host, &query).await);
+        return Ok(handle_oidc_callback(&state, &req_headers, &host, &query).await);
     }
     if path == "/auth/logout" || path == "/oauth2/logout" || path == "/oidc/logout" {
-        return Ok(handle_oidc_logout(&state));
+        return Ok(handle_oidc_logout(&state, &req_headers, &host));
     }
 
     // Zero Trust access token enforcement.
@@ -115,7 +145,12 @@ async fn handle_request_inner(
     let expected_access = match state.access_token_hash_str.lock() {
         Ok(g) => g.clone(),
         Err(_) => {
-            return Ok(error_response(StatusCode::UNAUTHORIZED));
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::UNAUTHORIZED,
+                &host,
+            ));
         }
     };
     if let Some(expected) = expected_access {
@@ -137,7 +172,14 @@ async fn handle_request_inner(
                 static VERIFY_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
                 let permit = match VERIFY_SEM.try_acquire() {
                     Ok(p) => p,
-                    Err(_) => return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE)),
+                    Err(_) => {
+                        return Ok(error_response_for_req(
+                            &state,
+                            &req_headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &host,
+                        ))
+                    }
                 };
                 let t = t.to_string();
                 let expected = expected.clone();
@@ -155,7 +197,12 @@ async fn handle_request_inner(
             None => false,
         };
         if !ok {
-            return Ok(error_response(StatusCode::UNAUTHORIZED));
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::UNAUTHORIZED,
+                &host,
+            ));
         }
     }
 
@@ -187,7 +234,12 @@ async fn handle_request_inner(
                                 &host,
                                 Some("invalid jwt".into()),
                             );
-                            return Ok(error_response(StatusCode::UNAUTHORIZED));
+                            return Ok(error_response_for_req(
+                                &state,
+                                &req_headers,
+                                StatusCode::UNAUTHORIZED,
+                                &host,
+                            ));
                         }
                     },
                     None => {
@@ -197,7 +249,12 @@ async fn handle_request_inner(
                             &host,
                             Some("missing bearer token".into()),
                         );
-                        return Ok(error_response(StatusCode::UNAUTHORIZED));
+                        return Ok(error_response_for_req(
+                            &state,
+                            &req_headers,
+                            StatusCode::UNAUTHORIZED,
+                            &host,
+                        ));
                     }
                 }
             }
@@ -210,7 +267,12 @@ async fn handle_request_inner(
                 &host,
                 Some("jwt policy lock poisoned".into()),
             );
-            return Ok(error_response(StatusCode::UNAUTHORIZED));
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::UNAUTHORIZED,
+                &host,
+            ));
         }
     }
 
@@ -228,7 +290,12 @@ async fn handle_request_inner(
                             &host,
                             Some("invalid jwt".into()),
                         );
-                        return Ok(error_response(StatusCode::UNAUTHORIZED));
+                        return Ok(error_response_for_req(
+                            &state,
+                            &req_headers,
+                            StatusCode::UNAUTHORIZED,
+                            &host,
+                        ));
                     }
                 },
                 None => {
@@ -238,7 +305,12 @@ async fn handle_request_inner(
                         &host,
                         Some("missing bearer token".into()),
                     );
-                    return Ok(error_response(StatusCode::UNAUTHORIZED));
+                    return Ok(error_response_for_req(
+                        &state,
+                        &req_headers,
+                        StatusCode::UNAUTHORIZED,
+                        &host,
+                    ));
                 }
             }
         }
@@ -276,7 +348,12 @@ async fn handle_request_inner(
                     state
                         .audit_log
                         .record("rbac", "deny", &host, d.reason.clone());
-                    return Ok(error_response(StatusCode::FORBIDDEN));
+                    return Ok(error_response_for_req(
+                        &state,
+                        &req_headers,
+                        StatusCode::FORBIDDEN,
+                        &host,
+                    ));
                 }
             }
         }
@@ -327,7 +404,12 @@ async fn handle_request_inner(
             state
                 .audit_log
                 .record("policy-engine", "deny", &host, decision.reason.clone());
-            return Ok(error_response(StatusCode::FORBIDDEN));
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::FORBIDDEN,
+                &host,
+            ));
         }
     }
 
@@ -341,7 +423,12 @@ async fn handle_request_inner(
         .count()
         > 1
     {
-        return Ok(error_response(StatusCode::BAD_REQUEST));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::BAD_REQUEST,
+            &host,
+        ));
     }
     // Reject comma-containing Content-Length values, which can split into
     // conflicting lengths.
@@ -351,7 +438,12 @@ async fn handle_request_inner(
         .iter()
         .any(|v| v.to_str().map(|s| s.contains(',')).unwrap_or(true))
     {
-        return Ok(error_response(StatusCode::BAD_REQUEST));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::BAD_REQUEST,
+            &host,
+        ));
     }
     // Reject duplicate Transfer-Encoding headers (request smuggling).
     if parts
@@ -361,7 +453,12 @@ async fn handle_request_inner(
         .count()
         > 1
     {
-        return Ok(error_response(StatusCode::BAD_REQUEST));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::BAD_REQUEST,
+            &host,
+        ));
     }
     // Reject comma-containing Transfer-Encoding values (smuggling).
     if parts
@@ -370,7 +467,12 @@ async fn handle_request_inner(
         .iter()
         .any(|v| v.to_str().map(|s| s.contains(',')).unwrap_or(true))
     {
-        return Ok(error_response(StatusCode::BAD_REQUEST));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::BAD_REQUEST,
+            &host,
+        ));
     }
     // Bound request body size to avoid unbounded buffering.
     const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
@@ -381,7 +483,12 @@ async fn handle_request_inner(
         .and_then(|s| s.trim().parse::<usize>().ok())
     {
         if cl > MAX_BODY_BYTES {
-            return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &host,
+            ));
         }
     }
     let collected =
@@ -389,15 +496,30 @@ async fn handle_request_inner(
             Ok(Ok(c)) => c.to_bytes(),
             Ok(Err(e)) => {
                 tracing::error!(%e, "collect request body");
-                return Ok(error_response(StatusCode::BAD_GATEWAY));
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::BAD_GATEWAY,
+                    &host,
+                ));
             }
             Err(_) => {
                 tracing::warn!("request body collection timeout");
-                return Ok(error_response(StatusCode::REQUEST_TIMEOUT));
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::REQUEST_TIMEOUT,
+                    &host,
+                ));
             }
         };
     if collected.len() > MAX_BODY_BYTES {
-        return Ok(error_response(StatusCode::PAYLOAD_TOO_LARGE));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &host,
+        ));
     }
     // Parse Content-Length strictly: a non-numeric or missing value means
     // "no body from Content-Length" (per HTTP spec, malformed values are
@@ -413,7 +535,12 @@ async fn handle_request_inner(
     // Reject ambiguous requests carrying both Content-Length and
     // Transfer-Encoding (request smuggling).
     if original_content_length.is_some() && transfer_encoding.is_some() {
-        return Ok(error_response(StatusCode::BAD_REQUEST));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::BAD_REQUEST,
+            &host,
+        ));
     }
     // HTTP/2 (or malformed HTTP/1.1) requests may carry a body without a
     // valid Content-Length. Synthesize one from the collected bytes so the
@@ -429,14 +556,33 @@ async fn handle_request_inner(
 
     let (tunnel_id, conn_opt) = match crate::router::resolve_transport_for_host(&state, &host) {
         Some((t, c)) => (t, c),
-        None => return Ok(error_response(StatusCode::NOT_FOUND)),
+        None => {
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::NOT_FOUND,
+                &host,
+            ))
+        }
     };
     if state.is_tunnel_draining_bytes(tunnel_id) {
-        return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &host,
+        ));
     }
     let conn = match conn_opt {
         Some(c) => c,
-        None => return Ok(error_response(StatusCode::BAD_GATEWAY)),
+        None => {
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::BAD_GATEWAY,
+                &host,
+            ))
+        }
     };
 
     let zero_copy = state
@@ -447,7 +593,14 @@ async fn handle_request_inner(
 
     let (stream, _) = match conn.open_bi().await {
         Ok(s) => s,
-        Err(_) => return Ok(error_response(StatusCode::BAD_GATEWAY)),
+        Err(_) => {
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::BAD_GATEWAY,
+                &host,
+            ))
+        }
     };
     let mut framed = Framed::new(stream, FrameCodec::new());
 
@@ -525,14 +678,24 @@ async fn handle_request_inner(
         .await
         .is_err()
     {
-        return Ok(error_response(StatusCode::BAD_GATEWAY));
+        return Ok(error_response_for_req(
+            &state,
+            &req_headers,
+            StatusCode::BAD_GATEWAY,
+            &host,
+        ));
     }
     if zero_copy {
         if has_body {
             use tokio::io::AsyncWriteExt;
             let stream = framed.get_mut();
             if stream.write_all(&collected).await.is_err() {
-                return Ok(error_response(StatusCode::BAD_GATEWAY));
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::BAD_GATEWAY,
+                    &host,
+                ));
             }
             let _ = stream.flush().await;
         }
@@ -549,7 +712,12 @@ async fn handle_request_inner(
                 .await
                 .is_err()
             {
-                return Ok(error_response(StatusCode::BAD_GATEWAY));
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::BAD_GATEWAY,
+                    &host,
+                ));
             }
         }
         let end = BodyEnd { trailers: vec![] };
@@ -557,7 +725,12 @@ async fn handle_request_inner(
             .await
             .is_err()
         {
-            return Ok(error_response(StatusCode::BAD_GATEWAY));
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::BAD_GATEWAY,
+                &host,
+            ));
         }
         let _ = framed.flush().await;
     }
@@ -642,10 +815,20 @@ async fn handle_request_inner(
                 }
             }
             if timed_out {
-                return Ok(error_response(StatusCode::GATEWAY_TIMEOUT));
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    &host,
+                ));
             }
             if too_large {
-                return Ok(error_response(StatusCode::BAD_GATEWAY));
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::BAD_GATEWAY,
+                    &host,
+                ));
             }
             resp_body = body;
         }
@@ -708,7 +891,12 @@ async fn handle_request_inner(
                     const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
                     if resp_body.len() + c.bytes.len() > MAX_BODY_BYTES {
                         tracing::warn!("response body exceeds size limit");
-                        return Ok(error_response(StatusCode::BAD_GATEWAY));
+                        return Ok(error_response_for_req(
+                            &state,
+                            &req_headers,
+                            StatusCode::BAD_GATEWAY,
+                            &host,
+                        ));
                     }
                     resp_body.extend(c.bytes);
                 }
@@ -811,14 +999,18 @@ fn percent_encode(s: &str) -> String {
 
 async fn handle_oidc_login(
     state: &Arc<EdgeState>,
-    _host: &str,
+    req_headers: &HeaderMap,
+    host: &str,
     query: &str,
 ) -> Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>> {
     // Parse redirect
     let mut redirect = "/".to_string();
+    let mut start_flow = false;
     for part in query.split('&') {
         if let Some(v) = part.strip_prefix("redirect=") {
             redirect = safe_redirect(&url_decode(v));
+        } else if part == "start=1" {
+            start_flow = true;
         }
     }
 
@@ -829,8 +1021,23 @@ async fn handle_oidc_login(
         .and_then(|g| g.clone())
         .or_else(|| state.oidc.lock().ok().and_then(|g| g.clone()));
     let Some(cfg) = cfg else {
-        return error_response(StatusCode::NOT_IMPLEMENTED);
+        return error_response_for_req(state, req_headers, StatusCode::NOT_IMPLEMENTED, host);
     };
+
+    if crate::ui::wants_html(req_headers) && !start_flow {
+        let disc_ep = cfg.discovery_endpoint();
+        let provider_label =
+            crate::ui::auth::safe_provider_label(cfg.issuer.as_deref().or(disc_ep.as_deref()));
+        let sso_start_url = format!("/auth/login?start=1&redirect={}", percent_encode(&redirect));
+        let pop = state.mesh.local_id();
+        let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
+        return crate::ui::auth::login_gate_response(
+            host,
+            &provider_label,
+            &sso_start_url,
+            pop_str,
+        );
+    }
 
     // Discovery
     let disc = if let Some(d) = state.policy_engine.discovery.clone() {
@@ -843,15 +1050,27 @@ async fn handle_oidc_login(
                 if let Some(iss) = &cfg.issuer {
                     match opentun_control::policy::OidcDiscovery::discover(iss).await {
                         Ok(d) => d,
-                        Err(_) => return error_response(StatusCode::BAD_GATEWAY),
+                        Err(_) => {
+                            return error_response_for_req(
+                                state,
+                                req_headers,
+                                StatusCode::BAD_GATEWAY,
+                                host,
+                            )
+                        }
                     }
                 } else {
-                    return error_response(StatusCode::BAD_GATEWAY);
+                    return error_response_for_req(
+                        state,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        host,
+                    );
                 }
             }
         }
     } else {
-        return error_response(StatusCode::BAD_GATEWAY);
+        return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
     };
 
     // PKCE
@@ -934,7 +1153,8 @@ fn oidc_http_client() -> reqwest::Client {
 
 async fn handle_oidc_callback(
     state: &Arc<EdgeState>,
-    _host: &str,
+    req_headers: &HeaderMap,
+    host: &str,
     query: &str,
 ) -> Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>> {
     // parse code/state/error
@@ -955,11 +1175,11 @@ async fn handle_oidc_callback(
     // attempting a token exchange.
     if !oauth_error.is_empty() {
         tracing::warn!(error = %oauth_error, "oidc callback reported an error");
-        return error_response(StatusCode::BAD_REQUEST);
+        return error_response_for_req(state, req_headers, StatusCode::BAD_REQUEST, host);
     }
     if code.is_empty() {
         tracing::warn!("oidc callback missing authorization code");
-        return error_response(StatusCode::BAD_REQUEST);
+        return error_response_for_req(state, req_headers, StatusCode::BAD_REQUEST, host);
     }
 
     let auth_req = state
@@ -968,7 +1188,7 @@ async fn handle_oidc_callback(
         .ok()
         .and_then(|mut g| g.remove(&st));
     let Some(auth_req) = auth_req else {
-        return error_response(StatusCode::BAD_REQUEST);
+        return error_response_for_req(state, req_headers, StatusCode::BAD_REQUEST, host);
     };
     // Reject expired state to prevent stale replay.
     const OIDC_STATE_TTL_SECS: u64 = 600;
@@ -978,7 +1198,7 @@ async fn handle_oidc_callback(
         .as_secs();
     if let Some(created) = auth_req.created_at {
         if now.saturating_sub(created) >= OIDC_STATE_TTL_SECS {
-            return error_response(StatusCode::BAD_REQUEST);
+            return error_response_for_req(state, req_headers, StatusCode::BAD_REQUEST, host);
         }
     }
 
@@ -989,7 +1209,7 @@ async fn handle_oidc_callback(
         .and_then(|g| g.clone())
         .or_else(|| state.oidc.lock().ok().and_then(|g| g.clone()));
     let Some(cfg) = cfg else {
-        return error_response(StatusCode::NOT_IMPLEMENTED);
+        return error_response_for_req(state, req_headers, StatusCode::NOT_IMPLEMENTED, host);
     };
 
     // discovery
@@ -1000,15 +1220,27 @@ async fn handle_oidc_callback(
                 if let Some(iss) = &cfg.issuer {
                     match opentun_control::policy::OidcDiscovery::discover(iss).await {
                         Ok(d) => d,
-                        Err(_) => return error_response(StatusCode::BAD_GATEWAY),
+                        Err(_) => {
+                            return error_response_for_req(
+                                state,
+                                req_headers,
+                                StatusCode::BAD_GATEWAY,
+                                host,
+                            )
+                        }
                     }
                 } else {
-                    return error_response(StatusCode::BAD_GATEWAY);
+                    return error_response_for_req(
+                        state,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        host,
+                    );
                 }
             }
         }
     } else {
-        return error_response(StatusCode::BAD_GATEWAY);
+        return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
     };
 
     // token exchange
@@ -1031,14 +1263,18 @@ async fn handle_oidc_callback(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(%e, "oidc token exchange request failed");
-            return error_response(StatusCode::BAD_GATEWAY);
+            return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
         }
     };
+    if !token_resp.status().is_success() {
+        tracing::warn!(status = %token_resp.status(), "oidc token endpoint returned error status");
+        return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
+    }
     let token_json: serde_json::Value = match token_resp.json().await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(%e, "oidc token response json parse failed");
-            return error_response(StatusCode::BAD_REQUEST);
+            return error_response_for_req(state, req_headers, StatusCode::BAD_GATEWAY, host);
         }
     };
 
@@ -1149,17 +1385,17 @@ async fn handle_oidc_callback(
 
     if !verified {
         tracing::warn!("oidc id/access token verification failed");
-        return error_response(StatusCode::BAD_REQUEST);
+        return error_response_for_req(state, req_headers, StatusCode::BAD_REQUEST, host);
     }
 
     let Some(secret) = read_secret(state) else {
         tracing::error!("oidc callback missing session signing secret");
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR);
+        return error_response_for_req(state, req_headers, StatusCode::INTERNAL_SERVER_ERROR, host);
     };
     let cookie_val = opentun_control::policy::sign_session_cookie(&claims, &secret);
     if cookie_val.is_empty() {
         tracing::error!("session token encoding failed");
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR);
+        return error_response_for_req(state, req_headers, StatusCode::INTERNAL_SERVER_ERROR, host);
     }
     let cookie_name = read_cookie_name(state);
     let max_age = cfg.session_max_age.unwrap_or(3600);
@@ -1186,12 +1422,19 @@ async fn handle_oidc_callback(
 
 fn handle_oidc_logout(
     state: &Arc<EdgeState>,
+    req_headers: &HeaderMap,
+    host: &str,
 ) -> Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>> {
     let cookie_name = read_cookie_name(state);
     let cookie = format!(
         "{}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         cookie_name
     );
+    if crate::ui::wants_html(req_headers) {
+        let pop = state.mesh.local_id();
+        let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
+        return crate::ui::auth::logout_html_response(host, &cookie, pop_str);
+    }
     let mut resp = Response::new(
         http_body_util::Full::new(bytes::Bytes::from(""))
             .map_err(|never| match never {})
@@ -1307,15 +1550,15 @@ async fn send_proto<T: serde::Serialize>(
     }
     Ok(())
 }
-fn error_response(
+fn error_response_for_req(
+    state: &EdgeState,
+    req_headers: &HeaderMap,
     status: StatusCode,
+    host: &str,
 ) -> Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>> {
-    let body = Full::new(Bytes::from(status.to_string()))
-        .map_err(|never| match never {})
-        .boxed();
-    let mut r = Response::new(body);
-    *r.status_mut() = status;
-    r
+    let pop = state.mesh.local_id();
+    let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
+    crate::ui::error_response_for(req_headers, status, host, pop_str)
 }
 
 // Re-exports for convenience.

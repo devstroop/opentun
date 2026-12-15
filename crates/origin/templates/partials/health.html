@@ -25,6 +25,7 @@
     <h2 style="margin:0;font-size:15px;">Published Ingress Routes</h2>
     <span class="mono" style="color:var(--muted);">/ingress &bull; /config</span>
   </div>
+  <div class="table-wrap">
   <table>
     <thead>
       <tr><th>Hostname</th><th>Path</th><th>Local Service URL</th><th>Methods</th><th>Health</th></tr>
@@ -45,12 +46,14 @@
       {% endif %}
     </tbody>
   </table>
+  </div>
 </div>
 <div class="card" style="margin-top:20px;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
     <h2 style="margin:0;font-size:15px;">HA Edge Connections</h2>
     <span class="mono" style="color:var(--muted);">/connections</span>
   </div>
+  <div class="table-wrap">
   <table>
     <thead>
       <tr><th>Conn Index</th><th>State</th></tr>
@@ -68,6 +71,7 @@
       {% endif %}
     </tbody>
   </table>
+  </div>
 </div>
 <hx-partial hx-target="#ready-badge" hx-swap="outerHTML">
   <span class="badge {{ ready_cls }}" id="ready-badge">{{ ready_txt }}</span>

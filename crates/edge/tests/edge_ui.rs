@@ -208,13 +208,34 @@ async fn eyeball_error_paths_and_auth_enforcement() {
     assert!(body.contains("Bad request"));
 
     // 2. OIDC unconfigured -> 501 Not Implemented
-    for path in ["/auth/login", "/auth/callback"] {
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
-        );
-        let (head, _) = send_eyeball_request(addr, &req).await;
-        assert!(head.starts_with("HTTP/1.1 501"), "head for {path}: {head}");
-    }
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET /auth/login HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "head for /auth/login: {head}"
+    );
+    state.oidc_auth_states.lock().unwrap().insert(
+        "s1".into(),
+        opentun_control::policy::OidcAuthRequest {
+            state: "s1".into(),
+            nonce: "n1".into(),
+            code_verifier: "v1".into(),
+            redirect: None,
+            created_at: None,
+        },
+    );
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET /auth/callback?code=abc&state=s1 HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 501"),
+        "head for /auth/callback: {head}"
+    );
 
     // 3. OIDC callback error/missing-code/unknown-state -> 400
     for path in [

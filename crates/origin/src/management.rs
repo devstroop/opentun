@@ -153,6 +153,9 @@ async fn serve_management_inner(
     });
 
     let mut router = Router::new()
+        .route("/", get(ui_handler))
+        .route("/ui", get(ui_handler))
+        .route("/ui/partials/health", get(ui_health_partial_handler))
         .route("/ping", get(ping).head(ping_head))
         .route("/health", get(origin_health))
         .route("/healthz", get(origin_health))
@@ -210,6 +213,30 @@ async fn serve_management_inner(
 }
 
 // ---- handlers ----
+
+/// Serves the browser UI shell. Intentionally reachable without a token so
+/// operators can enter a management token in the page; all data, metrics,
+/// logs, and partial endpoints remain gated by `authorized()`, and version
+/// metadata is withheld from the shell when unauthenticated.
+async fn ui_handler(
+    Extension(state): Extension<Arc<ManagementState>>,
+    headers: HeaderMap,
+    Query(q): Query<HostDetailsQuery>,
+) -> Response {
+    let is_auth = authorized(&state, &headers, &q.access_token, &q.token);
+    crate::ui::origin_ui_response(is_auth)
+}
+
+async fn ui_health_partial_handler(
+    Extension(state): Extension<Arc<ManagementState>>,
+    headers: HeaderMap,
+    Query(q): Query<HostDetailsQuery>,
+) -> Response {
+    if !authorized(&state, &headers, &q.access_token, &q.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    crate::ui::origin_health_partial_response(&state)
+}
 
 async fn origin_health(
     Extension(state): Extension<Arc<ManagementState>>,

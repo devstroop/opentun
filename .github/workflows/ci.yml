@@ -100,6 +100,14 @@ jobs:
         run: cargo +nightly fuzz run packet_parse --fuzz-dir fuzz -- -max_total_time=30
       - name: run fuzz target (frame decode)
         run: cargo +nightly fuzz run frame_decode --fuzz-dir fuzz -- -max_total_time=30
+      - name: run fuzz target (dns wire parse)
+        run: cargo +nightly fuzz run dns_wire_parse --fuzz-dir fuzz -- -max_total_time=30
+      - name: run fuzz target (http request parse)
+        run: cargo +nightly fuzz run http_request_parse --fuzz-dir fuzz -- -max_total_time=30
+      - name: run fuzz target (connect request parse)
+        run: cargo +nightly fuzz run connect_request_parse --fuzz-dir fuzz -- -max_total_time=30
+      - name: run fuzz target (socks5 request parse)
+        run: cargo +nightly fuzz run socks5_request_parse --fuzz-dir fuzz -- -max_total_time=30
 
   audit:
     name: cargo audit

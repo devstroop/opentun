@@ -706,6 +706,78 @@ fn is_origin_authorized(
     }
 }
 
+fn validate_edge_registration(
+    env: &Envelope,
+    reg: &RegisterConnection,
+    expected: Option<&str>,
+    dev_mode: bool,
+    admin_registry: &AdminRegistry,
+    state: &EdgeState,
+) -> Option<(u16, &'static str, bool)> {
+    if env.version < opentun_proto::PROTOCOL_VERSION {
+        tracing::warn!(
+            version = env.version,
+            "origin protocol version below edge minimum"
+        );
+        return Some((400, "origin protocol version below edge minimum", false));
+    }
+    if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+        tracing::warn!(
+            min = reg.min_protocol_version,
+            "origin requires newer protocol than edge supports"
+        );
+        return Some((
+            400,
+            "origin requires newer protocol than edge supports",
+            false,
+        ));
+    }
+    if opentun_proto::validation::Validate::validate(reg).is_err() {
+        tracing::warn!("origin registration rejected: invalid registration");
+        return Some((400, "invalid registration", false));
+    }
+    if !is_origin_authorized(expected, dev_mode, admin_registry, reg) {
+        tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
+        opentun_core::metrics::errors_inc("auth");
+        return Some((401, "invalid origin credentials", false));
+    }
+    if state.is_cordoned() {
+        tracing::warn!("origin registration rejected: edge cordoned");
+        return Some((503, "edge cordoned", true));
+    }
+    if state.is_tunnel_draining(reg.tunnel_id) {
+        tracing::warn!("origin registration rejected: tunnel draining");
+        return Some((503, "tunnel draining", true));
+    }
+    None
+}
+
+async fn send_registration_error<W: AsyncWriteExt + Unpin>(
+    send: &mut W,
+    code: u16,
+    message: &str,
+    retryable: bool,
+) {
+    let Ok(err_payload) = opentun_proto::encode(&opentun_proto::ProtoErrorPayload {
+        code,
+        message: message.into(),
+        retryable,
+    }) else {
+        return;
+    };
+    let err_env = Envelope::new(MessageKind::Error, err_payload);
+    if let Ok(bytes) = opentun_proto::encode(&err_env) {
+        if send
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .is_ok()
+            && send.write_all(&bytes).await.is_ok()
+        {
+            let _ = send.flush().await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_stream(
     conn: quinn::Connection,
@@ -753,42 +825,15 @@ async fn handle_stream(
                     return Ok(());
                 }
             };
-            // Enforce protocol version compatibility (no silent downgrades).
-            if env.version < opentun_proto::PROTOCOL_VERSION {
-                tracing::warn!(
-                    version = env.version,
-                    "origin protocol version below edge minimum"
-                );
-                return Ok(());
-            }
-            if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
-                tracing::warn!(
-                    min = reg.min_protocol_version,
-                    "origin requires newer protocol than edge supports"
-                );
-                return Ok(());
-            }
-            if opentun_proto::validation::Validate::validate(&reg).is_err() {
-                tracing::warn!("origin registration rejected: invalid registration");
-                return Ok(());
-            }
-            // Authenticate the origin before registration: accept either the edge's
-            // configured shared secret or a valid provisioned per-tunnel token.
-            let origin_ok =
-                is_origin_authorized(expected.as_deref(), dev_mode, &admin_registry, &reg);
-            if !origin_ok {
-                tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
-                opentun_core::metrics::errors_inc("auth");
-                let _ = send.finish();
-                return Ok(());
-            }
-            if state.is_cordoned() {
-                tracing::warn!("origin registration rejected: edge cordoned");
-                let _ = send.finish();
-                return Ok(());
-            }
-            if state.is_tunnel_draining(reg.tunnel_id) {
-                tracing::warn!("origin registration rejected: tunnel draining");
+            if let Some((code, msg, retryable)) = validate_edge_registration(
+                &env,
+                &reg,
+                expected.as_deref(),
+                dev_mode,
+                &admin_registry,
+                &state,
+            ) {
+                send_registration_error(&mut send, code, msg, retryable).await;
                 let _ = send.finish();
                 return Ok(());
             }
@@ -1174,66 +1219,16 @@ async fn handle_transport(
                         continue;
                     }
                 };
-                // Enforce protocol version compatibility (no silent downgrades).
-                if env.version < opentun_proto::PROTOCOL_VERSION {
-                    tracing::warn!(
-                        version = env.version,
-                        "origin protocol version below edge minimum"
-                    );
-                    continue;
-                }
-                if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
-                    tracing::warn!(
-                        min = reg.min_protocol_version,
-                        "origin requires newer protocol than edge supports"
-                    );
-                    continue;
-                }
-                if opentun_proto::validation::Validate::validate(&reg).is_err() {
-                    tracing::warn!("origin registration rejected: invalid registration");
-                    continue;
-                }
-                if state.is_cordoned() {
-                    tracing::warn!("origin registration rejected: edge cordoned");
-                    continue;
-                }
-                if state.is_tunnel_draining(reg.tunnel_id) {
-                    tracing::warn!("origin registration rejected: tunnel draining");
-                    continue;
-                }
-                // Authenticate origin (consistent with QUIC path): accept either the
-                // configured shared secret or a valid provisioned per-tunnel token.
-                let origin_ok =
-                    is_origin_authorized(expected.as_deref(), dev_mode, &admin_registry, &reg);
-                if !origin_ok {
-                    tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
-                    opentun_core::metrics::errors_inc("auth");
-                    // Send an explicit failure response so the origin doesn't block on read_exact.
-                    let err_payload =
-                        match opentun_proto::encode(&opentun_proto::ProtoErrorPayload {
-                            code: 401,
-                            message: "invalid origin credentials".into(),
-                            retryable: false,
-                        }) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                tracing::error!(%e, "encode auth error payload");
-                                let _ = send.shutdown().await;
-                                continue;
-                            }
-                        };
-                    let err_env = Envelope::new(MessageKind::Error, err_payload);
-                    if let Ok(bytes) = opentun_proto::encode(&err_env) {
-                        if send
-                            .write_all(&(bytes.len() as u32).to_be_bytes())
-                            .await
-                            .is_err()
-                            || send.write_all(&bytes).await.is_err()
-                            || send.flush().await.is_err()
-                        {
-                            let _ = send.shutdown().await;
-                        }
-                    }
+                if let Some((code, msg, retryable)) = validate_edge_registration(
+                    &env,
+                    &reg,
+                    expected.as_deref(),
+                    dev_mode,
+                    &admin_registry,
+                    &state,
+                ) {
+                    send_registration_error(&mut send, code, msg, retryable).await;
+                    let _ = send.shutdown().await;
                     continue;
                 }
                 tracing::info!(conn_index = reg.conn_index, account = %reg.auth.account_tag, "registered origin");
@@ -1405,5 +1400,92 @@ mod origin_auth_tests {
             &wrong_secret
         ));
         assert!(is_origin_authorized(None, true, &admin_reg, &wrong_secret));
+    }
+
+    #[tokio::test]
+    async fn send_registration_error_writes_error_envelope() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        send_registration_error(&mut server, 401, "invalid origin credentials", false).await;
+        drop(server);
+
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        client.read_exact(&mut payload).await.unwrap();
+        let env: Envelope = opentun_proto::decode(&payload).unwrap();
+        assert_eq!(env.kind, MessageKind::Error);
+        let err: opentun_proto::ProtoErrorPayload = opentun_proto::decode(&env.payload).unwrap();
+        assert_eq!(err.code, 401);
+        assert!(!err.retryable);
+        assert_eq!(err.message, "invalid origin credentials");
+    }
+
+    #[test]
+    fn validate_edge_registration_returns_expected_fatal_and_retryable_errors() {
+        let admin_reg = AdminRegistry::new();
+        let state = EdgeState::new();
+        let tid = [0x11u8; 16];
+        let reg = make_reg(tid, "acme", b"good");
+        let mut env = Envelope::new(MessageKind::RegisterConnection, vec![]);
+
+        // Low envelope version -> fatal 400.
+        env.version = 0;
+        assert_eq!(
+            validate_edge_registration(&env, &reg, None, true, &admin_reg, &state),
+            Some((400, "origin protocol version below edge minimum", false))
+        );
+        env.version = opentun_proto::PROTOCOL_VERSION;
+
+        // Higher min_protocol_version -> fatal 400.
+        let mut high_ver = reg.clone();
+        high_ver.min_protocol_version = opentun_proto::PROTOCOL_VERSION + 1;
+        assert_eq!(
+            validate_edge_registration(&env, &high_ver, None, true, &admin_reg, &state),
+            Some((
+                400,
+                "origin requires newer protocol than edge supports",
+                false
+            ))
+        );
+
+        // Invalid reg (min_protocol_version == 0) -> fatal 400.
+        let mut invalid_reg = reg.clone();
+        invalid_reg.min_protocol_version = 0;
+        assert_eq!(
+            validate_edge_registration(&env, &invalid_reg, None, true, &admin_reg, &state),
+            Some((400, "invalid registration", false))
+        );
+
+        // Auth failure -> fatal 401.
+        assert_eq!(
+            validate_edge_registration(&env, &reg, None, false, &admin_reg, &state),
+            Some((401, "invalid origin credentials", false))
+        );
+
+        // Cordoned -> retryable 503.
+        state.set_cordoned(true);
+        assert_eq!(
+            validate_edge_registration(&env, &reg, None, true, &admin_reg, &state),
+            Some((503, "edge cordoned", true))
+        );
+        state.set_cordoned(false);
+
+        // Draining -> retryable 503.
+        state
+            .registry
+            .register(crate::registry::ActiveConn::new(tid, 0));
+        assert!(state.drain_tunnel(tid));
+        assert_eq!(
+            validate_edge_registration(&env, &reg, None, true, &admin_reg, &state),
+            Some((503, "tunnel draining", true))
+        );
+        assert!(state.undrain_tunnel(tid));
+        state.registry.remove(tid);
+
+        assert_eq!(
+            validate_edge_registration(&env, &reg, None, true, &admin_reg, &state),
+            None
+        );
     }
 }

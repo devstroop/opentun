@@ -23,6 +23,10 @@ use opentun_proto::{
 };
 use quinn::crypto::rustls::QuicClientConfig;
 
+use crate::connection::{
+    build_quic_client_config, resolve_edge_addr as resolve_edge_socket,
+    validate_registration_response, SessionOutcomeErr,
+};
 use crate::ingress::IngressTable;
 use crate::management::{serve_management_with_shutdown, ManagementConfig};
 use crate::supervisor::{ConnTracker, OriginSupervisor, ReloadStatus};
@@ -57,6 +61,13 @@ pub struct Args {
     service_token: Option<String>,
     #[arg(long, alias = "dev", alias = "dev_mode", alias = "dev-mode")]
     dev_mode: bool,
+    // TLS
+    #[arg(long, aliases = ["ca", "ca-cert", "ca-bundle"])]
+    ca_path: Option<PathBuf>,
+    #[arg(long, aliases = ["pinned-cert"])]
+    pinned_cert: Option<PathBuf>,
+    #[arg(long, aliases = ["tls-min", "min-tls-version"])]
+    tls_min_version: Option<String>,
     // management / observability
     #[arg(long, default_value = "127.0.0.1:20241", aliases = ["management-address", "management-addr", "management", "metrics"])]
     management_listen: String,
@@ -369,35 +380,173 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     // Client-access bridge mode.
     use rand::RngCore;
+    let setup = prepare_client_access_config(&args).await?;
+    let mut tunnel_id = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut tunnel_id);
+    let bind_addr: SocketAddr = if setup.addr.is_ipv6() {
+        "[::]:0".parse()?
+    } else {
+        "0.0.0.0:0".parse()?
+    };
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(setup.client_config);
+
+    let backoff =
+        opentun_core::reconnect::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+    let loop_res = run_client_access_loop(
+        &endpoint,
+        setup.addr,
+        &setup.server_name,
+        &args.account,
+        &setup.service_token,
+        tunnel_id,
+        &setup.target,
+        &shutdown,
+        backoff,
+    )
+    .await;
+    shutdown.cancel();
+    let _ = mgmt_task.await;
+    loop_res
+}
+
+struct ClientAccessSetup {
+    addr: SocketAddr,
+    server_name: String,
+    service_token: String,
+    target: String,
+    client_config: quinn::ClientConfig,
+}
+
+async fn prepare_client_access_config(args: &Args) -> anyhow::Result<ClientAccessSetup> {
     let service_token = args.service_token.clone().unwrap_or_default();
-    let dev_mode = args.dev_mode;
-    if service_token.is_empty() && !dev_mode {
+    if service_token.is_empty() && !args.dev_mode {
         anyhow::bail!(
             "no service token configured; refusing to connect without authentication. \
              Pass --service-token or run with --dev-mode for development."
         );
     }
-    let addr: SocketAddr = args.edge.parse()?;
-    if dev_mode {
+    let server_name = edge_server_name(&args.edge)?;
+    let addr = resolve_edge_socket(&args.edge).await?;
+    if args.dev_mode {
         if !addr.ip().is_loopback() {
             anyhow::bail!("dev mode is not allowed for non-loopback edge targets");
         }
         tracing::warn!("dev mode enabled: authentication is disabled");
     }
-    let mut tunnel_id = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut tunnel_id);
-    let client_config = dev_client_config();
-    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone())?;
-    let client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
-    endpoint.set_default_client_config(client_config);
-    let conn = endpoint.connect(addr, "localhost")?.await?;
+    let target = if let Some(url) = &args.url {
+        origin_target_from_url(url)?
+    } else {
+        args.target.clone()
+    };
+    let (file_ca, file_pinned, file_tls_min) = if let Some(path) = &args.config {
+        match load_toml::<OriginConfig>(path) {
+            Ok(c) => (c.ca_path, c.pinned_cert, c.tls_min_version),
+            Err(_) => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    let ca_path = args
+        .ca_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or(file_ca);
+    let pinned_cert = args
+        .pinned_cert
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or(file_pinned);
+    let tls_min = args.tls_min_version.clone().or(file_tls_min);
+    let client_config = build_quic_client_config(
+        args.dev_mode,
+        ca_path.as_deref(),
+        pinned_cert.as_deref(),
+        tls_min.as_deref(),
+    )?;
+    Ok(ClientAccessSetup {
+        addr,
+        server_name,
+        service_token,
+        target,
+        client_config,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client_access_loop(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    server_name: &str,
+    account: &str,
+    service_token: &str,
+    tunnel_id: [u8; 16],
+    target: &str,
+    shutdown: &opentun_core::CancellationToken,
+    mut backoff: opentun_core::reconnect::Backoff,
+) -> anyhow::Result<()> {
+    loop {
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        match run_client_access_session(
+            endpoint,
+            addr,
+            server_name,
+            account,
+            service_token,
+            tunnel_id,
+            target,
+            shutdown,
+            &mut backoff,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(SessionOutcomeErr::Fatal(e)) => return Err(e),
+            Err(SessionOutcomeErr::Retry(e)) => {
+                if shutdown.is_cancelled() {
+                    return Ok(());
+                }
+                let delay = backoff.next_backoff();
+                tracing::warn!(
+                    %e,
+                    delay_ms = delay.as_millis() as u64,
+                    "client-access origin session ended; reconnecting"
+                );
+                tokio::select! {
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client_access_session(
+    endpoint: &quinn::Endpoint,
+    addr: SocketAddr,
+    server_name: &str,
+    account: &str,
+    service_token: &str,
+    tunnel_id: [u8; 16],
+    target: &str,
+    shutdown: &opentun_core::CancellationToken,
+    backoff: &mut opentun_core::reconnect::Backoff,
+) -> Result<(), SessionOutcomeErr> {
+    let connecting = endpoint
+        .connect(addr, server_name)
+        .map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
+    let conn = tokio::select! {
+        _ = shutdown.cancelled() => return Ok(()),
+        res = connecting => res.map_err(|e| SessionOutcomeErr::Retry(e.into()))?,
+    };
     tracing::info!("connected to edge");
 
-    let (mut send, mut recv) = conn.open_bi().await?;
     let reg = RegisterConnection {
         auth: TunnelAuth {
-            account_tag: args.account.clone(),
+            account_tag: account.to_string(),
             tunnel_secret: service_token.as_bytes().to_vec(),
         },
         tunnel_id,
@@ -405,7 +554,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         config_hash: 0,
         options: ConnectionOptions {
             client_version: "0.1.0".into(),
-            os_arch: "x86_64".into(),
+            os_arch: std::env::consts::ARCH.into(),
             replace_existing: false,
             compression_quality: 0,
             num_previous_attempts: 0,
@@ -413,83 +562,111 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         capabilities: 0,
         min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
-    let reg_bytes = opentun_proto::encode(&reg)?;
+    let reg_bytes = opentun_proto::encode(&reg).map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
     let env = Envelope::new(MessageKind::RegisterConnection, reg_bytes);
-    let bytes = opentun_proto::encode(&env)?;
-    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    send.flush().await?;
+    let bytes = opentun_proto::encode(&env).map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
 
-    let mut buf = [0u8; 4];
-    recv.read_exact(&mut buf).await?;
-    let len = u32::from_be_bytes(buf) as usize;
-    if len > opentun_proto::MAX_FRAME_SIZE {
-        anyhow::bail!("frame too large: {len}");
-    }
-    let mut payload = vec![0u8; len];
-    recv.read_exact(&mut payload).await?;
-    let resp_env: Envelope = opentun_proto::decode(&payload)?;
-    if resp_env.kind == MessageKind::Error {
-        let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload)
-        {
-            Ok(p) => p.message,
-            Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
+    let mut streams = tokio::task::JoinSet::new();
+    let stream_sem = Arc::new(tokio::sync::Semaphore::new(256));
+
+    let session_res: Result<(), SessionOutcomeErr> = async {
+        let handshake = async {
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+            send.write_all(&(bytes.len() as u32).to_be_bytes())
+                .await
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+            send.write_all(&bytes)
+                .await
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+            send.flush()
+                .await
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+
+            let mut buf = [0u8; 4];
+            recv.read_exact(&mut buf)
+                .await
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+            let len = u32::from_be_bytes(buf) as usize;
+            if len > opentun_proto::MAX_FRAME_SIZE {
+                return Err(SessionOutcomeErr::Retry(anyhow::anyhow!(
+                    "frame too large: {len}"
+                )));
+            }
+            let mut payload = vec![0u8; len];
+            recv.read_exact(&mut payload)
+                .await
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+            Ok((send, recv, payload))
         };
-        anyhow::bail!("edge registration failed: {}", msg);
-    }
-    if resp_env.version < opentun_proto::PROTOCOL_VERSION {
-        anyhow::bail!("edge protocol version below origin minimum");
-    }
-    let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)?;
-    if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
-        anyhow::bail!("edge requires newer protocol than origin supports");
-    }
-    if opentun_proto::validation::Validate::validate(&resp).is_err() {
-        anyhow::bail!("invalid registration response");
-    }
-    tracing::info!(?resp, "registered");
-    drop(send);
-    drop(recv);
+        let (send, recv, payload) = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            res = handshake => res?,
+        };
+        let resp_env: Envelope =
+            opentun_proto::decode(&payload).map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+        let resp = validate_registration_response(resp_env)?;
+        tracing::info!(?resp, "registered");
+        backoff.reset();
+        drop(send);
+        drop(recv);
 
-    let target = if let Some(url) = &args.url {
-        origin_target_from_url(url)?
-    } else {
-        args.target.clone()
-    };
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => { break; }
-            res = conn.accept_bi() => {
-                match res {
-                    Ok((send, recv)) => {
-                        let target = target.clone();
-                        tokio::spawn(async move {
-                            let mut qs = QuinnBiStream { send, recv };
-                            match TcpStream::connect(&target).await {
-                                Ok(mut tcp) => {
-                                    let r = tokio::io::copy_bidirectional(&mut tcp, &mut qs).await;
-                                    tracing::info!(?r, "origin bridge ended");
+        loop {
+            while streams.try_join_next().is_some() {}
+            tokio::select! {
+                _ = shutdown.cancelled() => return Ok(()),
+                res = conn.accept_bi() => {
+                    match res {
+                        Ok((send, recv)) => {
+                            let Ok(permit) = stream_sem.clone().try_acquire_owned() else {
+                                tracing::warn!("client-access stream concurrency limit reached; rejecting stream");
+                                let mut qs = QuinnBiStream { send, recv };
+                                let _ = qs.send.finish();
+                                continue;
+                            };
+                            let target = target.to_string();
+                            let stream_shutdown = shutdown.clone();
+                            streams.spawn(async move {
+                                let _permit = permit;
+                                let mut qs = QuinnBiStream { send, recv };
+                                match TcpStream::connect(&target).await {
+                                    Ok(mut tcp) => {
+                                        tokio::select! {
+                                            _ = stream_shutdown.cancelled() => {
+                                                let _ = qs.send.finish();
+                                            }
+                                            r = tokio::io::copy_bidirectional(&mut tcp, &mut qs) => {
+                                                tracing::info!(?r, "origin bridge ended");
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(%e, "origin failed to connect target");
+                                        let _ = qs.send.finish();
+                                    }
                                 }
-                                Err(e) => {
-                                    tracing::warn!(%e, "origin failed to connect target");
-                                    let _ = qs.send.finish();
-                                    drop(qs);
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(%e, "accept_bi ended");
-                        break;
+                            });
+                        }
+                        Err(e) => {
+                            return Err(SessionOutcomeErr::Retry(e.into()));
+                        }
                     }
                 }
             }
         }
     }
-    shutdown.cancel();
-    let _ = mgmt_task.await;
-    conn.close(0u32.into(), b"shutdown");
-    Ok(())
+    .await;
+
+    let close_reason: &[u8] = match &session_res {
+        Ok(()) => b"shutdown",
+        Err(SessionOutcomeErr::Fatal(_)) => b"fatal",
+        Err(SessionOutcomeErr::Retry(_)) => b"reconnect",
+    };
+    conn.close(0u32.into(), close_reason);
+    streams.shutdown().await;
+    session_res
 }
 
 fn parse_target(s: &str) -> anyhow::Result<(bool, std::net::SocketAddr, String)> {
@@ -955,6 +1132,483 @@ mod edge_server_name_tests {
         assert!(watch2.is_none());
         assert_eq!(cfg2.tunnel_id, "fedcba9876543210fedcba9876543210");
     }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn client_access_session_keeps_alive_retries_on_drop_and_stops_on_error_or_shutdown() {
+        let endpoint = test_quic_client_endpoint();
+
+        // Mock QUIC edge server: session 1 drops with close (Retry), session 2 returns Error frame (Fatal).
+        let srv_tls = opentun_core::tls::dev_server_config();
+        let quic_srv =
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls.as_ref().clone()).unwrap();
+        let srv_cfg = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_srv));
+        let srv_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for idx in 0..2 {
+                let Some(inc) = srv_ep.accept().await else {
+                    break;
+                };
+                let conn = inc.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut len_buf = [0u8; 4];
+                recv.read_exact(&mut len_buf).await.unwrap();
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut payload = vec![0u8; len];
+                recv.read_exact(&mut payload).await.unwrap();
+                let env: opentun_proto::Envelope = opentun_proto::decode(&payload).unwrap();
+                assert_eq!(env.kind, opentun_proto::MessageKind::RegisterConnection);
+
+                let resp_env = if idx == 0 {
+                    let ok = opentun_proto::RegisterConnectionResponse {
+                        conn_uuid: [0u8; 16],
+                        location: "local".into(),
+                        remotely_managed: false,
+                        sync_config: false,
+                        capabilities: 0,
+                        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                    };
+                    opentun_proto::Envelope::new(
+                        opentun_proto::MessageKind::RegisterConnectionResponse,
+                        opentun_proto::encode(&ok).unwrap(),
+                    )
+                } else {
+                    let err = opentun_proto::ProtoErrorPayload {
+                        code: 401,
+                        message: "invalid origin credentials".into(),
+                        retryable: false,
+                    };
+                    opentun_proto::Envelope::new(
+                        opentun_proto::MessageKind::Error,
+                        opentun_proto::encode(&err).unwrap(),
+                    )
+                };
+                let bytes = opentun_proto::encode(&resp_env).unwrap();
+                send.write_all(&(bytes.len() as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                send.write_all(&bytes).await.unwrap();
+                send.flush().await.unwrap();
+                if idx == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    conn.close(0u32.into(), b"edge restart");
+                } else {
+                    let _ = send.finish();
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        });
+
+        let shutdown = opentun_core::CancellationToken::new();
+        let mut backoff = opentun_core::reconnect::Backoff::new(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(1),
+        );
+        let first = super::run_client_access_session(
+            &endpoint,
+            srv_addr,
+            "localhost",
+            "dev",
+            "sec",
+            [1u8; 16],
+            "127.0.0.1:5500",
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        assert!(matches!(first, Err(super::SessionOutcomeErr::Retry(_))));
+
+        let second = super::run_client_access_session(
+            &endpoint,
+            srv_addr,
+            "localhost",
+            "dev",
+            "wrong",
+            [1u8; 16],
+            "127.0.0.1:5500",
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        assert!(matches!(second, Err(super::SessionOutcomeErr::Fatal(_))));
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn prepare_client_access_config_validates_auth_dev_dns_sni_and_target() {
+        use clap::Parser;
+        let missing_auth =
+            super::Args::try_parse_from(["opentun-origin", "--url", "http://127.0.0.1:5500"])
+                .unwrap();
+        assert!(super::prepare_client_access_config(&missing_auth)
+            .await
+            .is_err());
+
+        let non_loopback_dev = super::Args::try_parse_from([
+            "opentun-origin",
+            "--dev-mode",
+            "--edge",
+            "203.0.113.1:4433",
+        ])
+        .unwrap();
+        assert!(super::prepare_client_access_config(&non_loopback_dev)
+            .await
+            .is_err());
+
+        let ok_url = super::Args::try_parse_from([
+            "opentun-origin",
+            "--dev-mode",
+            "--edge",
+            "localhost",
+            "--url",
+            "http://127.0.0.1:5500",
+        ])
+        .unwrap();
+        let s1 = super::prepare_client_access_config(&ok_url).await.unwrap();
+        assert_eq!(s1.addr.port(), 4433);
+        assert!(s1.addr.ip().is_loopback());
+        assert_eq!(s1.server_name, "localhost");
+        assert!(s1.service_token.is_empty());
+        assert_eq!(s1.target, "127.0.0.1:5500");
+
+        let ok_token = super::Args::try_parse_from([
+            "opentun-origin",
+            "--edge",
+            "quic://localhost:4433",
+            "--service-token",
+            "tok",
+            "--target",
+            "127.0.0.1:9000",
+        ])
+        .unwrap();
+        let s2 = super::prepare_client_access_config(&ok_token)
+            .await
+            .unwrap();
+        assert_eq!(s2.addr.port(), 4433);
+        assert_eq!(s2.server_name, "localhost");
+        assert_eq!(s2.service_token, "tok");
+        assert_eq!(s2.target, "127.0.0.1:9000");
+    }
+
+    #[cfg(feature = "dev-tls")]
+    fn test_quic_client_endpoint() -> quinn::Endpoint {
+        opentun_core::tls::install_crypto();
+        let quic_cfg = super::build_quic_client_config(true, None, None, None).unwrap();
+        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quic_cfg);
+        endpoint
+    }
+
+    #[cfg(feature = "dev-tls")]
+    fn test_quic_server_endpoint() -> quinn::Endpoint {
+        opentun_core::tls::install_crypto();
+        let srv_tls = opentun_core::tls::dev_server_config();
+        let quic_srv =
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls.as_ref().clone()).unwrap();
+        let srv_cfg = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_srv));
+        quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn client_access_loop_bridges_tcp_retries_and_exits_on_fatal_and_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let endpoint = test_quic_client_endpoint();
+        let srv_ep = test_quic_server_endpoint();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        // Spawn local TCP echo server + reserve an unused closed port.
+        let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = tcp_echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = tcp_echo.accept().await {
+                let mut buf = [0u8; 4];
+                if s.read_exact(&mut buf).await.is_ok() {
+                    let _ = s.write_all(b"pong").await;
+                }
+            }
+        });
+
+        let srv_task = tokio::spawn(async move {
+            // Session 0: accept registration, open bi-stream for TCP echo bridge, then drop conn (Retry).
+            let conn0 = srv_ep.accept().await.unwrap().await.unwrap();
+            let (mut reg_send, mut reg_recv) = conn0.accept_bi().await.unwrap();
+            let mut lb = [0u8; 4];
+            reg_recv.read_exact(&mut lb).await.unwrap();
+            let mut pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+            reg_recv.read_exact(&mut pl).await.unwrap();
+            let ok = opentun_proto::RegisterConnectionResponse {
+                conn_uuid: [0u8; 16],
+                location: "local".into(),
+                remotely_managed: false,
+                sync_config: false,
+                capabilities: 0,
+                min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+            };
+            let ok_env = opentun_proto::Envelope::new(
+                opentun_proto::MessageKind::RegisterConnectionResponse,
+                opentun_proto::encode(&ok).unwrap(),
+            );
+            let ok_bytes = opentun_proto::encode(&ok_env).unwrap();
+            reg_send
+                .write_all(&(ok_bytes.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            reg_send.write_all(&ok_bytes).await.unwrap();
+            reg_send.flush().await.unwrap();
+
+            let (mut s_send, mut s_recv) = conn0.open_bi().await.unwrap();
+            s_send.write_all(b"ping").await.unwrap();
+            s_send.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            s_recv.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+            conn0.close(0u32.into(), b"retry");
+
+            // Session 1: fail with raw UTF-8 Error frame (Fatal).
+            let conn1 = srv_ep.accept().await.unwrap().await.unwrap();
+            let (mut s1, mut r1) = conn1.accept_bi().await.unwrap();
+            r1.read_exact(&mut lb).await.unwrap();
+            let mut pl1 = vec![0u8; u32::from_be_bytes(lb) as usize];
+            r1.read_exact(&mut pl1).await.unwrap();
+            let err_env = opentun_proto::Envelope::new(
+                opentun_proto::MessageKind::Error,
+                b"unauthorized raw".to_vec(),
+            );
+            let eb = opentun_proto::encode(&err_env).unwrap();
+            s1.write_all(&(eb.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            s1.write_all(&eb).await.unwrap();
+            s1.flush().await.unwrap();
+            let _ = s1.finish();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        });
+
+        let shutdown = opentun_core::CancellationToken::new();
+        let backoff = opentun_core::reconnect::Backoff::new(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+        );
+        let res = super::run_client_access_loop(
+            &endpoint,
+            srv_addr,
+            "localhost",
+            "dev",
+            "sec",
+            [2u8; 16],
+            &echo_addr.to_string(),
+            &shutdown,
+            backoff,
+        )
+        .await;
+        assert!(res.is_err());
+        let _ = echo_task.await;
+        let _ = srv_task.await;
+
+        // Pre-cancelled shutdown exits cleanly.
+        let cancelled = opentun_core::CancellationToken::new();
+        cancelled.cancel();
+        let ok = super::run_client_access_loop(
+            &endpoint,
+            srv_addr,
+            "localhost",
+            "dev",
+            "sec",
+            [2u8; 16],
+            &echo_addr.to_string(),
+            &cancelled,
+            opentun_core::reconnect::Backoff::new(
+                std::time::Duration::from_millis(5),
+                std::time::Duration::from_millis(5),
+            ),
+        )
+        .await;
+        assert!(ok.is_ok());
+    }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn client_access_session_handles_protocol_errors_connect_fail_and_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let endpoint = test_quic_client_endpoint();
+        let srv_ep = test_quic_server_endpoint();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        let unused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_target = unused_listener.local_addr().unwrap().to_string();
+        drop(unused_listener);
+
+        let srv_task = tokio::spawn(async move {
+            let mut lb = [0u8; 4];
+            for case in 0..6u8 {
+                let conn = srv_ep.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                recv.read_exact(&mut lb).await.unwrap();
+                let mut pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+                recv.read_exact(&mut pl).await.unwrap();
+
+                match case {
+                    0 => {
+                        // Case 0: close stream abruptly before sending response (Retry).
+                        let _ = send.finish();
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    1 => {
+                        // Case 1: oversized frame length (Retry).
+                        let too_big = (opentun_proto::MAX_FRAME_SIZE as u32) + 1;
+                        send.write_all(&too_big.to_be_bytes()).await.unwrap();
+                        send.flush().await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    2 => {
+                        // Case 2: old envelope version < PROTOCOL_VERSION (Fatal).
+                        let ok = opentun_proto::RegisterConnectionResponse {
+                            conn_uuid: [0u8; 16],
+                            location: "local".into(),
+                            remotely_managed: false,
+                            sync_config: false,
+                            capabilities: 0,
+                            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                        };
+                        let mut env = opentun_proto::Envelope::new(
+                            opentun_proto::MessageKind::RegisterConnectionResponse,
+                            opentun_proto::encode(&ok).unwrap(),
+                        );
+                        env.version = 0;
+                        let b = opentun_proto::encode(&env).unwrap();
+                        send.write_all(&(b.len() as u32).to_be_bytes())
+                            .await
+                            .unwrap();
+                        send.write_all(&b).await.unwrap();
+                        send.flush().await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    3 => {
+                        // Case 3: resp.min_protocol_version > PROTOCOL_VERSION (Fatal).
+                        let bad = opentun_proto::RegisterConnectionResponse {
+                            conn_uuid: [0u8; 16],
+                            location: "local".into(),
+                            remotely_managed: false,
+                            sync_config: false,
+                            capabilities: 0,
+                            min_protocol_version: opentun_proto::PROTOCOL_VERSION + 1,
+                        };
+                        let env = opentun_proto::Envelope::new(
+                            opentun_proto::MessageKind::RegisterConnectionResponse,
+                            opentun_proto::encode(&bad).unwrap(),
+                        );
+                        let b = opentun_proto::encode(&env).unwrap();
+                        send.write_all(&(b.len() as u32).to_be_bytes())
+                            .await
+                            .unwrap();
+                        send.write_all(&b).await.unwrap();
+                        send.flush().await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    4 => {
+                        // Case 4: Validate fails (min_protocol_version == 0 -> Fatal).
+                        let bad = opentun_proto::RegisterConnectionResponse {
+                            conn_uuid: [0u8; 16],
+                            location: "local".into(),
+                            remotely_managed: false,
+                            sync_config: false,
+                            capabilities: 0,
+                            min_protocol_version: 0,
+                        };
+                        let env = opentun_proto::Envelope::new(
+                            opentun_proto::MessageKind::RegisterConnectionResponse,
+                            opentun_proto::encode(&bad).unwrap(),
+                        );
+                        let b = opentun_proto::encode(&env).unwrap();
+                        send.write_all(&(b.len() as u32).to_be_bytes())
+                            .await
+                            .unwrap();
+                        send.write_all(&b).await.unwrap();
+                        send.flush().await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    _ => {
+                        // Case 5: valid reg + bi-stream to closed TCP target + shutdown cancel (Ok).
+                        let ok = opentun_proto::RegisterConnectionResponse {
+                            conn_uuid: [0u8; 16],
+                            location: "local".into(),
+                            remotely_managed: false,
+                            sync_config: false,
+                            capabilities: 0,
+                            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                        };
+                        let env = opentun_proto::Envelope::new(
+                            opentun_proto::MessageKind::RegisterConnectionResponse,
+                            opentun_proto::encode(&ok).unwrap(),
+                        );
+                        let b = opentun_proto::encode(&env).unwrap();
+                        send.write_all(&(b.len() as u32).to_be_bytes())
+                            .await
+                            .unwrap();
+                        send.write_all(&b).await.unwrap();
+                        send.flush().await.unwrap();
+
+                        let (mut ds, _dr) = conn.open_bi().await.unwrap();
+                        ds.write_all(b"hello").await.unwrap();
+                        ds.flush().await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                }
+            }
+        });
+
+        let shutdown = opentun_core::CancellationToken::new();
+        let mut backoff = opentun_core::reconnect::Backoff::new(
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(50),
+        );
+
+        for expected_fatal in [false, false, true, true, true] {
+            let res = super::run_client_access_session(
+                &endpoint,
+                srv_addr,
+                "localhost",
+                "dev",
+                "sec",
+                [3u8; 16],
+                &closed_target,
+                &shutdown,
+                &mut backoff,
+            )
+            .await;
+            if expected_fatal {
+                assert!(matches!(res, Err(super::SessionOutcomeErr::Fatal(_))));
+            } else {
+                assert!(matches!(res, Err(super::SessionOutcomeErr::Retry(_))));
+            }
+        }
+
+        let cancel_trigger = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+        let res5 = super::run_client_access_session(
+            &endpoint,
+            srv_addr,
+            "localhost",
+            "dev",
+            "sec",
+            [3u8; 16],
+            &closed_target,
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        assert!(res5.is_ok());
+        let _ = srv_task.await;
+    }
 }
 
 fn build_origin_config_from_args(args: &Args) -> (OriginConfig, Option<PathBuf>) {
@@ -994,6 +1648,15 @@ fn build_origin_config_from_args(args: &Args) -> (OriginConfig, Option<PathBuf>)
         .filter(|s| !s.is_empty())
     {
         cfg.tunnel_id = tid.to_string();
+    }
+    if let Some(ca) = &args.ca_path {
+        cfg.ca_path = Some(ca.to_string_lossy().into_owned());
+    }
+    if let Some(pin) = &args.pinned_cert {
+        cfg.pinned_cert = Some(pin.to_string_lossy().into_owned());
+    }
+    if let Some(min) = &args.tls_min_version {
+        cfg.tls_min_version = Some(min.clone());
     }
     (cfg, watch_path)
 }

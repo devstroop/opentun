@@ -182,4 +182,128 @@ async fn oidc_access_gate_and_logout_pages() {
     assert!(head.starts_with("HTTP/1.1 302"), "head: {head}");
     assert!(head_lower.contains("location: /"));
     assert!(head_lower.contains("max-age=0"));
+
+    // 4. Unauthenticated GET to protected app redirects to /auth/login
+    let redir_req = "GET /dashboard HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n";
+    let (head, _) = send_eyeball_request(addr, redir_req).await;
+    assert!(head.starts_with("HTTP/1.1 302"), "head: {head}");
+    assert!(head
+        .to_ascii_lowercase()
+        .contains("location: /auth/login?redirect=/dashboard"));
+}
+
+#[tokio::test]
+async fn eyeball_error_paths_and_auth_enforcement() {
+    let state = Arc::new(EdgeState::new());
+    state.mesh.set_local_id("sjc");
+    let addr = spawn_test_edge(state.clone()).await;
+
+    // 1. Invalid Host -> 400 Bad Request
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: bad host!\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 400"), "head: {head}");
+    assert!(body.contains("Bad request"));
+
+    // 2. OIDC unconfigured -> 501 Not Implemented
+    for path in ["/auth/login", "/auth/callback"] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        let (head, _) = send_eyeball_request(addr, &req).await;
+        assert!(head.starts_with("HTTP/1.1 501"), "head for {path}: {head}");
+    }
+
+    // 3. OIDC callback error/missing-code/unknown-state -> 400
+    for path in [
+        "/auth/callback?error=access_denied",
+        "/auth/callback",
+        "/auth/callback?code=abc&state=missing",
+    ] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        let (head, _) = send_eyeball_request(addr, &req).await;
+        assert!(head.starts_with("HTTP/1.1 400"), "head for {path}: {head}");
+    }
+
+    // 4. Request smuggling / oversized body checks -> 400 / 413
+    for bad_headers in [
+        "Content-Length: 1\r\nContent-Length: 2\r\n",
+        "Content-Length: 1, 2\r\n",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+        "Transfer-Encoding: chunked, gzip\r\n",
+        "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+    ] {
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: app.example.com\r\n{bad_headers}Accept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        let (head, _) = send_eyeball_request(addr, &req).await;
+        assert!(head.starts_with("HTTP/1.1 400"), "head: {head}");
+    }
+    let (head, body) = send_eyeball_request(
+        addr,
+        "POST / HTTP/1.1\r\nHost: app.example.com\r\nContent-Length: 999999999\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 413"), "head: {head}");
+    assert!(body.contains("Payload too large"));
+
+    // 5. Access token enforcement -> 401
+    *state.access_token_hash_str.lock().unwrap() = Some("secret-hash".into());
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 401"), "head: {head}");
+    assert!(body.contains("Authentication required"));
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: app.example.com\r\nAuthorization: Bearer wrong\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 401"), "head: {head}");
+    *state.access_token_hash_str.lock().unwrap() = None;
+
+    // 6. JWT policy enforcement -> 401
+    *state.jwt_policy.lock().unwrap() = Some(opentun_core::jwt::JwtPolicy::new(
+        opentun_core::jwt::JwtConfig {
+            secret: Some("jwt-secret".into()),
+            ..Default::default()
+        },
+    ));
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 401"), "head: {head}");
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: app.example.com\r\nAuthorization: Bearer invalid.jwt.token\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 401"), "head: {head}");
+    *state.jwt_policy.lock().unwrap() = None;
+
+    // 7. RBAC rule denial -> 403
+    state
+        .rbac_rules
+        .lock()
+        .unwrap()
+        .push(opentun_control::policy::RbacRule {
+            host: Some("app.example.com".into()),
+            required_role: Some("admin".into()),
+            ..Default::default()
+        });
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: app.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 403"), "head: {head}");
+    assert!(body.contains("Access denied"));
 }

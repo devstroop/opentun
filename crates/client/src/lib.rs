@@ -72,6 +72,7 @@ pub fn crate_name() -> &'static str {
 }
 
 pub mod error;
+pub mod ui;
 pub use error::*;
 
 // Re-export core target ACL helper.

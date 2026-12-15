@@ -20,6 +20,90 @@ use tokio_util::sync::CancellationToken;
 
 // (endpoint lifetime is managed by keeping a live handle until connect_once returns)
 
+pub(crate) enum SessionOutcomeErr {
+    Fatal(anyhow::Error),
+    Retry(anyhow::Error),
+}
+
+pub(crate) fn build_quic_client_config(
+    dev_mode: bool,
+    ca_path: Option<&str>,
+    pinned_cert: Option<&str>,
+    tls_min_version: Option<&str>,
+) -> anyhow::Result<quinn::ClientConfig> {
+    let client_config = if dev_mode {
+        #[cfg(feature = "dev-tls")]
+        {
+            opentun_core::tls::dev_client_config()
+        }
+        #[cfg(not(feature = "dev-tls"))]
+        {
+            opentun_core::tls::client_config_with_ca_or_pinned(
+                ca_path.map(std::path::Path::new),
+                pinned_cert.map(std::path::Path::new),
+                tls_min_version,
+            )?
+        }
+    } else {
+        opentun_core::tls::client_config_with_ca_or_pinned(
+            ca_path.map(std::path::Path::new),
+            pinned_cert.map(std::path::Path::new),
+            tls_min_version,
+        )?
+    };
+    let quic_client_config =
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_config.as_ref().clone())?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_client_config));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    cfg.transport_config(Arc::new(transport));
+    Ok(cfg)
+}
+
+pub(crate) fn validate_registration_response(
+    resp_env: Envelope,
+) -> Result<RegisterConnectionResponse, SessionOutcomeErr> {
+    if resp_env.kind == MessageKind::Error {
+        let (msg, retryable) =
+            match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload) {
+                Ok(p) => (p.message, p.retryable),
+                Err(_) => (
+                    String::from_utf8_lossy(&resp_env.payload).into_owned(),
+                    false,
+                ),
+            };
+        let err = anyhow::anyhow!("edge registration failed: {}", msg);
+        return Err(if retryable {
+            SessionOutcomeErr::Retry(err)
+        } else {
+            SessionOutcomeErr::Fatal(err)
+        });
+    }
+    if resp_env.kind != MessageKind::RegisterConnectionResponse {
+        return Err(SessionOutcomeErr::Retry(anyhow::anyhow!(
+            "unexpected response kind"
+        )));
+    }
+    if resp_env.version < opentun_proto::PROTOCOL_VERSION {
+        return Err(SessionOutcomeErr::Fatal(anyhow::anyhow!(
+            "edge protocol version below origin minimum"
+        )));
+    }
+    let resp: RegisterConnectionResponse =
+        opentun_proto::decode(&resp_env.payload).map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+    if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
+        return Err(SessionOutcomeErr::Fatal(anyhow::anyhow!(
+            "edge requires newer protocol than origin supports"
+        )));
+    }
+    if opentun_proto::validation::Validate::validate(&resp).is_err() {
+        return Err(SessionOutcomeErr::Fatal(anyhow::anyhow!(
+            "invalid registration response"
+        )));
+    }
+    Ok(resp)
+}
+
 pub struct OriginConnection {
     pub edge_addr: String,
     pub server_name: String,
@@ -76,7 +160,19 @@ impl OriginConnection {
                         t.set_state(self.conn_index, crate::supervisor::ConnState::Disconnected);
                     }
                 }
-                Err(e) => {
+                Err(SessionOutcomeErr::Fatal(e)) => {
+                    if let Some(ref t) = tracker {
+                        t.set_state(self.conn_index, crate::supervisor::ConnState::Disconnected);
+                    }
+                    tracing::error!(
+                        error = %e,
+                        conn_index = self.conn_index,
+                        "fatal origin registration error; stopping retries"
+                    );
+                    self.token.cancel();
+                    return;
+                }
+                Err(SessionOutcomeErr::Retry(e)) => {
                     circuit.record_failure();
                     if let Some(ref t) = tracker {
                         t.set_state(self.conn_index, crate::supervisor::ConnState::Disconnected);
@@ -139,46 +235,51 @@ impl OriginConnection {
     async fn connect_once(
         &self,
         tracker: Option<&crate::supervisor::ConnTracker>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), SessionOutcomeErr> {
         let cfg = self.config.load();
-        let client_config = if cfg.dev_mode {
-            #[cfg(feature = "dev-tls")]
-            {
-                opentun_core::tls::dev_client_config()
-            }
-            #[cfg(not(feature = "dev-tls"))]
-            {
-                opentun_core::tls::client_config_with_ca(
-                    cfg.ca_path.as_deref().map(std::path::Path::new),
-                    cfg.tls_min_version.as_deref(),
-                )?
-            }
-        } else {
-            opentun_core::tls::client_config_with_ca_or_pinned(
-                cfg.ca_path.as_deref().map(std::path::Path::new),
-                cfg.pinned_cert.as_deref().map(std::path::Path::new),
-                cfg.tls_min_version.as_deref(),
-            )?
-        };
-        let quic_client_config =
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_config.as_ref().clone())?;
-        let client_config = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
-        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
-        endpoint.set_default_client_config(client_config);
+        let client_config = build_quic_client_config(
+            cfg.dev_mode,
+            cfg.ca_path.as_deref(),
+            cfg.pinned_cert.as_deref(),
+            cfg.tls_min_version.as_deref(),
+        )
+        .map_err(SessionOutcomeErr::Fatal)?;
 
         // Resolve the edge address from the shared config (edge_url), falling
         // back to the CLI-provided address, so hot-reloaded config takes effect.
         // Note: config changes are applied on the next reconnect attempt.
-        let cfg = self.config.load();
         let edge_url = if cfg.edge_url.is_empty() {
             self.edge_addr.clone()
         } else {
             cfg.edge_url.clone()
         };
-        let addr = resolve_edge_addr(&edge_url).await?;
-        let conn = endpoint.connect(addr, &self.server_name)?.await?;
+        let addr = resolve_edge_addr(&edge_url)
+            .await
+            .map_err(SessionOutcomeErr::Retry)?;
+        let bind_addr: SocketAddr = if addr.is_ipv6() {
+            "[::]:0"
+                .parse()
+                .map_err(|e: std::net::AddrParseError| SessionOutcomeErr::Fatal(e.into()))?
+        } else {
+            "0.0.0.0:0"
+                .parse()
+                .map_err(|e: std::net::AddrParseError| SessionOutcomeErr::Fatal(e.into()))?
+        };
+        let mut endpoint =
+            quinn::Endpoint::client(bind_addr).map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
+        endpoint.set_default_client_config(client_config);
 
-        let (mut send, mut recv) = conn.open_bi().await?;
+        let connecting = endpoint
+            .connect(addr, &self.server_name)
+            .map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
+        let conn = connecting
+            .await
+            .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
         // reload cfg in case it changed; reuse for registration
         let cfg = self.config.load();
         let reg = RegisterConnection {
@@ -200,35 +301,17 @@ impl OriginConnection {
             min_protocol_version: opentun_proto::PROTOCOL_VERSION,
         };
         let conn_uuid = reg.tunnel_id;
-        let env = Envelope::new(
-            MessageKind::RegisterConnection,
-            opentun_proto::encode(&reg)?,
-        );
-        write_frame(&mut send, &env).await?;
+        let reg_bytes =
+            opentun_proto::encode(&reg).map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
+        let env = Envelope::new(MessageKind::RegisterConnection, reg_bytes);
+        write_frame(&mut send, &env)
+            .await
+            .map_err(SessionOutcomeErr::Retry)?;
         // read response
-        let resp_env = read_frame(&mut recv).await?;
-        if resp_env.kind == MessageKind::Error {
-            let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(
-                &resp_env.payload,
-            ) {
-                Ok(p) => p.message,
-                Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
-            };
-            anyhow::bail!("edge registration failed: {}", msg);
-        }
-        if resp_env.kind != MessageKind::RegisterConnectionResponse {
-            anyhow::bail!("unexpected response kind");
-        }
-        if resp_env.version < opentun_proto::PROTOCOL_VERSION {
-            anyhow::bail!("edge protocol version below origin minimum");
-        }
-        let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)?;
-        if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
-            anyhow::bail!("edge requires newer protocol than origin supports");
-        }
-        if opentun_proto::validation::Validate::validate(&resp).is_err() {
-            anyhow::bail!("invalid registration response");
-        }
+        let resp_env = read_frame(&mut recv)
+            .await
+            .map_err(SessionOutcomeErr::Retry)?;
+        let resp = validate_registration_response(resp_env)?;
         let zero_copy = resp.capabilities & opentun_proto::ZERO_COPY != 0;
 
         // Honor the edge's remote-management intent from registration.
@@ -348,7 +431,9 @@ impl OriginConnection {
             }
             conn.close(0u32.into(), b"closed");
             endpoint.close(0u32.into(), b"closed");
-            anyhow::bail!("connection closed unexpectedly")
+            Err(SessionOutcomeErr::Retry(anyhow::anyhow!(
+                "connection closed unexpectedly"
+            )))
         }
     }
 }
@@ -701,11 +786,29 @@ fn apply_remote_config(
     Ok(())
 }
 
+fn has_explicit_port(host_port: &str) -> bool {
+    if host_port.starts_with('[') {
+        host_port.contains("]:")
+    } else {
+        host_port.contains(':')
+    }
+}
+
 pub async fn resolve_edge_addr(s: &str) -> anyhow::Result<std::net::SocketAddr> {
-    if let Ok(addr) = s.parse() {
+    let trimmed = s.trim().strip_prefix("quic://").unwrap_or_else(|| s.trim());
+    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Ok(addr) = host_port.parse() {
         return Ok(addr);
     }
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(s).await?.collect();
+    if let Ok(ip) = host_port.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 4433));
+    }
+    let lookup_target = if has_explicit_port(host_port) {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:4433")
+    };
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&lookup_target).await?.collect();
     // Prefer IPv4 addresses for broader reachability.
     if let Some(a) = addrs.iter().find(|a| a.is_ipv4()).copied() {
         return Ok(a);
@@ -1387,7 +1490,150 @@ mod connection_validation_tests {
     async fn resolve_edge_addr_parses_ip_and_localhost() {
         let ip = resolve_edge_addr("127.0.0.1:4433").await.unwrap();
         assert_eq!(ip, "127.0.0.1:4433".parse::<SocketAddr>().unwrap());
+        let bare_v4 = resolve_edge_addr("127.0.0.1").await.unwrap();
+        assert_eq!(bare_v4, "127.0.0.1:4433".parse::<SocketAddr>().unwrap());
+        let bare_v6 = resolve_edge_addr("::1").await.unwrap();
+        assert_eq!(bare_v6, "[::1]:4433".parse::<SocketAddr>().unwrap());
+        let bracket_v6 = resolve_edge_addr("[::1]").await.unwrap();
+        assert_eq!(bracket_v6, "[::1]:4433".parse::<SocketAddr>().unwrap());
         let host = resolve_edge_addr("localhost:4433").await.unwrap();
         assert_eq!(host.port(), 4433);
+        let bare = resolve_edge_addr("localhost").await.unwrap();
+        assert_eq!(bare.port(), 4433);
+        let quic = resolve_edge_addr("quic://localhost:4433").await.unwrap();
+        assert_eq!(quic.port(), 4433);
+        // Existing explicit port must not get ":4433" appended on failure.
+        let bad_port = resolve_edge_addr("localhost:notaport").await;
+        assert!(bad_port.is_err());
+        assert!(!bad_port.unwrap_err().to_string().contains("4433"));
+    }
+
+    #[test]
+    fn build_quic_client_config_supports_prod_and_dev() {
+        assert!(build_quic_client_config(false, None, None, Some("1.3")).is_ok());
+        #[cfg(feature = "dev-tls")]
+        assert!(build_quic_client_config(true, None, None, None).is_ok());
+    }
+
+    #[test]
+    fn validate_registration_response_distinguishes_fatal_and_retryable_errors() {
+        let fatal_err = Envelope::new(
+            MessageKind::Error,
+            opentun_proto::encode(&opentun_proto::ProtoErrorPayload {
+                code: 401,
+                message: "invalid origin credentials".into(),
+                retryable: false,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            validate_registration_response(fatal_err),
+            Err(SessionOutcomeErr::Fatal(_))
+        ));
+
+        let retry_err = Envelope::new(
+            MessageKind::Error,
+            opentun_proto::encode(&opentun_proto::ProtoErrorPayload {
+                code: 503,
+                message: "edge cordoned".into(),
+                retryable: true,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            validate_registration_response(retry_err),
+            Err(SessionOutcomeErr::Retry(_))
+        ));
+
+        let raw_err = Envelope::new(MessageKind::Error, b"denied".to_vec());
+        assert!(matches!(
+            validate_registration_response(raw_err),
+            Err(SessionOutcomeErr::Fatal(_))
+        ));
+
+        let unexpected = Envelope::new(MessageKind::Heartbeat, vec![]);
+        assert!(matches!(
+            validate_registration_response(unexpected),
+            Err(SessionOutcomeErr::Retry(_))
+        ));
+    }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn origin_connection_stops_retrying_on_fatal_registration_error() {
+        opentun_core::tls::install_crypto();
+        let srv_tls = opentun_core::tls::dev_server_config();
+        let quic_srv =
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls.as_ref().clone()).unwrap();
+        let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_srv));
+        let srv_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+        let srv_task = tokio::spawn(async move {
+            if let Some(inc) = srv_ep.accept().await {
+                attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let conn = inc.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let mut lb = [0u8; 4];
+                recv.read_exact(&mut lb).await.unwrap();
+                let mut pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+                recv.read_exact(&mut pl).await.unwrap();
+                let err_env = Envelope::new(
+                    MessageKind::Error,
+                    opentun_proto::encode(&opentun_proto::ProtoErrorPayload {
+                        code: 401,
+                        message: "invalid origin credentials".into(),
+                        retryable: false,
+                    })
+                    .unwrap(),
+                );
+                let b = opentun_proto::encode(&err_env).unwrap();
+                send.write_all(&(b.len() as u32).to_be_bytes())
+                    .await
+                    .unwrap();
+                send.write_all(&b).await.unwrap();
+                send.flush().await.unwrap();
+                let _ = send.finish();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+
+        let token = CancellationToken::new();
+        let tracker = crate::supervisor::ConnTracker::new();
+        let cfg = opentun_core::config::shared_config(OriginConfig {
+            edge_url: srv_addr.to_string(),
+            dev_mode: true,
+            account_tag: "acme".into(),
+            tunnel_secret: "wrong".into(),
+            ..Default::default()
+        });
+        let oc = OriginConnection {
+            edge_addr: srv_addr.to_string(),
+            server_name: "localhost".into(),
+            conn_index: 0,
+            config: cfg,
+            token: token.clone(),
+            http_upstream: None,
+            ingress: None,
+            reload_status: None,
+            config_notify: None,
+        };
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            oc.run_with_tracker(Some(tracker.clone())),
+        )
+        .await
+        .expect("OriginConnection should exit immediately on fatal registration error");
+
+        assert!(token.is_cancelled());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            tracker.get_state(0),
+            Some(crate::supervisor::ConnState::Disconnected)
+        );
+        let _ = srv_task.await;
     }
 }

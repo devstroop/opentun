@@ -2261,6 +2261,7 @@ name = "opentun-client"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "askama",
  "bytes",
  "clap",
  "futures-util",
@@ -2268,9 +2269,12 @@ dependencies = [
  "opentun-proto",
  "quinn",
  "rustls",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.24.0",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

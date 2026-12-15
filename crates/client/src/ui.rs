@@ -790,6 +790,228 @@ mod tests {
 
         state.dismiss_onboarding();
         assert!(!state.first_run_onboarding_pending);
+
+        // Empty services, UDP, WebSocketFallback, inactive profile, percent decoding
+        let mut ws_state = ClientUiState {
+            transport: TransportMode::WebSocketFallback,
+            profiles: vec![
+                ClientProfile {
+                    id: "p1".into(),
+                    name: "Active Org".into(),
+                    edge_addr: "127.0.0.1:4433".into(),
+                    sso_provider: "OIDC".into(),
+                    active: true,
+                },
+                ClientProfile {
+                    id: "p2".into(),
+                    name: "Backup Org".into(),
+                    edge_addr: "edge2.internal:4433".into(),
+                    sso_provider: "SAML".into(),
+                    active: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(render_client_ui_html_with_state(&ws_state).contains("WebSocket Fallback"));
+        assert!(render_services_rows_html(&ws_state).contains("No active Service Connections."));
+        ws_state.connect_service(
+            "DNS",
+            "dns.internal:53",
+            "127.0.0.1:5353",
+            ServiceProtocol::Udp,
+        );
+        assert!(render_services_rows_html(&ws_state).contains("UDP"));
+        let profiles_html = render_profiles_rows_html(&ws_state);
+        assert!(profiles_html.contains("Active"));
+        assert!(profiles_html.contains("Saved"));
+        assert_eq!(percent_decode("a+b%20c%ZZ"), "a b c%ZZ");
+    }
+
+    async fn send_raw(addr: SocketAddr, req: &[u8]) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req).await.unwrap();
+        stream.flush().await.unwrap();
+        let _ = stream.shutdown().await;
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn client_ui_http_server_routes_and_error_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let state = Arc::new(Mutex::new(ClientUiState {
+            allowed_targets: vec!["db.internal:5432".to_string()],
+            ..Default::default()
+        }));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let s2 = shutdown.clone();
+        let srv = tokio::spawn(async move { serve_client_ui(addr, state, s2).await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Clean empty close should not break server
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(stream);
+
+        // GET routes
+        for (path, expected) in [
+            ("/", "Opentun Client"),
+            ("/ui?tab=services", "Opentun Client"),
+            ("/ui/partials/services", "No active Service Connections."),
+            ("/ui/partials/private-network", "Split-Tunnel VPN"),
+            ("/ui/partials/profiles", "Default Organization"),
+            ("/api/state", "\"edge_addr\""),
+        ] {
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let resp = send_raw(addr, req.as_bytes()).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{path}: {resp}");
+            assert!(resp.contains(expected), "{path}: {resp}");
+        }
+
+        // Form POST /ui/actions/services (valid & invalid)
+        let form =
+            "name=Form+UDP&target=db.internal%3A5432&local_listen=127.0.0.1%3A9999&protocol=udp";
+        let resp = send_raw(
+            addr,
+            format!(
+                "POST /ui/actions/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+                form.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains("Form UDP"));
+        assert!(resp.contains("UDP"));
+
+        let bad_form = "name=MissingTarget&target=";
+        let resp = send_raw(
+            addr,
+            format!(
+                "POST /ui/actions/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_form}",
+                bad_form.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        // Private network & onboarding actions (UI + JSON API)
+        let resp = send_raw(
+            addr,
+            b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nenabled=1",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains("Connected"));
+
+        let resp = send_raw(
+            addr,
+            b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nfoo",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let resp = send_raw(
+            addr,
+            b"POST /ui/actions/onboarding/dismiss HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+
+        let resp = send_raw(
+            addr,
+            b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let resp = send_raw(
+            addr,
+            b"POST /api/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"enabled\":false}",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains("\"enabled\":false"));
+
+        let resp = send_raw(
+            addr,
+            b"POST /api/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let resp = send_raw(
+            addr,
+            b"POST /api/onboarding/dismiss HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+
+        // 404
+        let resp = send_raw(
+            addr,
+            b"GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "resp={resp}");
+
+        // Parser error cases: 413, conflicting TE+CL, incomplete body, malformed request line, 431
+        let resp = send_raw(
+            addr,
+            b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "resp={resp}"
+        );
+
+        let resp = send_raw(
+            addr,
+            b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let resp = send_raw(
+            addr,
+            b"POST /api/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhi",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let resp = send_raw(addr, b"BADLINE\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let prefix = "GET / HTTP/1.1\r\nHost: ";
+        let suffix = "\r\nConnection: close\r\n\r\n";
+        let exact_hdr = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(MAX_HEADER_BYTES - prefix.len() - suffix.len())
+        );
+        assert_eq!(exact_hdr.len(), MAX_HEADER_BYTES);
+        let resp = send_raw(addr, exact_hdr.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+
+        let huge_hdr = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(MAX_HEADER_BYTES - prefix.len() - suffix.len() + 1)
+        );
+        assert_eq!(huge_hdr.len(), MAX_HEADER_BYTES + 1);
+        let resp = send_raw(addr, huge_hdr.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "resp={resp}"
+        );
+
+        shutdown.cancel();
+        let _ = srv.await;
     }
 
     #[tokio::test]

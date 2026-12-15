@@ -23,6 +23,10 @@ use opentun_proto::{
 };
 use quinn::crypto::rustls::QuicClientConfig;
 
+use crate::connection::{
+    build_quic_client_config, resolve_edge_addr as resolve_edge_socket,
+    validate_registration_response, SessionOutcomeErr,
+};
 use crate::ingress::IngressTable;
 use crate::management::{serve_management_with_shutdown, ManagementConfig};
 use crate::supervisor::{ConnTracker, OriginSupervisor, ReloadStatus};
@@ -57,6 +61,13 @@ pub struct Args {
     service_token: Option<String>,
     #[arg(long, alias = "dev", alias = "dev_mode", alias = "dev-mode")]
     dev_mode: bool,
+    // TLS
+    #[arg(long, aliases = ["ca", "ca-cert", "ca-bundle"])]
+    ca_path: Option<PathBuf>,
+    #[arg(long, aliases = ["pinned-cert"])]
+    pinned_cert: Option<PathBuf>,
+    #[arg(long, aliases = ["tls-min", "min-tls-version"])]
+    tls_min_version: Option<String>,
     // management / observability
     #[arg(long, default_value = "127.0.0.1:20241", aliases = ["management-address", "management-addr", "management", "metrics"])]
     management_listen: String,
@@ -369,23 +380,27 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     // Client-access bridge mode.
     use rand::RngCore;
-    let (addr, service_token, target) = prepare_client_access_config(&args)?;
+    let setup = prepare_client_access_config(&args).await?;
     let mut tunnel_id = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut tunnel_id);
-    let tls_cfg = dev_client_config();
-    let client_config = build_client_access_quic_config(tls_cfg)?;
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
-    endpoint.set_default_client_config(client_config);
+    let bind_addr: SocketAddr = if setup.addr.is_ipv6() {
+        "[::]:0".parse()?
+    } else {
+        "0.0.0.0:0".parse()?
+    };
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(setup.client_config);
 
     let backoff =
         opentun_core::reconnect::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
     let loop_res = run_client_access_loop(
         &endpoint,
-        addr,
+        setup.addr,
+        &setup.server_name,
         &args.account,
-        &service_token,
+        &setup.service_token,
         tunnel_id,
-        &target,
+        &setup.target,
         &shutdown,
         backoff,
     )
@@ -395,7 +410,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     loop_res
 }
 
-fn prepare_client_access_config(args: &Args) -> anyhow::Result<(SocketAddr, String, String)> {
+struct ClientAccessSetup {
+    addr: SocketAddr,
+    server_name: String,
+    service_token: String,
+    target: String,
+    client_config: quinn::ClientConfig,
+}
+
+async fn prepare_client_access_config(args: &Args) -> anyhow::Result<ClientAccessSetup> {
     let service_token = args.service_token.clone().unwrap_or_default();
     if service_token.is_empty() && !args.dev_mode {
         anyhow::bail!(
@@ -403,7 +426,8 @@ fn prepare_client_access_config(args: &Args) -> anyhow::Result<(SocketAddr, Stri
              Pass --service-token or run with --dev-mode for development."
         );
     }
-    let addr: SocketAddr = args.edge.parse()?;
+    let server_name = edge_server_name(&args.edge)?;
+    let addr = resolve_edge_socket(&args.edge).await?;
     if args.dev_mode {
         if !addr.ip().is_loopback() {
             anyhow::bail!("dev mode is not allowed for non-loopback edge targets");
@@ -415,13 +439,45 @@ fn prepare_client_access_config(args: &Args) -> anyhow::Result<(SocketAddr, Stri
     } else {
         args.target.clone()
     };
-    Ok((addr, service_token, target))
+    let (file_ca, file_pinned, file_tls_min) = if let Some(path) = &args.config {
+        match load_toml::<OriginConfig>(path) {
+            Ok(c) => (c.ca_path, c.pinned_cert, c.tls_min_version),
+            Err(_) => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    let ca_path = args
+        .ca_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or(file_ca);
+    let pinned_cert = args
+        .pinned_cert
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or(file_pinned);
+    let tls_min = args.tls_min_version.clone().or(file_tls_min);
+    let client_config = build_quic_client_config(
+        args.dev_mode,
+        ca_path.as_deref(),
+        pinned_cert.as_deref(),
+        tls_min.as_deref(),
+    )?;
+    Ok(ClientAccessSetup {
+        addr,
+        server_name,
+        service_token,
+        target,
+        client_config,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_client_access_loop(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
+    server_name: &str,
     account: &str,
     service_token: &str,
     tunnel_id: [u8; 16],
@@ -436,6 +492,7 @@ async fn run_client_access_loop(
         match run_client_access_session(
             endpoint,
             addr,
+            server_name,
             account,
             service_token,
             tunnel_id,
@@ -446,8 +503,8 @@ async fn run_client_access_loop(
         .await
         {
             Ok(()) => return Ok(()),
-            Err(ClientAccessSessionErr::Fatal(e)) => return Err(e),
-            Err(ClientAccessSessionErr::Retry(e)) => {
+            Err(SessionOutcomeErr::Fatal(e)) => return Err(e),
+            Err(SessionOutcomeErr::Retry(e)) => {
                 if shutdown.is_cancelled() {
                     return Ok(());
                 }
@@ -466,39 +523,24 @@ async fn run_client_access_loop(
     }
 }
 
-enum ClientAccessSessionErr {
-    Fatal(anyhow::Error),
-    Retry(anyhow::Error),
-}
-
-fn build_client_access_quic_config(
-    client_config: Arc<rustls::ClientConfig>,
-) -> anyhow::Result<quinn::ClientConfig> {
-    let quic_client_config = QuicClientConfig::try_from(client_config.as_ref().clone())?;
-    let mut cfg = quinn::ClientConfig::new(std::sync::Arc::new(quic_client_config));
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    cfg.transport_config(Arc::new(transport));
-    Ok(cfg)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_client_access_session(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
+    server_name: &str,
     account: &str,
     service_token: &str,
     tunnel_id: [u8; 16],
     target: &str,
     shutdown: &opentun_core::CancellationToken,
     backoff: &mut opentun_core::reconnect::Backoff,
-) -> Result<(), ClientAccessSessionErr> {
+) -> Result<(), SessionOutcomeErr> {
     let connecting = endpoint
-        .connect(addr, "localhost")
-        .map_err(|e| ClientAccessSessionErr::Fatal(e.into()))?;
+        .connect(addr, server_name)
+        .map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
     let conn = tokio::select! {
         _ = shutdown.cancelled() => return Ok(()),
-        res = connecting => res.map_err(|e| ClientAccessSessionErr::Retry(e.into()))?,
+        res = connecting => res.map_err(|e| SessionOutcomeErr::Retry(e.into()))?,
     };
     tracing::info!("connected to edge");
 
@@ -512,7 +554,7 @@ async fn run_client_access_session(
         config_hash: 0,
         options: ConnectionOptions {
             client_version: "0.1.0".into(),
-            os_arch: "x86_64".into(),
+            os_arch: std::env::consts::ARCH.into(),
             replace_existing: false,
             compression_quality: 0,
             num_previous_attempts: 0,
@@ -520,44 +562,43 @@ async fn run_client_access_session(
         capabilities: 0,
         min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
-    let reg_bytes =
-        opentun_proto::encode(&reg).map_err(|e| ClientAccessSessionErr::Fatal(e.into()))?;
+    let reg_bytes = opentun_proto::encode(&reg).map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
     let env = Envelope::new(MessageKind::RegisterConnection, reg_bytes);
-    let bytes = opentun_proto::encode(&env).map_err(|e| ClientAccessSessionErr::Fatal(e.into()))?;
+    let bytes = opentun_proto::encode(&env).map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
 
     let mut streams = tokio::task::JoinSet::new();
     let stream_sem = Arc::new(tokio::sync::Semaphore::new(256));
 
-    let session_res: Result<(), ClientAccessSessionErr> = async {
+    let session_res: Result<(), SessionOutcomeErr> = async {
         let handshake = async {
             let (mut send, mut recv) = conn
                 .open_bi()
                 .await
-                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
             send.write_all(&(bytes.len() as u32).to_be_bytes())
                 .await
-                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
             send.write_all(&bytes)
                 .await
-                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
             send.flush()
                 .await
-                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
 
             let mut buf = [0u8; 4];
             recv.read_exact(&mut buf)
                 .await
-                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
             let len = u32::from_be_bytes(buf) as usize;
             if len > opentun_proto::MAX_FRAME_SIZE {
-                return Err(ClientAccessSessionErr::Retry(anyhow::anyhow!(
+                return Err(SessionOutcomeErr::Retry(anyhow::anyhow!(
                     "frame too large: {len}"
                 )));
             }
             let mut payload = vec![0u8; len];
             recv.read_exact(&mut payload)
                 .await
-                .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
+                .map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
             Ok((send, recv, payload))
         };
         let (send, recv, payload) = tokio::select! {
@@ -565,35 +606,8 @@ async fn run_client_access_session(
             res = handshake => res?,
         };
         let resp_env: Envelope =
-            opentun_proto::decode(&payload).map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
-        if resp_env.kind == MessageKind::Error {
-            let msg = match opentun_proto::decode::<opentun_proto::ProtoErrorPayload>(&resp_env.payload)
-            {
-                Ok(p) => p.message,
-                Err(_) => String::from_utf8_lossy(&resp_env.payload).into_owned(),
-            };
-            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
-                "edge registration failed: {}",
-                msg
-            )));
-        }
-        if resp_env.version < opentun_proto::PROTOCOL_VERSION {
-            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
-                "edge protocol version below origin minimum"
-            )));
-        }
-        let resp: RegisterConnectionResponse = opentun_proto::decode(&resp_env.payload)
-            .map_err(|e| ClientAccessSessionErr::Retry(e.into()))?;
-        if opentun_proto::PROTOCOL_VERSION < resp.min_protocol_version {
-            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
-                "edge requires newer protocol than origin supports"
-            )));
-        }
-        if opentun_proto::validation::Validate::validate(&resp).is_err() {
-            return Err(ClientAccessSessionErr::Fatal(anyhow::anyhow!(
-                "invalid registration response"
-            )));
-        }
+            opentun_proto::decode(&payload).map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
+        let resp = validate_registration_response(resp_env)?;
         tracing::info!(?resp, "registered");
         backoff.reset();
         drop(send);
@@ -636,7 +650,7 @@ async fn run_client_access_session(
                             });
                         }
                         Err(e) => {
-                            return Err(ClientAccessSessionErr::Retry(e.into()));
+                            return Err(SessionOutcomeErr::Retry(e.into()));
                         }
                     }
                 }
@@ -647,8 +661,8 @@ async fn run_client_access_session(
 
     let close_reason: &[u8] = match &session_res {
         Ok(()) => b"shutdown",
-        Err(ClientAccessSessionErr::Fatal(_)) => b"fatal",
-        Err(ClientAccessSessionErr::Retry(_)) => b"reconnect",
+        Err(SessionOutcomeErr::Fatal(_)) => b"fatal",
+        Err(SessionOutcomeErr::Retry(_)) => b"reconnect",
     };
     conn.close(0u32.into(), close_reason);
     streams.shutdown().await;
@@ -1122,11 +1136,7 @@ mod edge_server_name_tests {
     #[cfg(feature = "dev-tls")]
     #[tokio::test]
     async fn client_access_session_keeps_alive_retries_on_drop_and_stops_on_error_or_shutdown() {
-        opentun_core::tls::install_crypto();
-        let tls_cfg = super::dev_client_config();
-        let quic_cfg = super::build_client_access_quic_config(tls_cfg).unwrap();
-        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(quic_cfg);
+        let endpoint = test_quic_client_endpoint();
 
         // Mock QUIC edge server: session 1 drops with close (Retry), session 2 returns Error frame (Fatal).
         let srv_tls = opentun_core::tls::dev_server_config();
@@ -1200,6 +1210,7 @@ mod edge_server_name_tests {
         let first = super::run_client_access_session(
             &endpoint,
             srv_addr,
+            "localhost",
             "dev",
             "sec",
             [1u8; 16],
@@ -1208,14 +1219,12 @@ mod edge_server_name_tests {
             &mut backoff,
         )
         .await;
-        assert!(matches!(
-            first,
-            Err(super::ClientAccessSessionErr::Retry(_))
-        ));
+        assert!(matches!(first, Err(super::SessionOutcomeErr::Retry(_))));
 
         let second = super::run_client_access_session(
             &endpoint,
             srv_addr,
+            "localhost",
             "dev",
             "wrong",
             [1u8; 16],
@@ -1224,20 +1233,19 @@ mod edge_server_name_tests {
             &mut backoff,
         )
         .await;
-        assert!(matches!(
-            second,
-            Err(super::ClientAccessSessionErr::Fatal(_))
-        ));
+        assert!(matches!(second, Err(super::SessionOutcomeErr::Fatal(_))));
         let _ = srv_task.await;
     }
 
-    #[test]
-    fn prepare_client_access_config_validates_auth_dev_and_target() {
+    #[tokio::test]
+    async fn prepare_client_access_config_validates_auth_dev_dns_sni_and_target() {
         use clap::Parser;
         let missing_auth =
             super::Args::try_parse_from(["opentun-origin", "--url", "http://127.0.0.1:5500"])
                 .unwrap();
-        assert!(super::prepare_client_access_config(&missing_auth).is_err());
+        assert!(super::prepare_client_access_config(&missing_auth)
+            .await
+            .is_err());
 
         let non_loopback_dev = super::Args::try_parse_from([
             "opentun-origin",
@@ -1246,37 +1254,49 @@ mod edge_server_name_tests {
             "203.0.113.1:4433",
         ])
         .unwrap();
-        assert!(super::prepare_client_access_config(&non_loopback_dev).is_err());
+        assert!(super::prepare_client_access_config(&non_loopback_dev)
+            .await
+            .is_err());
 
         let ok_url = super::Args::try_parse_from([
             "opentun-origin",
             "--dev-mode",
+            "--edge",
+            "localhost",
             "--url",
             "http://127.0.0.1:5500",
         ])
         .unwrap();
-        let (addr, token, target) = super::prepare_client_access_config(&ok_url).unwrap();
-        assert_eq!(addr, "127.0.0.1:4433".parse().unwrap());
-        assert!(token.is_empty());
-        assert_eq!(target, "127.0.0.1:5500");
+        let s1 = super::prepare_client_access_config(&ok_url).await.unwrap();
+        assert_eq!(s1.addr.port(), 4433);
+        assert!(s1.addr.ip().is_loopback());
+        assert_eq!(s1.server_name, "localhost");
+        assert!(s1.service_token.is_empty());
+        assert_eq!(s1.target, "127.0.0.1:5500");
 
         let ok_token = super::Args::try_parse_from([
             "opentun-origin",
+            "--edge",
+            "quic://localhost:4433",
             "--service-token",
             "tok",
             "--target",
             "127.0.0.1:9000",
         ])
         .unwrap();
-        let (_, token2, target2) = super::prepare_client_access_config(&ok_token).unwrap();
-        assert_eq!(token2, "tok");
-        assert_eq!(target2, "127.0.0.1:9000");
+        let s2 = super::prepare_client_access_config(&ok_token)
+            .await
+            .unwrap();
+        assert_eq!(s2.addr.port(), 4433);
+        assert_eq!(s2.server_name, "localhost");
+        assert_eq!(s2.service_token, "tok");
+        assert_eq!(s2.target, "127.0.0.1:9000");
     }
 
     #[cfg(feature = "dev-tls")]
     fn test_quic_client_endpoint() -> quinn::Endpoint {
         opentun_core::tls::install_crypto();
-        let quic_cfg = super::build_client_access_quic_config(super::dev_client_config()).unwrap();
+        let quic_cfg = super::build_quic_client_config(true, None, None, None).unwrap();
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
         endpoint.set_default_client_config(quic_cfg);
         endpoint
@@ -1377,6 +1397,7 @@ mod edge_server_name_tests {
         let res = super::run_client_access_loop(
             &endpoint,
             srv_addr,
+            "localhost",
             "dev",
             "sec",
             [2u8; 16],
@@ -1395,6 +1416,7 @@ mod edge_server_name_tests {
         let ok = super::run_client_access_loop(
             &endpoint,
             srv_addr,
+            "localhost",
             "dev",
             "sec",
             [2u8; 16],
@@ -1551,6 +1573,7 @@ mod edge_server_name_tests {
             let res = super::run_client_access_session(
                 &endpoint,
                 srv_addr,
+                "localhost",
                 "dev",
                 "sec",
                 [3u8; 16],
@@ -1560,9 +1583,9 @@ mod edge_server_name_tests {
             )
             .await;
             if expected_fatal {
-                assert!(matches!(res, Err(super::ClientAccessSessionErr::Fatal(_))));
+                assert!(matches!(res, Err(super::SessionOutcomeErr::Fatal(_))));
             } else {
-                assert!(matches!(res, Err(super::ClientAccessSessionErr::Retry(_))));
+                assert!(matches!(res, Err(super::SessionOutcomeErr::Retry(_))));
             }
         }
 
@@ -1574,6 +1597,7 @@ mod edge_server_name_tests {
         let res5 = super::run_client_access_session(
             &endpoint,
             srv_addr,
+            "localhost",
             "dev",
             "sec",
             [3u8; 16],
@@ -1624,6 +1648,15 @@ fn build_origin_config_from_args(args: &Args) -> (OriginConfig, Option<PathBuf>)
         .filter(|s| !s.is_empty())
     {
         cfg.tunnel_id = tid.to_string();
+    }
+    if let Some(ca) = &args.ca_path {
+        cfg.ca_path = Some(ca.to_string_lossy().into_owned());
+    }
+    if let Some(pin) = &args.pinned_cert {
+        cfg.pinned_cert = Some(pin.to_string_lossy().into_owned());
+    }
+    if let Some(min) = &args.tls_min_version {
+        cfg.tls_min_version = Some(min.clone());
     }
     (cfg, watch_path)
 }

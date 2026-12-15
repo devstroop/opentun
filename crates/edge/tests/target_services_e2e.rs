@@ -4,7 +4,7 @@ use opentun_core::tls::dev_client_config;
 use opentun_edge::registry::EdgeState;
 use opentun_edge::server::{run_edge, EdgeConfig};
 use opentun_origin::ingress::{IngressRule, IngressTable};
-use opentun_origin::{run_origin, SharedIngress};
+use opentun_origin::{run_origin_with_secret, SharedIngress};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,6 +56,12 @@ async fn run_e2e(service_url: &str) -> String {
     let tunnel_id = [9u8; 16];
     let state = Arc::new(EdgeState::new());
     state.claim_hostname("dev", "example.com", tunnel_id);
+    state.admin_registry.register_provisioned_tunnel(
+        tunnel_id,
+        "target-services-e2e".into(),
+        "dev".into(),
+        "test-secret",
+    );
 
     let edge_cfg = EdgeConfig {
         quic_listen: quic_addr,
@@ -71,7 +77,13 @@ async fn run_e2e(service_url: &str) -> String {
         ..Default::default()
     };
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));
-    tokio::spawn(run_origin(quic_addr, tunnel_id, shared, "dev".into()));
+    tokio::spawn(run_origin_with_secret(
+        quic_addr,
+        tunnel_id,
+        shared,
+        "dev".into(),
+        Some(b"test-secret".to_vec()),
+    ));
 
     let connector = tokio_rustls::TlsConnector::from(dev_client_config());
     let req = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
@@ -209,6 +221,12 @@ async fn ws_upgrade_target() {
     let tunnel_id = [11u8; 16];
     let state = Arc::new(EdgeState::new());
     state.claim_hostname("dev", "example.com", tunnel_id);
+    state.admin_registry.register_provisioned_tunnel(
+        tunnel_id,
+        "ws-upgrade-e2e".into(),
+        "dev".into(),
+        "test-secret",
+    );
     let edge_cfg = EdgeConfig {
         quic_listen: quic_addr,
         eyeball_listen: eyeball_addr,
@@ -222,7 +240,13 @@ async fn ws_upgrade_target() {
         ..Default::default()
     };
     let shared: SharedIngress = Arc::new(ArcSwap::from_pointee(ingress_table));
-    tokio::spawn(run_origin(quic_addr, tunnel_id, shared, "dev".into()));
+    tokio::spawn(run_origin_with_secret(
+        quic_addr,
+        tunnel_id,
+        shared,
+        "dev".into(),
+        Some(b"test-secret".to_vec()),
+    ));
 
     let connector = tokio_rustls::TlsConnector::from(dev_client_config());
     // wait for registration

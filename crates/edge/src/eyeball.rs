@@ -13,7 +13,6 @@ use opentun_proto::{
     self, BodyChunk, BodyEnd, Envelope, HttpRequestHead, HttpResponseHead, MessageKind,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -21,14 +20,10 @@ use tokio_util::codec::Framed;
 
 #[cfg(feature = "dev-tls")]
 #[allow(unreachable_code)]
-pub async fn run_eyeball_listener(listen: SocketAddr, state: Arc<EdgeState>) -> anyhow::Result<()> {
-    let listener = match TcpListener::bind(listen).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(%e, "bind eyeball listener");
-            return Err(e.into());
-        }
-    };
+pub async fn run_eyeball_listener(
+    listener: TcpListener,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<()> {
     let acceptor = TlsAcceptor::from(dev_server_config());
     loop {
         let (tcp, _) = match listener.accept().await {
@@ -56,8 +51,11 @@ pub async fn run_eyeball_listener(listen: SocketAddr, state: Arc<EdgeState>) -> 
 }
 
 #[cfg(not(feature = "dev-tls"))]
-pub async fn run_eyeball_listener(listen: SocketAddr, state: Arc<EdgeState>) -> anyhow::Result<()> {
-    let _ = (listen, state);
+pub async fn run_eyeball_listener(
+    _listener: TcpListener,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<()> {
+    let _ = state;
     Err(anyhow::anyhow!(
         "dev-tls feature is required for run_eyeball_listener without configured certificates"
     ))

@@ -10,14 +10,46 @@ use http_body_util::{BodyExt, Full};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn wants_html(headers: &HeaderMap) -> bool {
-    headers
+    let Some(accept) = headers
         .get(http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
-        .map(|accept| {
-            let lower = accept.to_ascii_lowercase();
-            lower.contains("text/html") || lower.contains("application/xhtml+xml")
-        })
-        .unwrap_or(false)
+    else {
+        return false;
+    };
+
+    let mut html_q = 0.0_f32;
+    let mut non_html_q = 0.0_f32;
+
+    for raw_item in accept.split(',') {
+        let mut parts = raw_item.split(';');
+        let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        if media.is_empty() {
+            continue;
+        }
+        let mut q = 1.0_f32;
+        for param in parts {
+            if let Some((name, val)) = param.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("q") {
+                    if let Ok(parsed) = val.trim().parse::<f32>() {
+                        if parsed.is_finite() {
+                            q = parsed.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+        if media == "text/html" || media == "application/xhtml+xml" {
+            if q > html_q {
+                html_q = q;
+            }
+        } else if media == "application/json" || media == "text/plain" {
+            if q > non_html_q {
+                non_html_q = q;
+            }
+        }
+    }
+
+    html_q > 0.0 && html_q >= non_html_q
 }
 
 pub fn generate_ray_id() -> String {
@@ -137,6 +169,18 @@ mod tests {
             HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9"),
         );
         assert!(wants_html(&h));
+
+        h.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json, text/html;q=0"),
+        );
+        assert!(!wants_html(&h));
+
+        h.insert(
+            http::header::ACCEPT,
+            HeaderValue::from_static("application/json, text/html;q=0.5"),
+        );
+        assert!(!wants_html(&h));
     }
 
     #[test]

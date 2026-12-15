@@ -673,9 +673,13 @@ pub async fn serve_client_ui(
                                 .ok()
                                 .map(|r| r.enabled)
                                 .or_else(|| {
-                                    parse_form_urlencoded(body)
-                                        .get("enabled")
-                                        .map(|v| v == "true" || v == "1")
+                                    parse_form_urlencoded(body).get("enabled").and_then(|v| {
+                                        match v.trim() {
+                                            "true" | "1" => Some(true),
+                                            "false" | "0" => Some(false),
+                                            _ => None,
+                                        }
+                                    })
                                 });
                             if let Some(en) = enabled {
                                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -927,6 +931,13 @@ mod tests {
         let resp = send_raw(
             addr,
             b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nfoo",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+
+        let resp = send_raw(
+            addr,
+            b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\nConnection: close\r\n\r\nenabled=treu",
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");

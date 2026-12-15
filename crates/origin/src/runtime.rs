@@ -38,6 +38,8 @@ pub struct Args {
     #[arg(short, long)]
     config: Option<PathBuf>,
     // multi-ha / config mode
+    #[arg(long)]
+    tunnel_id: Option<String>,
     #[arg(long, default_value = "dev")]
     account_tag: String,
     #[arg(long, default_value = "secret")]
@@ -323,7 +325,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     if !client_access_mode {
         // Multi-HA / config-managed mode (preserves prior features).
-        let (cfg, watch_path) = if let Some(path) = &args.config {
+        let (mut cfg, watch_path) = if let Some(path) = &args.config {
             match load_toml::<OriginConfig>(path) {
                 Ok(c) => (c, Some(path.clone())),
                 Err(e) => {
@@ -352,6 +354,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 None,
             )
         };
+        if let Some(tid) = args
+            .tunnel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.tunnel_id = tid.to_string();
+        }
         let server_name = edge_server_name(&args.edge)?;
 
         let store = shared_config(cfg);

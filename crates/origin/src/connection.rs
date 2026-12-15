@@ -186,7 +186,7 @@ impl OriginConnection {
                 account_tag: cfg.account_tag.clone(),
                 tunnel_secret: cfg.tunnel_secret.as_bytes().to_vec(),
             },
-            tunnel_id: parse_tunnel_id(&format!("{}:{}", cfg.tunnel_id, self.conn_index)),
+            tunnel_id: resolve_tunnel_id(&cfg.tunnel_id, self.conn_index),
             conn_index: self.conn_index,
             config_hash: 0,
             options: ConnectionOptions {
@@ -714,6 +714,23 @@ pub async fn resolve_edge_addr(s: &str) -> anyhow::Result<std::net::SocketAddr> 
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no addresses resolved for {}", s))
+}
+
+fn decode_hex_16(s: &str) -> Option<[u8; 16]> {
+    let trimmed = s.trim();
+    if trimmed.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn resolve_tunnel_id(tunnel_id: &str, conn_index: u8) -> [u8; 16] {
+    decode_hex_16(tunnel_id)
+        .unwrap_or_else(|| parse_tunnel_id(&format!("{tunnel_id}:{conn_index}")))
 }
 
 fn parse_tunnel_id(s: &str) -> [u8; 16] {
@@ -1280,6 +1297,17 @@ mod connection_validation_tests {
         let b = parse_tunnel_id("tun-1:1");
         assert_eq!(a, parse_tunnel_id("tun-1:0"));
         assert_ne!(a, b);
+        let provisioned = "0123456789abcdef0123456789abcdef";
+        let resolved = resolve_tunnel_id(provisioned, 0);
+        assert_eq!(
+            resolved,
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef,
+            ]
+        );
+        assert_eq!(resolve_tunnel_id(provisioned, 2), resolved);
+        assert_eq!(resolve_tunnel_id("tun-1", 0), a);
 
         let initial = OriginConfig {
             edge_url: "127.0.0.1:4433".into(),

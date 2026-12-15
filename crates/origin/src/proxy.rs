@@ -985,6 +985,16 @@ pub async fn run_origin(
     ingress: SharedIngress,
     account_tag: String,
 ) {
+    run_origin_with_secret(edge_addr, tunnel_id, ingress, account_tag, None).await;
+}
+
+pub async fn run_origin_with_secret(
+    edge_addr: std::net::SocketAddr,
+    tunnel_id: [u8; 16],
+    ingress: SharedIngress,
+    account_tag: String,
+    tunnel_secret_override: Option<Vec<u8>>,
+) {
     // Retain a strong reference for the lifetime of this origin so the
     // weakly-held health-check task is not silently terminated while the
     // origin is still running.
@@ -1052,9 +1062,14 @@ pub async fn run_origin(
             }
         };
         let mut framed = Framed::new(stream, FrameCodec::new());
-        let tunnel_secret = std::env::var("OPENTUN_TUNNEL_SECRET")
-            .map(|s| s.into_bytes())
-            .unwrap_or_else(|_| {
+        let tunnel_secret = tunnel_secret_override
+            .clone()
+            .or_else(|| {
+                std::env::var("OPENTUN_TUNNEL_SECRET")
+                    .ok()
+                    .map(|s| s.into_bytes())
+            })
+            .unwrap_or_else(|| {
                 let mut buf = vec![0u8; 32];
                 if let Err(e) = getrandom::getrandom(&mut buf) {
                     tracing::error!(%e, "getrandom failed; set OPENTUN_TUNNEL_SECRET");

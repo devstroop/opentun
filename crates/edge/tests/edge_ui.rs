@@ -2,8 +2,8 @@
 
 use opentun_control::policy::OidcConfig;
 use opentun_core::tls::dev_client_config;
+use opentun_edge::eyeball::run_eyeball_listener;
 use opentun_edge::registry::EdgeState;
-use opentun_edge::server::{run_edge, EdgeConfig};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,21 +11,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 async fn spawn_test_edge(state: Arc<EdgeState>) -> SocketAddr {
-    let quic_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let quic_addr = quic_listener.local_addr().unwrap();
-    drop(quic_listener);
-
     let eyeball_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let eyeball_addr = eyeball_listener.local_addr().unwrap();
-    drop(eyeball_listener);
-
-    let edge_cfg = EdgeConfig {
-        quic_listen: quic_addr,
-        eyeball_listen: eyeball_addr,
-        access_token: None,
-        access_token_hash: None,
-    };
-    tokio::spawn(run_edge(edge_cfg, state));
+    tokio::spawn(async move {
+        let _ = run_eyeball_listener(eyeball_listener, state).await;
+    });
     eyeball_addr
 }
 

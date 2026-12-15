@@ -1,0 +1,74 @@
+<div class="grid">
+  <div class="card">
+    <p class="card-title">Connector ID</p>
+    <p class="kpi mono" id="connector-id" style="font-size:14px;word-break:break-all;">{{ connector_id }}</p>
+    <p class="sub" id="host-meta">{{ hostname }}{% if !cached_ip.is_empty() %} &bull; {{ cached_ip }}{% endif %}</p>
+  </div>
+  <div class="card">
+    <p class="card-title">HA Connections</p>
+    <p class="kpi" id="ha-count">{{ ha_count }}</p>
+    <p class="sub" id="conn-summary">{{ conn_summary }}</p>
+  </div>
+  <div class="card">
+    <p class="card-title">Published Ingress Rules</p>
+    <p class="kpi" id="rule-count">{{ rules.len() }}</p>
+    <p class="sub">Active local service mappings</p>
+  </div>
+  <div class="card">
+    <p class="card-title">Config Reload Status</p>
+    <p class="kpi" id="reload-ver">v{{ applied_ver }}</p>
+    <p class="sub" id="reload-sub">{% if remotely_managed %}Remotely managed{% else %}Local config{% endif %} &bull; reloads: {{ reload_count }}</p>
+  </div>
+</div>
+<div class="card" style="margin-top:20px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+    <h2 style="margin:0;font-size:15px;">Published Ingress Routes</h2>
+    <span class="mono" style="color:var(--muted);">/ingress &bull; /config</span>
+  </div>
+  <table>
+    <thead>
+      <tr><th>Hostname</th><th>Path</th><th>Local Service URL</th><th>Methods</th><th>Health</th></tr>
+    </thead>
+    <tbody id="routes-body">
+      {% if rules.is_empty() %}
+      <tr><td colspan="5" style="color:var(--muted);">No ingress rules loaded.</td></tr>
+      {% else %}
+      {% for r in rules %}
+      <tr>
+        <td class="mono">{{ r.hostname }}</td>
+        <td class="mono">{{ r.path }}</td>
+        <td class="mono">{{ r.service_url }}</td>
+        <td>{{ r.methods }}</td>
+        <td><span class="badge {% if r.healthy %}badge-ok{% else %}badge-err{% endif %}">{% if r.healthy %}Healthy{% else %}Unhealthy{% endif %}</span></td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+<div class="card" style="margin-top:20px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+    <h2 style="margin:0;font-size:15px;">HA Edge Connections</h2>
+    <span class="mono" style="color:var(--muted);">/connections</span>
+  </div>
+  <table>
+    <thead>
+      <tr><th>Conn Index</th><th>State</th></tr>
+    </thead>
+    <tbody id="conns-body">
+      {% if conns.is_empty() %}
+      <tr><td colspan="2" style="color:var(--muted);">No connection tracker entries.</td></tr>
+      {% else %}
+      {% for c in conns %}
+      <tr>
+        <td class="mono">#{{ c.index }}</td>
+        <td><span class="badge {{ c.badge_cls }}">{{ c.state }}</span></td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+<hx-partial hx-target="#ready-badge" hx-swap="outerHTML">
+  <span class="badge {{ ready_cls }}" id="ready-badge">{{ ready_txt }}</span>
+</hx-partial>

@@ -6,6 +6,7 @@ pub mod ingress;
 pub mod proxy;
 pub mod runtime;
 pub mod supervisor;
+pub mod ui;
 
 pub use connection::OriginConnection;
 pub use error::*;

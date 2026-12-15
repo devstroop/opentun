@@ -2735,6 +2735,24 @@ mod tests {
             raw_token.as_bytes()
         ));
         assert!(!registry.verify_provisioned_token(tid_bytes, "dev", b"wrong-secret"));
+        registry.replace_provisioned_tunnels(vec![
+            ProvisionedTunnel {
+                tunnel_id: format!("  {}  ", provisioned[0].tunnel_id.to_ascii_uppercase()),
+                name: "replaced".into(),
+                tenant: "dev".into(),
+                token_sha256: provisioned[0].token_sha256.clone(),
+                created_at_epoch_secs: 10,
+            },
+            ProvisionedTunnel {
+                tunnel_id: "ffffffffffffffffffffffffffffffff".into(),
+                name: "bad-hex".into(),
+                tenant: "dev".into(),
+                token_sha256: "not-valid-hex".into(),
+                created_at_epoch_secs: 11,
+            },
+        ]);
+        assert!(registry.verify_provisioned_token(tid_bytes, "dev", raw_token.as_bytes()));
+        assert!(!registry.verify_provisioned_token([0xffu8; 16], "dev", b"anything"));
         assert!(crate::ui::render_tunnels_rows(&state).contains(&provisioned[0].tunnel_id));
 
         // Draining a provisioned-but-pending tunnel via UI action succeeds and records audit

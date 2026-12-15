@@ -560,6 +560,102 @@ fn is_origin_registration_authorized(
     }
 }
 
+fn check_server_registration(
+    env: &Envelope,
+    reg: &RegisterConnection,
+    state: &EdgeState,
+    dev_mode: bool,
+) -> Option<(u16, &'static str, bool)> {
+    if state.is_cordoned() {
+        tracing::warn!("origin registration rejected: edge cordoned");
+        return Some((503, "edge cordoned", true));
+    }
+    if state.is_tunnel_draining(reg.tunnel_id) {
+        tracing::warn!("origin registration rejected: tunnel draining");
+        return Some((503, "tunnel draining", true));
+    }
+    if env.version < opentun_proto::PROTOCOL_VERSION {
+        tracing::warn!(
+            version = env.version,
+            "origin protocol version below edge minimum"
+        );
+        return Some((400, "origin protocol version below edge minimum", false));
+    }
+    if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
+        tracing::warn!(
+            min = reg.min_protocol_version,
+            "origin requires newer protocol than edge supports"
+        );
+        return Some((
+            400,
+            "origin requires newer protocol than edge supports",
+            false,
+        ));
+    }
+    if opentun_proto::validation::Validate::validate(reg).is_err() {
+        tracing::warn!("origin registration rejected: invalid registration");
+        return Some((400, "invalid registration", false));
+    }
+    if !is_origin_registration_allowed(state, reg.tunnel_id) {
+        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: not in allowlist");
+        return Some((403, "tunnel not in allowlist", false));
+    }
+    let tenant = &reg.auth.account_tag;
+    if tenant.is_empty() {
+        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: missing tenant identity");
+        return Some((400, "missing tenant identity", false));
+    }
+    let owns_host = state
+        .hostname_to_tunnel
+        .iter()
+        .any(|e| *e.value() == reg.tunnel_id);
+    if owns_host {
+        match state.hostname_owner_by_tunnel(reg.tunnel_id) {
+            Some(owner) if &owner == tenant => {}
+            Some(owner) => {
+                tracing::warn!(tenant = %tenant, owner = %owner, "origin registration rejected: hostname owned by another tenant");
+                return Some((403, "hostname owned by another tenant", false));
+            }
+            None => {
+                tracing::warn!(tenant = %tenant, "origin registration rejected: hostname has no resolvable tenant owner");
+                return Some((403, "hostname has no resolvable tenant owner", false));
+            }
+        }
+    }
+    if !is_origin_registration_authorized(state, reg, dev_mode) {
+        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: bad secret");
+        return Some((401, "invalid origin credentials", false));
+    }
+    if !state.can_register_connection(tenant) {
+        tracing::warn!(tenant = %tenant, "origin registration rejected: tenant connection limit");
+        return Some((429, "tenant connection limit reached", true));
+    }
+    None
+}
+
+async fn send_framed_registration_error<S>(
+    framed: &mut Framed<S, FrameCodec>,
+    code: u16,
+    message: &str,
+    retryable: bool,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Ok(err_payload) = opentun_proto::encode(&opentun_proto::ProtoErrorPayload {
+        code,
+        message: message.into(),
+        retryable,
+    }) else {
+        return;
+    };
+    let err_env = Envelope::new(MessageKind::Error, err_payload);
+    if let Ok(bytes) = opentun_proto::encode(&err_env) {
+        let _ = framed.send(bytes::Bytes::from(bytes)).await;
+        let _ = framed.flush().await;
+        let _ = framed.close().await;
+    }
+}
+
 async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>) {
     let transport = transport_from_conn(conn.clone());
     // accept registration stream
@@ -583,81 +679,12 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         Ok(r) => r,
         Err(_) => return,
     };
-    if state.is_cordoned() {
-        tracing::warn!("origin registration rejected: edge cordoned");
-        return;
-    }
-    if state.is_tunnel_draining(reg.tunnel_id) {
-        tracing::warn!("origin registration rejected: tunnel draining");
-        return;
-    }
-    if env.version < opentun_proto::PROTOCOL_VERSION {
-        tracing::warn!(
-            version = env.version,
-            "origin protocol version below edge minimum"
-        );
-        return;
-    }
-    if opentun_proto::PROTOCOL_VERSION < reg.min_protocol_version {
-        tracing::warn!(
-            min = reg.min_protocol_version,
-            "origin requires newer protocol than edge supports"
-        );
-        return;
-    }
-    if opentun_proto::validation::Validate::validate(&reg).is_err() {
-        tracing::warn!("origin registration rejected: invalid registration");
-        return;
-    }
-    // ownership: tunnel must be present in the configured allowlist or provisioned registry.
-    // An empty allowlist admits nothing (no implicit allow-all).
-    if !is_origin_registration_allowed(&state, reg.tunnel_id) {
-        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: not in allowlist");
-        return;
-    }
-
-    let tenant = reg.auth.account_tag.clone();
-    if tenant.is_empty() {
-        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: missing tenant identity");
-        return;
-    }
-
-    // Multi-tenant: hostname ownership must be scoped to this tenant when configured.
-    // A hostname tracked for this tunnel without a resolvable tenant owner is
-    // treated as a rejection (no silent bypass).
-    let owns_host = state
-        .hostname_to_tunnel
-        .iter()
-        .any(|e| *e.value() == reg.tunnel_id);
-    if owns_host {
-        match state.hostname_owner_by_tunnel(reg.tunnel_id) {
-            Some(owner) if owner == tenant => {}
-            Some(owner) => {
-                tracing::warn!(tenant = %tenant, owner = %owner, "origin registration rejected: hostname owned by another tenant");
-                return;
-            }
-            None => {
-                tracing::warn!(tenant = %tenant, "origin registration rejected: hostname has no resolvable tenant owner");
-                return;
-            }
-        }
-    }
-
-    // Validate the tunnel secret when one is configured, or accept a matching
-    // provisioned per-tunnel token from admin_registry. When no shared secret is
-    // configured, provisioned tunnels must still present their token (unless dev
-    // mode is explicitly enabled), mirroring the runtime paths.
     let dev_mode = std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1");
-    if !is_origin_registration_authorized(&state, &reg, dev_mode) {
-        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: bad secret");
+    if let Some((code, msg, retryable)) = check_server_registration(&env, &reg, &state, dev_mode) {
+        send_framed_registration_error(&mut framed, code, msg, retryable).await;
         return;
     }
-
-    // Multi-tenant: enforce per-tenant connection limits (after validation).
-    if !state.can_register_connection(&tenant) {
-        tracing::warn!(tenant = %tenant, "origin registration rejected: tenant connection limit");
-        return;
-    }
+    let tenant = reg.auth.account_tag.clone();
 
     // Register the connection in the transport map first, then record tenant
     // ownership atomically (re-checking the cap) so concurrent registrations
@@ -690,7 +717,8 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         }
         tracing::warn!(tenant = %tenant, "origin registration rejected: tenant connection limit");
         // Close the registration stream so the origin does not hang.
-        drop(framed);
+        send_framed_registration_error(&mut framed, 429, "tenant connection limit reached", true)
+            .await;
         return;
     }
 
@@ -847,5 +875,146 @@ mod frame_size_tests {
             &make_reg("other", b"ot_orig_tok"),
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn send_framed_registration_error_writes_error_envelope() {
+        use futures::StreamExt;
+        use opentun_proto::framing::FrameCodec;
+        use tokio_util::codec::Framed;
+
+        let (client, server) = tokio::io::duplex(1024);
+        let mut server_framed = Framed::new(server, FrameCodec::new());
+        super::send_framed_registration_error(
+            &mut server_framed,
+            401,
+            "invalid origin credentials",
+            false,
+        )
+        .await;
+
+        let mut client_framed = Framed::new(client, FrameCodec::new());
+        let frame = client_framed.next().await.unwrap().unwrap();
+        let env: opentun_proto::Envelope = opentun_proto::decode(&frame).unwrap();
+        assert_eq!(env.kind, opentun_proto::MessageKind::Error);
+        let err: opentun_proto::ProtoErrorPayload = opentun_proto::decode(&env.payload).unwrap();
+        assert_eq!(err.code, 401);
+        assert!(!err.retryable);
+        assert_eq!(err.message, "invalid origin credentials");
+    }
+
+    #[test]
+    fn check_server_registration_covers_fatal_and_retryable_rejections() {
+        let state = super::EdgeState::new();
+        let tid = [0x88u8; 16];
+        state.admin_registry.register_provisioned_tunnel(
+            tid,
+            "srv".into(),
+            "acme".into(),
+            "ot_orig_tok",
+        );
+
+        let mk = |tenant: &str, secret: &[u8]| opentun_proto::RegisterConnection {
+            auth: opentun_proto::TunnelAuth {
+                account_tag: tenant.into(),
+                tunnel_secret: secret.to_vec(),
+            },
+            tunnel_id: tid,
+            conn_index: 0,
+            config_hash: 0,
+            options: opentun_proto::ConnectionOptions {
+                client_version: "0.1.0".into(),
+                os_arch: "x86_64".into(),
+                replace_existing: false,
+                compression_quality: 0,
+                num_previous_attempts: 0,
+            },
+            capabilities: 0,
+            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+        };
+        let mut env =
+            opentun_proto::Envelope::new(opentun_proto::MessageKind::RegisterConnection, vec![]);
+        let valid = mk("acme", b"ot_orig_tok");
+
+        state.set_cordoned(true);
+        assert_eq!(
+            super::check_server_registration(&env, &valid, &state, false),
+            Some((503, "edge cordoned", true))
+        );
+        state.set_cordoned(false);
+
+        state.registry.register(super::ActiveConn::new(tid, 0));
+        assert!(state.drain_tunnel(tid));
+        assert_eq!(
+            super::check_server_registration(&env, &valid, &state, false),
+            Some((503, "tunnel draining", true))
+        );
+        assert!(state.undrain_tunnel(tid));
+        state.registry.remove(tid);
+
+        env.version = 0;
+        assert_eq!(
+            super::check_server_registration(&env, &valid, &state, false),
+            Some((400, "origin protocol version below edge minimum", false))
+        );
+        env.version = opentun_proto::PROTOCOL_VERSION;
+
+        let mut high = valid.clone();
+        high.min_protocol_version = opentun_proto::PROTOCOL_VERSION + 1;
+        assert_eq!(
+            super::check_server_registration(&env, &high, &state, false),
+            Some((
+                400,
+                "origin requires newer protocol than edge supports",
+                false
+            ))
+        );
+
+        let mut zero_ver = valid.clone();
+        zero_ver.min_protocol_version = 0;
+        assert_eq!(
+            super::check_server_registration(&env, &zero_ver, &state, false),
+            Some((400, "invalid registration", false))
+        );
+
+        let mut unallowed = valid.clone();
+        unallowed.tunnel_id = [0x99u8; 16];
+        assert_eq!(
+            super::check_server_registration(&env, &unallowed, &state, false),
+            Some((403, "tunnel not in allowlist", false))
+        );
+
+        let empty_tenant = mk("", b"ot_orig_tok");
+        assert_eq!(
+            super::check_server_registration(&env, &empty_tenant, &state, false),
+            Some((400, "invalid registration", false))
+        );
+
+        state
+            .hostname_to_tunnel
+            .insert("app.acme.local".into(), tid);
+        assert_eq!(
+            super::check_server_registration(&env, &valid, &state, false),
+            Some((403, "hostname has no resolvable tenant owner", false))
+        );
+        assert!(state.claim_hostname("other", "app.acme.local", tid));
+        assert_eq!(
+            super::check_server_registration(&env, &valid, &state, false),
+            Some((403, "hostname owned by another tenant", false))
+        );
+        state.unclaim_hostnames_for_tunnel(tid);
+        state.hostname_to_tunnel.remove("app.acme.local");
+        assert!(state.claim_hostname("acme", "app.acme.local", tid));
+
+        let bad_sec = mk("acme", b"wrong");
+        assert_eq!(
+            super::check_server_registration(&env, &bad_sec, &state, false),
+            Some((401, "invalid origin credentials", false))
+        );
+
+        assert_eq!(
+            super::check_server_registration(&env, &valid, &state, false),
+            None
+        );
     }
 }

@@ -6,6 +6,7 @@ pub mod ingress;
 pub mod proxy;
 pub mod runtime;
 pub mod supervisor;
+pub mod ui;
 
 pub use connection::OriginConnection;
 pub use error::*;
@@ -14,7 +15,7 @@ pub use ingress::{
     IngressRule, IngressTable, IntoWeakIngress, JwtConfig, Middleware, RateLimitConfig,
     SharedIngress, WeakIngress,
 };
-pub use proxy::{handle_data_stream, run_origin};
+pub use proxy::{handle_data_stream, run_origin, run_origin_with_secret};
 pub use supervisor::*;
 
 pub fn crate_name() -> &'static str {

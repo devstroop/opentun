@@ -38,6 +38,8 @@ pub struct Args {
     #[arg(short, long)]
     config: Option<PathBuf>,
     // multi-ha / config mode
+    #[arg(long)]
+    tunnel_id: Option<String>,
     #[arg(long, default_value = "dev")]
     account_tag: String,
     #[arg(long, default_value = "secret")]
@@ -323,35 +325,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     if !client_access_mode {
         // Multi-HA / config-managed mode (preserves prior features).
-        let (cfg, watch_path) = if let Some(path) = &args.config {
-            match load_toml::<OriginConfig>(path) {
-                Ok(c) => (c, Some(path.clone())),
-                Err(e) => {
-                    tracing::error!(error = %e, path = %path.display(), "failed to parse config file; falling back to CLI defaults (hot-reload disabled)");
-                    (
-                        OriginConfig {
-                            edge_url: args.edge.clone(),
-                            account_tag: args.account_tag.clone(),
-                            tunnel_secret: args.tunnel_secret.clone(),
-                            ha_connections: args.ha_connections,
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                }
-            }
-        } else {
-            (
-                OriginConfig {
-                    edge_url: args.edge.clone(),
-                    account_tag: args.account_tag.clone(),
-                    tunnel_secret: args.tunnel_secret.clone(),
-                    ha_connections: args.ha_connections,
-                    ..Default::default()
-                },
-                None,
-            )
-        };
+        let (cfg, watch_path) = build_origin_config_from_args(&args);
         let server_name = edge_server_name(&args.edge)?;
 
         let store = shared_config(cfg);
@@ -946,4 +920,80 @@ mod edge_server_name_tests {
     fn empty_host_before_colon_errors() {
         assert!(edge_server_name(":443").is_err());
     }
+
+    #[test]
+    fn build_origin_config_from_args_applies_tunnel_id() {
+        use clap::Parser;
+        let tid = "0123456789abcdef0123456789abcdef";
+        let args = super::Args::try_parse_from([
+            "opentun-origin",
+            "--edge",
+            "127.0.0.1:4433",
+            "--tunnel-id",
+            tid,
+            "--account-tag",
+            "acme",
+            "--tunnel-secret",
+            "ot_orig_tok",
+        ])
+        .unwrap();
+        let (cfg, watch) = super::build_origin_config_from_args(&args);
+        assert!(watch.is_none());
+        assert_eq!(cfg.tunnel_id, tid);
+        assert_eq!(cfg.account_tag, "acme");
+        assert_eq!(cfg.tunnel_secret, "ot_orig_tok");
+
+        let fallback_args = super::Args::try_parse_from([
+            "opentun-origin",
+            "--config",
+            "/nonexistent/origin.toml",
+            "--tunnel-id",
+            "fedcba9876543210fedcba9876543210",
+        ])
+        .unwrap();
+        let (cfg2, watch2) = super::build_origin_config_from_args(&fallback_args);
+        assert!(watch2.is_none());
+        assert_eq!(cfg2.tunnel_id, "fedcba9876543210fedcba9876543210");
+    }
+}
+
+fn build_origin_config_from_args(args: &Args) -> (OriginConfig, Option<PathBuf>) {
+    let (mut cfg, watch_path) = if let Some(path) = &args.config {
+        match load_toml::<OriginConfig>(path) {
+            Ok(c) => (c, Some(path.clone())),
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "failed to parse config file; falling back to CLI defaults (hot-reload disabled)");
+                (
+                    OriginConfig {
+                        edge_url: args.edge.clone(),
+                        account_tag: args.account_tag.clone(),
+                        tunnel_secret: args.tunnel_secret.clone(),
+                        ha_connections: args.ha_connections,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            }
+        }
+    } else {
+        (
+            OriginConfig {
+                edge_url: args.edge.clone(),
+                account_tag: args.account_tag.clone(),
+                tunnel_secret: args.tunnel_secret.clone(),
+                ha_connections: args.ha_connections,
+                ..Default::default()
+            },
+            None,
+        )
+    };
+    if let Some(tid) = args
+        .tunnel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.tunnel_id = tid.to_string();
+    }
+    (cfg, watch_path)
 }

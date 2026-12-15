@@ -13,6 +13,7 @@ path = "src/bin/opentun-client.rs"
 opentun-proto = { path = "../proto" }
 opentun-core = { path = "../core", default-features = false }
 tokio.workspace = true
+tokio-util.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -23,6 +24,13 @@ futures-util = "0.3"
 bytes.workspace = true
 tokio-tungstenite = "0.24"
 quinn.workspace = true
+serde.workspace = true
+serde_json = "1"
+askama = "0.16"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset"] }
+
+[dev-dependencies]
+jsonwebtoken.workspace = true
 
 [features]
 default = ["webpki-roots"]

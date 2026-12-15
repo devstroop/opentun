@@ -680,6 +680,32 @@ async fn handle_conn(
     }
 }
 
+fn is_origin_authorized(
+    expected: Option<&str>,
+    dev_mode: bool,
+    admin_registry: &AdminRegistry,
+    reg: &RegisterConnection,
+) -> bool {
+    match expected {
+        Some(exp) => {
+            opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp)
+                || admin_registry.verify_provisioned_token(
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    &reg.auth.tunnel_secret,
+                )
+        }
+        None => {
+            dev_mode
+                || admin_registry.verify_provisioned_token(
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    &reg.auth.tunnel_secret,
+                )
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_stream(
     conn: quinn::Connection,
@@ -746,11 +772,10 @@ async fn handle_stream(
                 tracing::warn!("origin registration rejected: invalid registration");
                 return Ok(());
             }
-            // Authenticate the origin before registration.
-            let origin_ok = match &expected {
-                Some(exp) => opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp),
-                None => dev_mode,
-            };
+            // Authenticate the origin before registration: accept either the edge's
+            // configured shared secret or a valid provisioned per-tunnel token.
+            let origin_ok =
+                is_origin_authorized(expected.as_deref(), dev_mode, &admin_registry, &reg);
             if !origin_ok {
                 tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
                 opentun_core::metrics::errors_inc("auth");
@@ -1176,13 +1201,10 @@ async fn handle_transport(
                     tracing::warn!("origin registration rejected: tunnel draining");
                     continue;
                 }
-                // Authenticate origin (consistent with QUIC path).
-                let origin_ok = match &expected {
-                    Some(exp) => {
-                        opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp)
-                    }
-                    None => dev_mode,
-                };
+                // Authenticate origin (consistent with QUIC path): accept either the
+                // configured shared secret or a valid provisioned per-tunnel token.
+                let origin_ok =
+                    is_origin_authorized(expected.as_deref(), dev_mode, &admin_registry, &reg);
                 if !origin_ok {
                     tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
                     opentun_core::metrics::errors_inc("auth");
@@ -1306,4 +1328,82 @@ async fn handle_transport(
 
 pub async fn run_binary(args: Args) -> anyhow::Result<()> {
     run(args).await
+}
+
+#[cfg(test)]
+mod origin_auth_tests {
+    use super::*;
+
+    fn make_reg(tunnel_id: [u8; 16], account_tag: &str, secret: &[u8]) -> RegisterConnection {
+        RegisterConnection {
+            auth: opentun_proto::TunnelAuth {
+                account_tag: account_tag.to_string(),
+                tunnel_secret: secret.to_vec(),
+            },
+            tunnel_id,
+            conn_index: 0,
+            config_hash: 0,
+            options: opentun_proto::ConnectionOptions {
+                client_version: "0.1.0".into(),
+                os_arch: "x86_64".into(),
+                replace_existing: false,
+                compression_quality: 0,
+                num_previous_attempts: 0,
+            },
+            capabilities: 0,
+            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+        }
+    }
+
+    #[test]
+    fn origin_auth_accepts_shared_secret_or_provisioned_token_and_fails_closed() {
+        let admin_reg = AdminRegistry::new();
+        let tid = [0x42u8; 16];
+        admin_reg.register_provisioned_tunnel(
+            tid,
+            "prov-tun".into(),
+            "acme".into(),
+            "ot_orig_valid",
+        );
+
+        let shared_hash = opentun_core::auth::hash_secret_argon2(b"shared-secret").unwrap();
+        let valid_shared = make_reg(tid, "acme", b"shared-secret");
+        let valid_prov = make_reg(tid, "acme", b"ot_orig_valid");
+        let wrong_tenant = make_reg(tid, "other", b"ot_orig_valid");
+        let wrong_secret = make_reg(tid, "acme", b"wrong");
+
+        assert!(is_origin_authorized(
+            Some(&shared_hash),
+            false,
+            &admin_reg,
+            &valid_shared
+        ));
+        assert!(is_origin_authorized(
+            Some(&shared_hash),
+            false,
+            &admin_reg,
+            &valid_prov
+        ));
+        assert!(!is_origin_authorized(
+            Some(&shared_hash),
+            false,
+            &admin_reg,
+            &wrong_tenant
+        ));
+        assert!(!is_origin_authorized(
+            Some(&shared_hash),
+            false,
+            &admin_reg,
+            &wrong_secret
+        ));
+
+        assert!(is_origin_authorized(None, false, &admin_reg, &valid_prov));
+        assert!(!is_origin_authorized(
+            None,
+            false,
+            &admin_reg,
+            &wrong_secret
+        ));
+        assert!(is_origin_authorized(None, true, &admin_reg, &wrong_secret));
+    }
 }

@@ -525,6 +525,41 @@ impl Drop for OriginCleanupGuard {
     }
 }
 
+fn is_origin_registration_allowed(state: &EdgeState, tunnel_id: [u8; 16]) -> bool {
+    crate::router::is_tunnel_allowed(state, tunnel_id)
+        || state.admin_registry.has_provisioned_tunnel(tunnel_id)
+}
+
+fn is_origin_registration_authorized(
+    state: &EdgeState,
+    reg: &RegisterConnection,
+    dev_mode: bool,
+) -> bool {
+    let expected_str = state
+        .tunnel_secret_hash_str
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    match &expected_str {
+        Some(expected) => {
+            opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, expected.as_str())
+                || state.admin_registry.verify_provisioned_token(
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    &reg.auth.tunnel_secret,
+                )
+        }
+        None => {
+            dev_mode
+                || state.admin_registry.verify_provisioned_token(
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    &reg.auth.tunnel_secret,
+                )
+        }
+    }
+}
+
 async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>) {
     let transport = transport_from_conn(conn.clone());
     // accept registration stream
@@ -574,10 +609,9 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         tracing::warn!("origin registration rejected: invalid registration");
         return;
     }
-    // ownership: tunnel must be present in the configured allowlist.
+    // ownership: tunnel must be present in the configured allowlist or provisioned registry.
     // An empty allowlist admits nothing (no implicit allow-all).
-    let allowed = crate::router::is_tunnel_allowed(&state, reg.tunnel_id);
-    if !allowed {
+    if !is_origin_registration_allowed(&state, reg.tunnel_id) {
         tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: not in allowlist");
         return;
     }
@@ -609,17 +643,14 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         }
     }
 
-    // Validate the tunnel secret when one is configured.
-    let expected_str = state
-        .tunnel_secret_hash_str
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    if let Some(expected) = expected_str {
-        if !opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, &expected) {
-            tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: bad secret");
-            return;
-        }
+    // Validate the tunnel secret when one is configured, or accept a matching
+    // provisioned per-tunnel token from admin_registry. When no shared secret is
+    // configured, provisioned tunnels must still present their token (unless dev
+    // mode is explicitly enabled), mirroring the runtime paths.
+    let dev_mode = std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1");
+    if !is_origin_registration_authorized(&state, &reg, dev_mode) {
+        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: bad secret");
+        return;
     }
 
     // Multi-tenant: enforce per-tenant connection limits (after validation).
@@ -749,5 +780,72 @@ mod frame_size_tests {
     #[test]
     fn frame_size_ok_rejects_oversized() {
         assert!(!frame_size_ok(opentun_proto::MAX_FRAME_SIZE + 1));
+    }
+
+    #[test]
+    fn origin_registration_allowlist_and_secret_verification() {
+        let state = super::EdgeState::new();
+        let tid = [0x77u8; 16];
+        assert!(!super::is_origin_registration_allowed(&state, tid));
+        state.admin_registry.register_provisioned_tunnel(
+            tid,
+            "srv-tun".into(),
+            "acme".into(),
+            "ot_orig_tok",
+        );
+        assert!(super::is_origin_registration_allowed(&state, tid));
+
+        let make_reg = |tenant: &str, secret: &[u8]| opentun_proto::RegisterConnection {
+            auth: opentun_proto::TunnelAuth {
+                account_tag: tenant.to_string(),
+                tunnel_secret: secret.to_vec(),
+            },
+            tunnel_id: tid,
+            conn_index: 0,
+            config_hash: 0,
+            options: opentun_proto::ConnectionOptions {
+                client_version: "0.1.0".into(),
+                os_arch: "x86_64".into(),
+                replace_existing: false,
+                compression_quality: 0,
+                num_previous_attempts: 0,
+            },
+            capabilities: 0,
+            min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+        };
+
+        assert!(super::is_origin_registration_authorized(
+            &state,
+            &make_reg("acme", b"ot_orig_tok"),
+            false
+        ));
+        assert!(!super::is_origin_registration_authorized(
+            &state,
+            &make_reg("acme", b"wrong"),
+            false
+        ));
+        assert!(super::is_origin_registration_authorized(
+            &state,
+            &make_reg("acme", b"wrong"),
+            true
+        ));
+
+        *state.tunnel_secret_hash_str.lock().unwrap() =
+            Some(opentun_core::auth::hash_secret_argon2(b"global-sec").unwrap());
+        assert!(super::is_origin_registration_authorized(
+            &state,
+            &make_reg("acme", b"global-sec"),
+            false
+        ));
+        assert!(super::is_origin_registration_authorized(
+            &state,
+            &make_reg("acme", b"ot_orig_tok"),
+            false
+        ));
+        assert!(!super::is_origin_registration_authorized(
+            &state,
+            &make_reg("other", b"ot_orig_tok"),
+            false
+        ));
     }
 }

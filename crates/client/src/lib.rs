@@ -72,6 +72,7 @@ pub fn crate_name() -> &'static str {
 }
 
 pub mod error;
+pub mod ui;
 pub use error::*;
 
 // Re-export core target ACL helper.
@@ -468,6 +469,9 @@ pub struct Args {
     pub log_sample_rate: Option<f64>,
     #[arg(long)]
     pub otlp_endpoint: Option<String>,
+    /// Local client status/control web UI listen address (set to "off" to disable)
+    #[arg(long, default_value = "127.0.0.1:20243", aliases = ["ui-addr", "ui"])]
+    pub ui_listen: String,
 }
 
 pub async fn resolve_edge_addr(edge_url: &str) -> anyhow::Result<std::net::SocketAddr> {
@@ -549,6 +553,61 @@ async fn run_tcp_with_allowed_internal<L: ToString>(
     dev_mode: bool,
     allowed: Vec<String>,
 ) -> anyhow::Result<()> {
+    run_tcp_with_allowed_and_ui(edge, listen, target, service_token, dev_mode, allowed, None).await
+}
+
+pub fn spawn_cli_ui_server(
+    ui_listen: &str,
+    state: std::sync::Arc<std::sync::Mutex<ui::ClientUiState>>,
+    shutdown: opentun_core::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let raw = ui_listen.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let addr: std::net::SocketAddr = match raw.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::warn!(%e, ui_listen = raw, "invalid --ui-listen address; skipping client UI server");
+            return None;
+        }
+    };
+    Some(tokio::spawn(async move {
+        if let Err(e) = ui::serve_client_ui(addr, state, shutdown).await {
+            tracing::warn!(%e, %addr, "client UI server exited with error");
+        }
+    }))
+}
+
+fn build_cli_ui_state(
+    edge: std::net::SocketAddr,
+    allowed: &[String],
+    dev_mode: bool,
+    service_token: &str,
+    shutdown: opentun_core::CancellationToken,
+) -> std::sync::Arc<std::sync::Mutex<ui::ClientUiState>> {
+    std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState {
+        edge_addr: edge.to_string(),
+        allowed_targets: allowed.to_vec(),
+        dev_mode,
+        runtime: ui::ClientRuntime {
+            service_token: service_token.to_string(),
+            shutdown,
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+}
+
+async fn run_tcp_with_allowed_and_ui<L: ToString>(
+    edge: std::net::SocketAddr,
+    listen: L,
+    target: String,
+    service_token: String,
+    dev_mode: bool,
+    allowed: Vec<String>,
+    ui_listen: Option<String>,
+) -> anyhow::Result<()> {
     let local_listen = listen.to_string();
     if service_token.is_empty() && !dev_mode {
         anyhow::bail!(
@@ -565,6 +624,12 @@ async fn run_tcp_with_allowed_internal<L: ToString>(
 
     enforce_target_acl(&target, &allowed)?;
 
+    let shutdown = opentun_core::shutdown::signal_token();
+    let ui_state = build_cli_ui_state(edge, &allowed, dev_mode, &service_token, shutdown.clone());
+    let ui_handle = ui_listen
+        .as_deref()
+        .and_then(|addr| spawn_cli_ui_server(addr, ui_state.clone(), shutdown.clone()));
+
     opentun_core::tls::install_crypto();
     use quinn::crypto::rustls::QuicClientConfig;
     let client_config = opentun_core::tls::dev_client_config();
@@ -577,8 +642,20 @@ async fn run_tcp_with_allowed_internal<L: ToString>(
 
     let listener = tokio::net::TcpListener::bind(&local_listen).await?;
     tracing::info!(%local_listen, "listening for local TCP connections");
+    {
+        let mut st = ui_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.runtime.edge_conn = Some(conn.clone());
+        let _ = st.connect_service(
+            "CLI Service",
+            &target,
+            &local_listen,
+            ui::ServiceProtocol::Tcp,
+        );
+        if let Some(last) = st.service_connections.last_mut() {
+            last.connected = true;
+        }
+    }
 
-    let shutdown = opentun_core::shutdown::signal_token();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => { break; }
@@ -601,6 +678,10 @@ async fn run_tcp_with_allowed_internal<L: ToString>(
                 });
             }
         }
+    }
+    shutdown.cancel();
+    if let Some(h) = ui_handle {
+        let _ = h.await;
     }
     conn.close(0u32.into(), b"shutdown");
     Ok(())
@@ -663,7 +744,16 @@ pub async fn run_with_args(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    run_tcp_with_allowed_targets(addr, local_listen, target, service_token, dev_mode, allowed).await
+    run_tcp_with_allowed_and_ui(
+        addr,
+        local_listen,
+        target,
+        service_token,
+        dev_mode,
+        allowed,
+        Some(args.ui_listen),
+    )
+    .await
 }
 
 pub async fn run_udp(
@@ -1127,6 +1217,43 @@ mod tests {
         assert!(args.log_json);
         assert_eq!(args.log_format, "json");
         assert_eq!(args.log_sample_rate, Some(0.5));
+        assert_eq!(args.ui_listen, "127.0.0.1:20243");
+
+        let off_tok = opentun_core::CancellationToken::new();
+        assert!(spawn_cli_ui_server(
+            "off",
+            std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState::default())),
+            off_tok.clone(),
+        )
+        .is_none());
+        assert!(spawn_cli_ui_server(
+            "not-a-socket-addr",
+            std::sync::Arc::new(std::sync::Mutex::new(ui::ClientUiState::default())),
+            off_tok,
+        )
+        .is_none());
+
+        let ui_tok = opentun_core::CancellationToken::new();
+        let ui_state = build_cli_ui_state(
+            "127.0.0.1:4433".parse().unwrap(),
+            &["db.internal:5432".to_string()],
+            true,
+            "tok",
+            ui_tok.clone(),
+        );
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap().to_string();
+        let err_handle = spawn_cli_ui_server(&occupied_addr, ui_state.clone(), ui_tok.clone());
+        if let Some(h) = err_handle {
+            let _ = h.await;
+        }
+        drop(occupied);
+        let handle = spawn_cli_ui_server("127.0.0.1:0", ui_state, ui_tok.clone());
+        assert!(handle.is_some());
+        ui_tok.cancel();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
 
         let err = run_with_args(args).await.unwrap_err();
         assert!(err.to_string().contains("non-loopback"));

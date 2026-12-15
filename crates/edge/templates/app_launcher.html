@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Authorized Applications | Opentun Access{% endblock %}
+{% block content %}
+<header class="ot-header">
+<div class="ot-eyebrow">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+<span>Opentun Access</span>
+</div>
+<div class="ot-title-row">
+<h1 class="ot-code">Authorized Applications</h1>
+<span class="ot-pill ot-pill--ok">Session Active</span>
+</div>
+<p class="ot-subtitle">Signed in as <code class="ot-host">{{ user_email }}</code> &bull; Select an authorized web app or private service.</p>
+</header>
+<section class="ot-card">
+{% if apps.is_empty() %}
+<p class="ot-copy">No applications are currently assigned to your identity. Contact your organization administrator to request access.</p>
+{% else %}
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:16px;">
+{% for app in apps %}
+<div style="background:var(--bg-canvas);border:1px solid var(--border-subtle);border-radius:8px;padding:16px;display:flex;flex-direction:column;gap:8px;">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+<strong style="font-size:15px;color:var(--ink-primary);">{{ app.name }}</strong>
+<span class="ot-pill" style="background:var(--bg-code);color:var(--ink-secondary);">{{ app.kind }}</span>
+</div>
+<code class="ot-host">{{ app.hostname }}</code>
+<p class="ot-copy" style="margin:0;flex:1;">{{ app.description }}</p>
+<div class="ot-actions" style="margin-top:4px;">
+<a class="ot-btn ot-btn--primary" style="min-height:36px;padding:0 14px;font-size:13px;" href="{{ app.launch_url }}">Launch</a>
+</div>
+</div>
+{% endfor %}
+</div>
+{% endif %}
+</section>
+<div class="ot-actions">
+<a class="ot-btn" href="/_edge/status">Edge Status</a>
+<a class="ot-btn" href="{{ logout_url }}">Sign out</a>
+</div>
+{% endblock %}

@@ -193,6 +193,73 @@ async fn oidc_access_gate_and_logout_pages() {
 }
 
 #[tokio::test]
+async fn app_launcher_and_quick_preview_routes() {
+    let state = Arc::new(EdgeState::new());
+    state.mesh.set_local_id("ewr");
+    state
+        .hostname_to_tunnel
+        .insert("grafana.example.com".into(), [0x42u8; 16]);
+    state
+        .hostname_to_tunnel
+        .insert("status.example.com".into(), [0x43u8; 16]);
+    state
+        .hostname_to_tunnel
+        .insert("app.example.com".into(), [0x44u8; 16]);
+    {
+        let mut rules = state.rbac_rules.lock().unwrap();
+        rules.push(opentun_control::policy::RbacRule {
+            host: Some("grafana.example.com".into()),
+            allow_anonymous: true,
+            ..Default::default()
+        });
+        rules.push(opentun_control::policy::RbacRule {
+            host: Some("app.example.com".into()),
+            required_role: Some("admin".into()),
+            ..Default::default()
+        });
+    }
+    let addr = spawn_test_edge(state).await;
+
+    // 1. /_edge/apps renders Authorized Applications launcher
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET /_edge/apps HTTP/1.1\r\nHost: edge.example.com\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "head: {head}");
+    assert!(body.contains("grafana.example.com"));
+    assert!(!body.contains("status.example.com"));
+    assert!(!body.contains("app.example.com"));
+    assert!(body.contains("https://grafana.example.com/"));
+
+    // 2. Ephemeral quick-preview host renders interstitial warning until acknowledged (with or without :port)
+    let (head, body) = send_eyeball_request(
+        addr,
+        "GET /demo HTTP/1.1\r\nHost: demo.tryopentun.dev:8443\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 200"), "head: {head}");
+    assert!(body.contains("Temporary Tunnel Preview"));
+    assert!(body.contains("/demo?opentun_preview_ack=1"));
+
+    // 2b. Non-preview host with 32-hex first label does not trigger preview warning
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET /demo HTTP/1.1\r\nHost: 0123456789abcdef0123456789abcdef.example.com:8443\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 404"), "head: {head}");
+
+    // 3. Acknowledged quick-preview request bypasses warning and proceeds to routing (404 here)
+    let (head, _) = send_eyeball_request(
+        addr,
+        "GET /demo?opentun_preview_ack=1 HTTP/1.1\r\nHost: demo.tryopentun.dev\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("HTTP/1.1 404"), "head: {head}");
+}
+
+#[tokio::test]
 async fn eyeball_error_paths_and_auth_enforcement() {
     let state = Arc::new(EdgeState::new());
     state.mesh.set_local_id("sjc");

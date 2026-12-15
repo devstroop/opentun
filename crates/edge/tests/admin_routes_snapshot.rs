@@ -16,6 +16,8 @@ fn make_state() -> Arc<AdminState> {
         )),
         audit_log: Arc::new(opentun_control::admin::AuditLog::default()),
         edge_state: None,
+        edge_addr: None,
+        listen_addr: None,
     })
 }
 

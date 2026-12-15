@@ -985,6 +985,34 @@ pub async fn run_origin(
     ingress: SharedIngress,
     account_tag: String,
 ) {
+    run_origin_with_secret(edge_addr, tunnel_id, ingress, account_tag, None).await;
+}
+
+fn resolve_origin_tunnel_secret(tunnel_secret_override: Option<&[u8]>) -> Vec<u8> {
+    tunnel_secret_override
+        .map(|s| s.to_vec())
+        .or_else(|| {
+            std::env::var("OPENTUN_TUNNEL_SECRET")
+                .ok()
+                .map(|s| s.into_bytes())
+        })
+        .unwrap_or_else(|| {
+            let mut buf = vec![0u8; 32];
+            if let Err(e) = getrandom::getrandom(&mut buf) {
+                tracing::error!(%e, "getrandom failed; set OPENTUN_TUNNEL_SECRET");
+                return vec![];
+            }
+            buf
+        })
+}
+
+pub async fn run_origin_with_secret(
+    edge_addr: std::net::SocketAddr,
+    tunnel_id: [u8; 16],
+    ingress: SharedIngress,
+    account_tag: String,
+    tunnel_secret_override: Option<Vec<u8>>,
+) {
     // Retain a strong reference for the lifetime of this origin so the
     // weakly-held health-check task is not silently terminated while the
     // origin is still running.
@@ -1052,16 +1080,7 @@ pub async fn run_origin(
             }
         };
         let mut framed = Framed::new(stream, FrameCodec::new());
-        let tunnel_secret = std::env::var("OPENTUN_TUNNEL_SECRET")
-            .map(|s| s.into_bytes())
-            .unwrap_or_else(|_| {
-                let mut buf = vec![0u8; 32];
-                if let Err(e) = getrandom::getrandom(&mut buf) {
-                    tracing::error!(%e, "getrandom failed; set OPENTUN_TUNNEL_SECRET");
-                    return vec![];
-                }
-                buf
-            });
+        let tunnel_secret = resolve_origin_tunnel_secret(tunnel_secret_override.as_deref());
         if tunnel_secret.is_empty() {
             tracing::error!("no tunnel secret available; set OPENTUN_TUNNEL_SECRET");
             tokio::time::sleep(backoff).await;
@@ -2860,5 +2879,22 @@ mod tests {
         assert_eq!(body, b"proxied");
         h.await.unwrap();
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn resolve_origin_tunnel_secret_prefers_override_and_run_origin_starts() {
+        assert_eq!(resolve_origin_tunnel_secret(Some(b"explicit")), b"explicit");
+        let fallback = resolve_origin_tunnel_secret(None);
+        assert!(!fallback.is_empty());
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = l.local_addr().unwrap();
+        drop(l);
+        let ingress: SharedIngress = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::IngressTable::default(),
+        ));
+        let handle = tokio::spawn(run_origin(dead_addr, [0x11u8; 16], ingress, "dev".into()));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        handle.abort();
     }
 }

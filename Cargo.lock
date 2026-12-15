@@ -2258,29 +2258,36 @@ dependencies = [
 
 [[package]]
 name = "opentun-client"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "askama",
  "bytes",
  "clap",
  "futures-util",
+ "jsonwebtoken",
  "opentun-core",
  "opentun-proto",
  "quinn",
+ "reqwest 0.12.28",
  "rustls",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.24.0",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "opentun-control"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "askama",
  "axum",
  "bytes",
  "clap",
@@ -2298,11 +2305,13 @@ dependencies = [
  "opentun-core",
  "opentun-proto",
  "quinn",
+ "rand 0.8.8",
  "reqwest 0.12.28",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -2315,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2360,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-edge"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2406,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-k8s"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2419,10 +2428,11 @@ dependencies = [
 
 [[package]]
 name = "opentun-origin"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "askama",
  "axum",
  "bytes",
  "clap",
@@ -2462,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "opentun-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "postcard",

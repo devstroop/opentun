@@ -1,6 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Edge Status | Opentun Edge{% endblock %}
+{% block head_extra %}
+<script src="https://cdn.jsdelivr.net/npm/htmx.org@4.0.2" integrity="sha384-6NzMyCdh08UZ4b4M17SJJKQLdDijx4z2IqqKLKD0Q/PzCFQLpFuk3konY0WgqbTy" crossorigin="anonymous"></script>
+{% endblock %}
 {% block content %}
+<div id="edge-status-live" hx-get="/_edge/status" hx-trigger="every 10s" hx-select="#edge-status-live" hx-target="#edge-status-live" hx-swap="outerHTML">
 <header class="ot-header">
 <div class="ot-title-row">
 <h1 class="ot-code">Edge Status</h1>
@@ -31,9 +35,11 @@
 <dt>Healthy Mesh Peers</dt>
 <dd>{{ healthy_peers }}</dd>
 </dl>
-<div class="ot-actions" style="margin-top: 20px;">
-<a class="ot-btn" href="/cdn-cgi/trace">View /cdn-cgi/trace</a>
-</div>
 </div>
 </section>
+</div>
+<div class="ot-actions" style="margin-top: 20px;">
+<button class="ot-btn ot-btn--primary" type="button" hx-get="/_edge/status" hx-select="#edge-status-live" hx-target="#edge-status-live" hx-swap="outerHTML">Refresh Status</button>
+<a class="ot-btn" href="/cdn-cgi/trace">View /cdn-cgi/trace</a>
+</div>
 {% endblock %}

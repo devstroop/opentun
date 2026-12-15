@@ -172,7 +172,7 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
   </main>
 </div>
 
-<div class="modal-backdrop hidden" id="cordon-modal" role="dialog" aria-modal="true" aria-labelledby="cordon-modal-title">
+<div class="modal-backdrop hidden" id="cordon-modal" role="dialog" aria-modal="true" aria-labelledby="cordon-modal-title" tabindex="-1">
   <div class="modal">
     <h3 style="margin:0 0 8px;" id="cordon-modal-title">Pause Traffic on Edge?</h3>
     <p style="color:var(--ink-2);margin:0 0 12px;">Pausing traffic causes readiness checks to return HTTP 503 Service Unavailable so upstream load balancers stop routing new traffic to this node. This action is recorded in the audit log.</p>
@@ -188,7 +188,7 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
   </div>
 </div>
 
-<div class="modal-backdrop hidden" id="create-tunnel-modal" role="dialog" aria-modal="true" aria-labelledby="create-tunnel-modal-title">
+<div class="modal-backdrop hidden" id="create-tunnel-modal" role="dialog" aria-modal="true" aria-labelledby="create-tunnel-modal-title" tabindex="-1">
   <div class="modal">
     <h3 style="margin:0 0 8px;" id="create-tunnel-modal-title">Create Origin Tunnel</h3>
     <p style="color:var(--ink-2);margin:0 0 12px;">Provisions a new tunnel ID and origin token for <span class="mono">opentun-origin</span>.</p>
@@ -209,7 +209,17 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
 <div id="toast-slot" aria-live="polite" aria-atomic="true"></div>
 
 <script>
-let lastModalTrigger = null;
+const modalStack = [];
+let lastExternalFocus = null;
+document.addEventListener('focusin', (evt) => {
+  if (
+    evt.target &&
+    typeof evt.target.closest === 'function' &&
+    !evt.target.closest('.modal-backdrop')
+  ) {
+    lastExternalFocus = evt.target;
+  }
+});
 let activeWs = null;
 document.addEventListener('htmx:config:request', (evt) => {
   const t = sessionStorage.getItem('opentun_admin_token') || '';
@@ -224,13 +234,59 @@ document.addEventListener('htmx:response:error', (evt) => {
   const status = evt.detail && evt.detail.response ? evt.detail.response.status : 0;
   showToast(status ? ('Request failed (HTTP ' + status + ')') : 'Request failed');
 });
+function activeOpenModal() {
+  for (let i = modalStack.length - 1; i >= 0; i--) {
+    const el = document.getElementById(modalStack[i].id);
+    if (el && !el.classList.contains('hidden')) return el;
+  }
+  const openModals = document.querySelectorAll('.modal-backdrop:not(.hidden)');
+  for (let i = openModals.length - 1; i >= 0; i--) {
+    const el = openModals[i];
+    if (!el.closest('.hidden')) return el;
+  }
+  return null;
+}
+function setBackgroundInert(inert) {
+  const topModal = inert ? activeOpenModal() : null;
+  for (const el of document.body.children) {
+    if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+    el.inert = Boolean(inert && el !== topModal && !el.contains(topModal));
+  }
+}
+function isElementVisible(el) {
+  const cs = window.getComputedStyle(el);
+  return cs.display !== 'none' && cs.visibility !== 'hidden' && el.getClientRects().length > 0;
+}
+const FOCUSABLE_SELECTOR = 'button:not([disabled]), [href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isElementVisible);
+}
+function defaultPageFocusTarget() {
+  return (
+    getFocusableElements(document.querySelector('.content'))[0] ||
+    getFocusableElements(document.querySelector('.sidebar'))[0] ||
+    null
+  );
+}
 document.addEventListener('keydown', (evt) => {
-  if (evt.key !== 'Escape') return;
-  for (const id of ['cordon-modal', 'create-tunnel-modal']) {
-    const el = document.getElementById(id);
-    if (el && !el.classList.contains('hidden')) {
-      closeModal(id);
-    }
+  const modal = activeOpenModal();
+  if (!modal) return;
+  if (evt.key === 'Escape') {
+    closeModal(modal.id);
+    return;
+  }
+  if (evt.key !== 'Tab') return;
+  const focusables = getFocusableElements(modal);
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (evt.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+    evt.preventDefault();
+    last.focus();
+  } else if (!evt.shiftKey && (document.activeElement === last || !modal.contains(document.activeElement))) {
+    evt.preventDefault();
+    first.focus();
   }
 });
 function saveToken() {
@@ -248,36 +304,72 @@ function showView(name, btn) {
   if (btn) btn.classList.add('active');
   document.getElementById('breadcrumb').textContent = 'Control / ' + name.charAt(0).toUpperCase() + name.slice(1);
 }
+function openModal(id, focusId) {
+  const modal = document.getElementById(id);
+  if (!modal) return;
+  if (!modal.hasAttribute('tabindex')) modal.setAttribute('tabindex', '-1');
+  const active = document.activeElement;
+  const nextTrigger =
+    active && active !== document.body && !modal.contains(active)
+      ? active
+      : (lastExternalFocus || defaultPageFocusTarget());
+  const existingIdx = modalStack.findIndex((entry) => entry.id === id);
+  if (existingIdx !== -1) {
+    const [entry] = modalStack.splice(existingIdx, 1);
+    entry.trigger = nextTrigger;
+    modalStack.push(entry);
+  } else {
+    modalStack.push({ id, trigger: nextTrigger });
+  }
+  modal.classList.remove('hidden');
+  setBackgroundInert(true);
+  const explicitTarget = focusId ? document.getElementById(focusId) : null;
+  const target =
+    explicitTarget && isElementVisible(explicitTarget)
+      ? explicitTarget
+      : (getFocusableElements(modal)[0] || modal);
+  if (target && typeof target.focus === 'function') target.focus();
+}
 function closeModal(id) {
-  document.getElementById(id).classList.add('hidden');
+  let entry = null;
   try {
-    if (
-      lastModalTrigger &&
-      lastModalTrigger.isConnected &&
-      typeof lastModalTrigger.focus === 'function'
-    ) {
-      lastModalTrigger.focus();
-    }
-  } catch (_) {
+    const idx = modalStack.findIndex((item) => item.id === id);
+    if (idx !== -1) entry = modalStack.splice(idx, 1)[0];
+    const modal = document.getElementById(id);
+    if (modal) modal.classList.add('hidden');
   } finally {
-    lastModalTrigger = null;
+    const stillOpen = activeOpenModal() !== null;
+    setBackgroundInert(stillOpen);
+    const trigger = entry ? entry.trigger : lastExternalFocus;
+    try {
+      if (!stillOpen) {
+        const restoreTarget =
+          trigger &&
+          trigger.isConnected &&
+          !trigger.closest('.hidden') &&
+          typeof trigger.focus === 'function'
+            ? trigger
+            : defaultPageFocusTarget();
+        if (restoreTarget) restoreTarget.focus();
+      } else {
+        const top = activeOpenModal();
+        const focusables = getFocusableElements(top);
+        if (focusables[0]) focusables[0].focus();
+      }
+    } catch (_) {}
   }
 }
 function openCordonModal() {
-  lastModalTrigger = document.activeElement;
   const cordoned = document.getElementById('cordon-btn').dataset.cordoned === 'true';
   document.getElementById('cordon-next-val').value = cordoned ? 'false' : 'true';
   document.getElementById('cordon-modal-title').textContent = cordoned ? 'Resume Traffic on Edge?' : 'Pause Traffic on Edge?';
   document.getElementById('cordon-confirm-btn').textContent = cordoned ? 'Resume Traffic' : 'Pause Traffic';
-  document.getElementById('cordon-modal').classList.remove('hidden');
-  document.getElementById('cordon-reason').focus();
+  openModal('cordon-modal', 'cordon-reason');
 }
 function openCreateTunnelModal() {
-  lastModalTrigger = document.activeElement;
   const out = document.getElementById('created-tunnel-out');
   if (out) out.classList.add('hidden');
-  document.getElementById('create-tunnel-modal').classList.remove('hidden');
-  document.getElementById('tunnel-name').focus();
+  openModal('create-tunnel-modal', 'tunnel-name');
 }
 function showToast(msg) {
   const slot = document.getElementById('toast-slot');

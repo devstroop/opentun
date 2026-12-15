@@ -16,7 +16,7 @@
 {% if apps.is_empty() %}
 <p class="ot-copy">No applications are currently assigned to your identity. Contact your organization administrator to request access.</p>
 {% else %}
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;">
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:16px;">
 {% for app in apps %}
 <div style="background:var(--bg-canvas);border:1px solid var(--border-subtle);border-radius:8px;padding:16px;display:flex;flex-direction:column;gap:8px;">
 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">

@@ -574,9 +574,10 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         tracing::warn!("origin registration rejected: invalid registration");
         return;
     }
-    // ownership: tunnel must be present in the configured allowlist.
+    // ownership: tunnel must be present in the configured allowlist or provisioned registry.
     // An empty allowlist admits nothing (no implicit allow-all).
-    let allowed = crate::router::is_tunnel_allowed(&state, reg.tunnel_id);
+    let allowed = crate::router::is_tunnel_allowed(&state, reg.tunnel_id)
+        || state.admin_registry.has_provisioned_tunnel(reg.tunnel_id);
     if !allowed {
         tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: not in allowlist");
         return;
@@ -609,17 +610,37 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         }
     }
 
-    // Validate the tunnel secret when one is configured.
+    // Validate the tunnel secret when one is configured, or accept a matching
+    // provisioned per-tunnel token from admin_registry. When no shared secret is
+    // configured, provisioned tunnels must still present their token (unless dev
+    // mode is explicitly enabled), mirroring the runtime paths.
     let expected_str = state
         .tunnel_secret_hash_str
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    if let Some(expected) = expected_str {
-        if !opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, &expected) {
-            tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: bad secret");
-            return;
+    let dev_mode = std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1");
+    let origin_ok = match &expected_str {
+        Some(expected) => {
+            opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, expected.as_str())
+                || state.admin_registry.verify_provisioned_token(
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    &reg.auth.tunnel_secret,
+                )
         }
+        None => {
+            dev_mode
+                || state.admin_registry.verify_provisioned_token(
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    &reg.auth.tunnel_secret,
+                )
+        }
+    };
+    if !origin_ok {
+        tracing::warn!(tunnel_id = ?reg.tunnel_id, "origin registration rejected: bad secret");
+        return;
     }
 
     // Multi-tenant: enforce per-tenant connection limits (after validation).

@@ -202,6 +202,7 @@ impl ControlSyncClient {
                 if let Err(e) = self.state.snapshot_guard.accept(version) {
                     warn!(%e, "unsigned control-sync snapshot rejected by version guard");
                 } else {
+                    self.state.sync_provisioned_from_snapshot(&snap);
                     self.state.snapshot.store(Arc::new(snap));
                 }
             } else {

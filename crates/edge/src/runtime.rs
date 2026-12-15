@@ -746,10 +746,25 @@ async fn handle_stream(
                 tracing::warn!("origin registration rejected: invalid registration");
                 return Ok(());
             }
-            // Authenticate the origin before registration.
+            // Authenticate the origin before registration: accept either the edge's
+            // configured shared secret or a valid provisioned per-tunnel token.
             let origin_ok = match &expected {
-                Some(exp) => opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp),
-                None => dev_mode,
+                Some(exp) => {
+                    opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp)
+                        || admin_registry.verify_provisioned_token(
+                            reg.tunnel_id,
+                            &reg.auth.account_tag,
+                            &reg.auth.tunnel_secret,
+                        )
+                }
+                None => {
+                    dev_mode
+                        || admin_registry.verify_provisioned_token(
+                            reg.tunnel_id,
+                            &reg.auth.account_tag,
+                            &reg.auth.tunnel_secret,
+                        )
+                }
             };
             if !origin_ok {
                 tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");
@@ -1176,12 +1191,25 @@ async fn handle_transport(
                     tracing::warn!("origin registration rejected: tunnel draining");
                     continue;
                 }
-                // Authenticate origin (consistent with QUIC path).
+                // Authenticate origin (consistent with QUIC path): accept either the
+                // configured shared secret or a valid provisioned per-tunnel token.
                 let origin_ok = match &expected {
                     Some(exp) => {
                         opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, exp)
+                            || admin_registry.verify_provisioned_token(
+                                reg.tunnel_id,
+                                &reg.auth.account_tag,
+                                &reg.auth.tunnel_secret,
+                            )
                     }
-                    None => dev_mode,
+                    None => {
+                        dev_mode
+                            || admin_registry.verify_provisioned_token(
+                                reg.tunnel_id,
+                                &reg.auth.account_tag,
+                                &reg.auth.tunnel_secret,
+                            )
+                    }
                 };
                 if !origin_ok {
                     tracing::warn!(account = %reg.auth.account_tag, "invalid origin credentials");

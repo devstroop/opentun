@@ -1574,7 +1574,26 @@ impl EdgeState {
         // The guard's atomic accept() is the synchronization point; no global
         // lock is needed.
         opentun_core::apply_edge_snapshot(&self.snapshot, incoming, key, &self.snapshot_guard)?;
+        self.sync_provisioned_from_snapshot(&self.snapshot.load_full());
         Ok(())
+    }
+
+    pub fn sync_provisioned_from_snapshot(&self, snap: &opentun_proto::EdgeSnapshot) {
+        let raw = if !snap.compiled_policy.data.is_empty() {
+            &snap.compiled_policy.data
+        } else if !snap.policy.data.is_empty() {
+            &snap.policy.data
+        } else {
+            return;
+        };
+        match serde_json::from_slice::<Vec<opentun_control::admin::ProvisionedTunnel>>(raw) {
+            Ok(tunnels) => {
+                self.admin_registry.replace_provisioned_tunnels(tunnels);
+            }
+            Err(e) => {
+                tracing::warn!(%e, "failed to parse provisioned tunnels from control snapshot");
+            }
+        }
     }
 
     pub fn apply_snapshot(
@@ -1719,12 +1738,35 @@ mod edge_state_and_registry_tests {
 
         // Signed snapshot application
         let key = b"test-signing-key";
+        let src_registry = opentun_control::admin::Registry::new();
+        src_registry.register_provisioned_tunnel(
+            t1,
+            "edge-sync-tun".into(),
+            "acme".into(),
+            "ot_orig_synced_secret",
+        );
+        let data = serde_json::to_vec(&src_registry.provisioned_tunnels()).expect("json");
         let mut snap = opentun_proto::EdgeSnapshot {
             version: 1,
+            compiled_policy: opentun_proto::CompiledPolicy {
+                data,
+                ..Default::default()
+            },
             ..Default::default()
         };
         snap.signature = opentun_core::sign_snapshot(&snap, key).expect("sign");
         assert!(state.apply_snapshot(snap, key).is_ok());
         assert_eq!(state.control_snapshot_load().version, 1);
+        assert!(state.admin_registry.verify_provisioned_token(
+            t1,
+            "acme",
+            b"ot_orig_synced_secret"
+        ));
+        assert!(!state
+            .admin_registry
+            .verify_provisioned_token(t1, "", b"ot_orig_synced_secret"));
+        assert!(!state
+            .admin_registry
+            .verify_provisioned_token(t1, "acme", b"wrong-secret"));
     }
 }

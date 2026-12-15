@@ -267,7 +267,7 @@ impl Default for EdgeConfig {
     }
 }
 
-pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Result<()> {
+fn resolve_edge_secrets(config: &EdgeConfig, state: &Arc<EdgeState>) -> anyhow::Result<()> {
     if let Ok(secret) = std::env::var("OPENTUN_TUNNEL_SECRET") {
         if let Ok(mut guard) = state.tunnel_secret_hash_str.lock() {
             match opentun_core::auth::hash_secret_argon2(secret.as_bytes()) {
@@ -276,11 +276,6 @@ pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Resu
             }
         }
     }
-    // Zero Trust access token: prefer an explicit token (hash it), otherwise
-    // use a provided hash. Check config first, then env.
-    //
-    // When an explicit config token is provided but hashing fails, do not
-    // silently fall back to environment values; surface the misconfiguration.
     let explicit_config = config.access_token.is_some() || config.access_token_hash.is_some();
     let mut access_hash: Option<String> = None;
     if let Some(token) = &config.access_token {
@@ -297,8 +292,6 @@ pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Resu
         access_hash = Some(hash.clone());
     }
     if access_hash.is_none() && !explicit_config {
-        // Prefer a pre-hashed value (e.g. resolved by the CLI) over a plain
-        // token so a stale OPENTUN_ACCESS_TOKEN cannot shadow it.
         if let Ok(hash) = std::env::var("OPENTUN_ACCESS_TOKEN_HASH") {
             access_hash = Some(hash);
         } else if let Ok(secret) = std::env::var("OPENTUN_ACCESS_TOKEN") {
@@ -315,8 +308,6 @@ pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Resu
         match state.access_token_hash_str.lock() {
             Ok(mut guard) => *guard = Some(h),
             Err(_) => {
-                // Fail closed: keep enforcement active by returning an error
-                // rather than leaving the hash unset (which would disable it).
                 tracing::error!("access_token state mutex poisoned; refusing to start");
                 return Err(anyhow::anyhow!(
                     "access_token state mutex poisoned; cannot install access token"
@@ -324,43 +315,97 @@ pub async fn run_edge(config: EdgeConfig, state: Arc<EdgeState>) -> anyhow::Resu
             }
         }
     }
+    Ok(())
+}
+
+async fn bind_edge_listeners(
+    config: EdgeConfig,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<(
+    SocketAddr,
+    SocketAddr,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+)> {
+    #[cfg(not(feature = "dev-tls"))]
+    {
+        let _ = (config, state);
+        return Err(anyhow::anyhow!("dev-tls feature is required for run_edge"));
+    }
+    #[cfg(feature = "dev-tls")]
+    {
+        let server_config = opentun_core::tls::dev_server_config();
+        let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone())
+            .map_err(|e| anyhow::anyhow!("build quic server config: {e}"))?;
+        let server_config =
+            quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
+        let quic_endpoint = quinn::Endpoint::server(server_config, config.quic_listen)
+            .map_err(|e| anyhow::anyhow!("bind quic endpoint: {e}"))?;
+        let quic_addr = quic_endpoint
+            .local_addr()
+            .map_err(|e| anyhow::anyhow!("quic local addr: {e}"))?;
+
+        let eyeball_listener = tokio::net::TcpListener::bind(config.eyeball_listen)
+            .await
+            .map_err(|e| anyhow::anyhow!("bind eyeball listener: {e}"))?;
+        let eyeball_addr = eyeball_listener
+            .local_addr()
+            .map_err(|e| anyhow::anyhow!("eyeball local addr: {e}"))?;
+
+        let state_quic = state.clone();
+        let quic_handle = tokio::spawn(run_quic_listener(quic_endpoint, state_quic));
+        let state_eye = state.clone();
+        let eyeball_handle = tokio::spawn(crate::eyeball::run_eyeball_listener(
+            eyeball_listener,
+            state_eye,
+        ));
+        Ok((quic_addr, eyeball_addr, quic_handle, eyeball_handle))
+    }
+}
+
+pub async fn run_edge(
+    config: EdgeConfig,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<(SocketAddr, SocketAddr)> {
+    resolve_edge_secrets(&config, &state)?;
     tracing::info!(
         allowlist_size = state.hostname_to_tunnel.len(),
         "edge starting"
     );
-    let state_quic = state.clone();
-    let quic_handle = tokio::spawn(run_quic_listener(config.quic_listen, state_quic));
-    let state_eye = state.clone();
-    let eyeball_handle = tokio::spawn(crate::eyeball::run_eyeball_listener(
-        config.eyeball_listen,
-        state_eye,
-    ));
-    let (qr, er) = tokio::join!(quic_handle, eyeball_handle);
-    if let Err(e) = qr {
-        tracing::error!(%e, "quic listener task panicked");
-        return Err(anyhow::anyhow!("quic listener task panicked: {e}"));
-    }
-    if let Ok(Err(e)) = qr {
-        tracing::error!(%e, "quic listener failed");
-        return Err(e);
-    }
-    if let Err(e) = er {
-        tracing::error!(%e, "eyeball listener task panicked");
-        return Err(anyhow::anyhow!("eyeball listener task panicked: {e}"));
-    }
-    if let Ok(Err(e)) = er {
-        tracing::error!(%e, "eyeball listener failed");
-        return Err(e);
-    }
-    Ok(())
+
+    let (quic_addr, eyeball_addr, quic_handle, eyeball_handle) =
+        bind_edge_listeners(config, state).await?;
+
+    let quic_abort = quic_handle.abort_handle();
+    let eyeball_abort = eyeball_handle.abort_handle();
+
+    // Return the resolved addresses immediately so callers can use them while
+    // the server keeps running. A background task awaits the listeners and
+    // aborts the sibling if one exits or panics.
+    tokio::spawn(async move {
+        tokio::select! {
+            qr = quic_handle => {
+                eyeball_abort.abort();
+                match qr {
+                    Err(e) => tracing::error!(%e, "quic listener task panicked"),
+                    Ok(Err(e)) => tracing::error!(%e, "quic listener failed"),
+                    Ok(Ok(())) => {}
+                }
+            }
+            er = eyeball_handle => {
+                quic_abort.abort();
+                match er {
+                    Err(e) => tracing::error!(%e, "eyeball listener task panicked"),
+                    Ok(Err(e)) => tracing::error!(%e, "eyeball listener failed"),
+                    Ok(Ok(())) => {}
+                }
+            }
+        }
+    });
+
+    Ok((quic_addr, eyeball_addr))
 }
 
-/// Run the http-proxy edge with an in-process Kubernetes ingress controller
-/// sharing the same `EdgeState`, so reconciled hostname mappings affect routing.
-///
-/// Deprecated: the Kubernetes controller now lives in `opentun-control`. Prefer
-/// constructing a `opentun_control::k8s::K8sController` and running it
-/// alongside `run_edge`.
 pub async fn run_edge_with_k8s(
     config: EdgeConfig,
     state: Arc<EdgeState>,
@@ -373,45 +418,65 @@ pub async fn run_edge_with_k8s(
             tracing::warn!(%e, "k8s ingress controller stopped");
         }
     });
-    let res = run_edge(config, state).await;
-    ctrl_handle.abort();
-    let _ = ctrl_handle.await;
-    res
-}
+    resolve_edge_secrets(&config, &state)?;
+    let bound = match bind_edge_listeners(config, state).await {
+        Ok(b) => b,
+        Err(e) => {
+            ctrl_handle.abort();
+            let _ = ctrl_handle.await;
+            return Err(e);
+        }
+    };
+    let (quic_addr, eyeball_addr, quic_handle, eyeball_handle) = bound;
+    let _ = (quic_addr, eyeball_addr);
+    let quic_abort = quic_handle.abort_handle();
+    let eyeball_abort = eyeball_handle.abort_handle();
 
-async fn run_quic_listener(listen: SocketAddr, state: Arc<EdgeState>) -> anyhow::Result<()> {
-    #[cfg(not(feature = "dev-tls"))]
-    {
-        let _ = (listen, state);
-        return Err(anyhow::anyhow!(
-            "dev-tls feature is required for run_quic_listener without configured certificates"
-        ));
-    }
-    #[cfg(feature = "dev-tls")]
-    {
-        let server_config = opentun_core::tls::dev_server_config();
-        let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone())
-            .map_err(|e| anyhow::anyhow!("build quic server config: {e}"))?;
-        let server_config =
-            quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
-        let endpoint = quinn::Endpoint::server(server_config, listen)
-            .map_err(|e| anyhow::anyhow!("bind quic endpoint: {e}"))?;
-        loop {
-            match endpoint.accept().await {
-                Some(incoming) => match incoming.await {
-                    Ok(conn) => {
-                        let state = state.clone();
-                        tokio::spawn(handle_origin_connection(conn, state));
-                    }
-                    Err(e) => {
-                        tracing::warn!(%e, "incoming connection failed");
-                    }
-                },
-                None => break,
+    tokio::spawn(async move {
+        tokio::select! {
+            qr = quic_handle => {
+                eyeball_abort.abort();
+
+                match qr {
+                    Err(e) => tracing::error!(%e, "quic listener task panicked"),
+                    Ok(Err(e)) => tracing::error!(%e, "quic listener failed"),
+                    Ok(Ok(())) => {}
+                }
+            }
+            er = eyeball_handle => {
+                quic_abort.abort();
+
+                match er {
+                    Err(e) => tracing::error!(%e, "eyeball listener task panicked"),
+                    Ok(Err(e)) => tracing::error!(%e, "eyeball listener failed"),
+                    Ok(Ok(())) => {}
+                }
             }
         }
-        Ok(())
+        ctrl_handle.abort();
+        let _ = ctrl_handle.await;
+    });
+
+    Ok(())
+}
+
+#[cfg(feature = "dev-tls")]
+async fn run_quic_listener(endpoint: quinn::Endpoint, state: Arc<EdgeState>) -> anyhow::Result<()> {
+    loop {
+        match endpoint.accept().await {
+            Some(incoming) => match incoming.await {
+                Ok(conn) => {
+                    let state = state.clone();
+                    tokio::spawn(handle_origin_connection(conn, state));
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "incoming connection failed");
+                }
+            },
+            None => break,
+        }
     }
+    Ok(())
 }
 
 struct OriginCleanupGuard {

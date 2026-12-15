@@ -68,7 +68,10 @@ pub fn status_response(
 
     let cordoned = state.is_cordoned();
     let draining = state.is_draining();
-    let active_connections = state.connections.len() + state.conns.len();
+    let mut tunnel_ids: std::collections::HashSet<[u8; 16]> =
+        state.connections.iter().map(|e| *e.key()).collect();
+    tunnel_ids.extend(state.conns.iter().map(|e| *e.key()));
+    let active_connections = tunnel_ids.len();
     let healthy_peers = state.healthy_peers().len();
     let tls_mode = if state.tls_routing_mode.is_passthrough() {
         "Passthrough"

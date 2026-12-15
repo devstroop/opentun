@@ -254,6 +254,11 @@ mod tests {
         assert!(html.contains("Pause Traffic"));
         assert!(html.contains("+ Create Tunnel"));
         assert!(html.contains("Save Mapping"));
+        assert!(html.contains("aria-live=\"polite\""));
+        assert!(html.contains("role=\"dialog\""));
+        assert!(
+            render_control_ui_html_for_host("ctrl.internal:8443").contains("ctrl.internal:8443")
+        );
 
         let st = AdminState {
             admin_token: None,

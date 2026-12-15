@@ -46,11 +46,18 @@ th{text-align:left;padding:10px 12px;border-bottom:1px solid var(--border);color
 td{padding:10px 12px;border-bottom:1px solid var(--border);vertical-align:middle}
 input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7px 10px;font-size:13px;background:var(--surface);color:var(--ink)}
 .empty{background:var(--surface-2);border:1px dashed var(--border);border-radius:10px;padding:28px;text-align:center}
-.codebox{background:#fff;border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-family:var(--mono);font-size:12px;display:inline-block;margin:10px 0}
+.codebox{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-family:var(--mono);font-size:12px;display:inline-block;margin:10px 0}
 .modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50}
 .modal{background:var(--surface);border-radius:12px;max-width:540px;width:100%;padding:22px;box-shadow:0 20px 40px rgba(15,23,42,.18)}
 .toast{position:fixed;right:20px;bottom:20px;background:var(--ink);color:#fff;padding:12px 16px;border-radius:8px;font-size:13px;z-index:60}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .hidden{display:none}
+@media (max-width:768px){
+  body{flex-direction:column}
+  .sidebar{width:100%;border-right:none;border-bottom:1px solid var(--border);padding:12px 14px;gap:10px}
+  .nav{flex-direction:row;flex-wrap:wrap;gap:6px}
+  .main{padding:16px}
+}
 </style>
 </head>
 <body>
@@ -81,7 +88,8 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
       <span class="badge badge-ok" id="edge-state-badge">Operational</span>
     </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-      <input type="password" id="admin-token" placeholder="Admin Bearer token" class="mono">
+      <label for="admin-token" class="sr-only">Admin Bearer token</label>
+      <input type="password" id="admin-token" aria-label="Admin Bearer token" placeholder="Admin Bearer token" class="mono">
       <button class="btn" type="button" onclick="saveToken()">Auth</button>
       <button class="btn" type="button" id="cordon-btn" data-cordoned="false" onclick="openCordonModal()">Pause Traffic</button>
       <button class="btn btn-primary" type="button" onclick="openCreateTunnelModal()">+ Create Tunnel</button>
@@ -112,8 +120,10 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
       <div class="card">
         <h2 style="margin:0 0 12px;font-size:15px;">Hostname Routing Mappings</h2>
         <form hx-post="/ui/actions/hostname-mappings" hx-target="#toast-slot" hx-swap="innerHTML" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;">
-          <input type="text" name="host" placeholder="app.acme.internal" style="min-width:240px;" required>
-          <input type="text" name="tunnel_id" placeholder="32-hex tunnel ID" class="mono" style="min-width:280px;" required>
+          <label for="routing-host" class="sr-only">Hostname</label>
+          <input type="text" id="routing-host" name="host" aria-label="Hostname" placeholder="app.acme.internal" style="min-width:240px;" required>
+          <label for="routing-tunnel-id" class="sr-only">Tunnel ID</label>
+          <input type="text" id="routing-tunnel-id" name="tunnel_id" aria-label="Tunnel ID" placeholder="32-hex tunnel ID" class="mono" style="min-width:280px;" required>
           <button class="btn btn-primary" type="submit">Save Mapping</button>
         </form>
         <p style="color:var(--muted);margin:0;">Applies immediately to edge hostname-to-tunnel routing via <span class="mono">/admin/hostname-mappings</span>.</p>
@@ -162,13 +172,14 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
   </main>
 </div>
 
-<div class="modal-backdrop hidden" id="cordon-modal">
+<div class="modal-backdrop hidden" id="cordon-modal" role="dialog" aria-modal="true" aria-labelledby="cordon-modal-title">
   <div class="modal">
     <h3 style="margin:0 0 8px;" id="cordon-modal-title">Pause Traffic on Edge?</h3>
     <p style="color:var(--ink-2);margin:0 0 12px;">Pausing traffic causes readiness checks to return HTTP 503 Service Unavailable so upstream load balancers stop routing new traffic to this node. This action is recorded in the audit log.</p>
     <form id="cordon-form" hx-post="/ui/actions/cordon" hx-target="#toast-slot" hx-swap="innerHTML">
       <input type="hidden" name="cordoned" id="cordon-next-val" value="true">
-      <input type="text" name="reason" id="cordon-reason" placeholder="Reason (optional)" style="width:100%;margin-bottom:14px;">
+      <label for="cordon-reason" style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px;">Reason (optional)</label>
+      <input type="text" name="reason" id="cordon-reason" aria-label="Reason" placeholder="Reason (optional)" style="width:100%;margin-bottom:14px;">
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button class="btn" type="button" onclick="closeModal('cordon-modal')">Cancel</button>
         <button class="btn btn-danger" type="submit" id="cordon-confirm-btn">Pause Traffic</button>
@@ -177,13 +188,15 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
   </div>
 </div>
 
-<div class="modal-backdrop hidden" id="create-tunnel-modal">
+<div class="modal-backdrop hidden" id="create-tunnel-modal" role="dialog" aria-modal="true" aria-labelledby="create-tunnel-modal-title">
   <div class="modal">
-    <h3 style="margin:0 0 8px;">Create Origin Tunnel</h3>
+    <h3 style="margin:0 0 8px;" id="create-tunnel-modal-title">Create Origin Tunnel</h3>
     <p style="color:var(--ink-2);margin:0 0 12px;">Provisions a new tunnel ID and origin token for <span class="mono">opentun-origin</span>.</p>
     <form hx-post="/ui/actions/tunnels" hx-target="#created-tunnel-out" hx-swap="outerHTML">
-      <input type="text" name="name" placeholder="Tunnel name (e.g. prod-eu-west)" style="width:100%;margin-bottom:10px;">
-      <input type="text" name="tenant" placeholder="Tenant / account tag (default: dev)" style="width:100%;margin-bottom:12px;">
+      <label for="tunnel-name" style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px;">Tunnel name</label>
+      <input type="text" id="tunnel-name" name="name" aria-label="Tunnel name" placeholder="Tunnel name (e.g. prod-eu-west)" style="width:100%;margin-bottom:10px;">
+      <label for="tunnel-tenant" style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px;">Tenant / account tag</label>
+      <input type="text" id="tunnel-tenant" name="tenant" aria-label="Tenant or account tag" placeholder="Tenant / account tag (default: dev)" style="width:100%;margin-bottom:12px;">
       <pre class="mono hidden" id="created-tunnel-out" style="background:var(--surface-2);padding:10px;border-radius:6px;white-space:pre-wrap;"></pre>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button class="btn" type="button" onclick="closeModal('create-tunnel-modal')">Close</button>
@@ -193,16 +206,31 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
   </div>
 </div>
 
-<div id="toast-slot"></div>
+<div id="toast-slot" aria-live="polite" aria-atomic="true"></div>
 
 <script>
+let lastModalTrigger = null;
+let activeWs = null;
 document.addEventListener('htmx:config:request', (evt) => {
   const t = sessionStorage.getItem('opentun_admin_token') || '';
   if (t) evt.detail.headers['Authorization'] = 'Bearer ' + t;
 });
 document.addEventListener('htmx:after:request', (evt) => {
-  if (evt.target && evt.target.id === 'cordon-form') {
+  if (evt.target && evt.target.id === 'cordon-form' && evt.detail && evt.detail.successful) {
     closeModal('cordon-modal');
+  }
+});
+document.addEventListener('htmx:response:error', (evt) => {
+  const status = evt.detail && evt.detail.response ? evt.detail.response.status : 0;
+  showToast(status ? ('Request failed (HTTP ' + status + ')') : 'Request failed');
+});
+document.addEventListener('keydown', (evt) => {
+  if (evt.key !== 'Escape') return;
+  for (const id of ['cordon-modal', 'create-tunnel-modal']) {
+    const el = document.getElementById(id);
+    if (el && !el.classList.contains('hidden')) {
+      closeModal(id);
+    }
   }
 });
 function saveToken() {
@@ -210,6 +238,7 @@ function saveToken() {
   if (v) sessionStorage.setItem('opentun_admin_token', v);
   else sessionStorage.removeItem('opentun_admin_token');
   htmx.trigger(document.body, 'refreshControl');
+  connectWs();
 }
 function showView(name, btn) {
   for (const v of ['overview','tunnels','routing','tenants','audit','diagnostics']) {
@@ -219,18 +248,36 @@ function showView(name, btn) {
   if (btn) btn.classList.add('active');
   document.getElementById('breadcrumb').textContent = 'Control / ' + name.charAt(0).toUpperCase() + name.slice(1);
 }
-function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+function closeModal(id) {
+  document.getElementById(id).classList.add('hidden');
+  try {
+    if (
+      lastModalTrigger &&
+      lastModalTrigger.isConnected &&
+      typeof lastModalTrigger.focus === 'function'
+    ) {
+      lastModalTrigger.focus();
+    }
+  } catch (_) {
+  } finally {
+    lastModalTrigger = null;
+  }
+}
 function openCordonModal() {
+  lastModalTrigger = document.activeElement;
   const cordoned = document.getElementById('cordon-btn').dataset.cordoned === 'true';
   document.getElementById('cordon-next-val').value = cordoned ? 'false' : 'true';
   document.getElementById('cordon-modal-title').textContent = cordoned ? 'Resume Traffic on Edge?' : 'Pause Traffic on Edge?';
   document.getElementById('cordon-confirm-btn').textContent = cordoned ? 'Resume Traffic' : 'Pause Traffic';
   document.getElementById('cordon-modal').classList.remove('hidden');
+  document.getElementById('cordon-reason').focus();
 }
 function openCreateTunnelModal() {
+  lastModalTrigger = document.activeElement;
   const out = document.getElementById('created-tunnel-out');
   if (out) out.classList.add('hidden');
   document.getElementById('create-tunnel-modal').classList.remove('hidden');
+  document.getElementById('tunnel-name').focus();
 }
 function showToast(msg) {
   const slot = document.getElementById('toast-slot');
@@ -263,13 +310,24 @@ async function downloadBundle() {
   }
 }
 function connectWs() {
+  if (activeWs) {
+    const prev = activeWs;
+    activeWs = null;
+    prev.onclose = null;
+    try { prev.close(); } catch (_) {}
+  }
   const t = sessionStorage.getItem('opentun_admin_token') || '';
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const q = t ? ('?token=' + encodeURIComponent(t)) : '';
   const ws = new WebSocket(proto + '//' + location.host + '/admin/ws' + q);
+  activeWs = ws;
   const b = document.getElementById('ws-badge');
   ws.onopen = () => { b.textContent = 'Live updates: connected'; b.className = 'badge badge-ok'; };
-  ws.onclose = () => { b.textContent = 'Live updates: offline'; b.className = 'badge badge-warn'; };
+  ws.onclose = () => {
+    if (activeWs !== ws) return;
+    b.textContent = 'Live updates: offline';
+    b.className = 'badge badge-warn';
+  };
 }
 connectWs();
 </script>

@@ -45,6 +45,15 @@ pub struct TunnelStatus {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct ProvisionedTunnel {
+    pub tunnel_id: String,
+    pub name: String,
+    pub tenant: String,
+    pub token_sha256: String,
+    pub created_at_epoch_secs: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TenantUsage {
     pub tenant_id: String,
     pub tenant: String,
@@ -112,6 +121,9 @@ pub struct Registry {
     pub local_configurations: Arc<
         std::sync::Mutex<std::collections::HashMap<String, opentun_proto::SendLocalConfiguration>>,
     >,
+    /// Tunnels provisioned via the admin API/UI (metadata + hashed token).
+    pub provisioned_tunnels:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, ProvisionedTunnel>>>,
 }
 
 impl Default for Registry {
@@ -124,6 +136,7 @@ impl Default for Registry {
             edge_conns: None,
             edge_registry: None,
             local_configurations: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            provisioned_tunnels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 }
@@ -153,6 +166,47 @@ impl Registry {
     }
     pub fn insert(&self, tunnel_id: [u8; 16], conn: ConnectionInfo) {
         self.register(tunnel_id, conn);
+    }
+
+    pub fn register_provisioned_tunnel(
+        &self,
+        tunnel_id: [u8; 16],
+        name: String,
+        tenant: String,
+        origin_token: &str,
+    ) {
+        use sha2::{Digest, Sha256};
+        let key = hex_encode(&tunnel_id);
+        let digest = Sha256::digest(origin_token.as_bytes());
+        let token_sha256 = hex_encode(&digest);
+        let created_at_epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut g = self
+            .provisioned_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.insert(
+            key.clone(),
+            ProvisionedTunnel {
+                tunnel_id: key,
+                name,
+                tenant,
+                token_sha256,
+                created_at_epoch_secs,
+            },
+        );
+    }
+
+    pub fn provisioned_tunnels(&self) -> Vec<ProvisionedTunnel> {
+        let g = self
+            .provisioned_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<ProvisionedTunnel> = g.values().cloned().collect();
+        out.sort_by(|a, b| a.tunnel_id.cmp(&b.tunnel_id));
+        out
     }
 
     pub fn unregister_tunnel(&self, tunnel_id: [u8; 16]) {
@@ -372,6 +426,12 @@ impl Registry {
         let exists = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.contains_key(&key)
+        } || {
+            let p = self
+                .provisioned_tunnels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.contains_key(&key)
         } || bytes
             .map(|b| {
                 self.edge_connections

@@ -80,9 +80,7 @@ pub fn origin_ui_response(authorized: bool) -> Response {
     html_or_500_response(try_render_origin_ui_html(authorized), "origin.html")
 }
 
-pub fn try_render_origin_health_partial(
-    state: &ManagementState,
-) -> Result<String, askama::Error> {
+pub fn try_render_origin_health_partial(state: &ManagementState) -> Result<String, askama::Error> {
     let conns_map = state
         .conn_tracker
         .as_ref()

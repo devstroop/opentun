@@ -580,22 +580,54 @@ pub struct AdminState {
     pub audit_log: Arc<AuditLog>,
     pub edge_state: Option<Arc<crate::ControlState>>,
     pub edge_addr: Option<String>,
+    pub listen_addr: Option<String>,
+}
+
+fn resolve_configured_addr(explicit: Option<&str>, env_var: &str, default: &str) -> String {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var(env_var)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| default.to_string())
+}
+
+pub fn advertised_bind_addr(bind: SocketAddr) -> String {
+    if bind.ip().is_unspecified() {
+        match bind {
+            SocketAddr::V4(v4) => format!("127.0.0.1:{}", v4.port()),
+            SocketAddr::V6(v6) => format!("[::1]:{}", v6.port()),
+        }
+    } else {
+        bind.to_string()
+    }
+}
+
+pub fn resolve_advertised_admin_addr(explicit: Option<&str>, bind: SocketAddr) -> String {
+    let fallback = advertised_bind_addr(bind);
+    resolve_configured_addr(explicit, "OPENTUN_ADMIN_PUBLIC_ADDR", &fallback)
 }
 
 impl AdminState {
     pub fn resolved_edge_addr(&self) -> String {
-        self.edge_addr
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("OPENTUN_EDGE_ADDR")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "127.0.0.1:4433".to_string())
+        resolve_configured_addr(
+            self.edge_addr.as_deref(),
+            "OPENTUN_EDGE_ADDR",
+            "127.0.0.1:4433",
+        )
+    }
+
+    pub fn resolved_listen_addr(&self) -> String {
+        resolve_configured_addr(
+            self.listen_addr.as_deref(),
+            "OPENTUN_ADMIN_PUBLIC_ADDR",
+            "127.0.0.1:20242",
+        )
     }
 }
 
@@ -606,6 +638,7 @@ pub struct AdminConfig {
     pub listen: SocketAddr,
     pub admin_token: Option<String>,
     pub edge_addr: Option<String>,
+    pub admin_public_addr: Option<String>,
 }
 
 async fn local_configuration_handler(
@@ -855,6 +888,10 @@ async fn serve_admin_inner(
         audit_log: audit_log.unwrap_or_else(|| Arc::new(AuditLog::default())),
         edge_state,
         edge_addr: config.edge_addr.clone(),
+        listen_addr: Some(resolve_advertised_admin_addr(
+            config.admin_public_addr.as_deref(),
+            config.listen,
+        )),
     });
 
     let router = build_admin_router(state);
@@ -880,8 +917,8 @@ async fn serve_admin_inner(
 
 // handlers
 
-async fn ui_handler() -> Response {
-    crate::ui::control_ui_response()
+async fn ui_handler(Extension(state): Extension<Arc<AdminState>>) -> Response {
+    crate::ui::control_ui_response_for_host(&state.resolved_listen_addr())
 }
 
 async fn ui_overview_partial(
@@ -2105,6 +2142,7 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
             edge_addr: None,
+            listen_addr: None,
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2184,6 +2222,7 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
             edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2237,6 +2276,7 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
             edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2304,6 +2344,7 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
             edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2342,6 +2383,7 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: None,
             edge_addr: None,
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2478,6 +2520,7 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: Some(edge_state.clone()),
             edge_addr: None,
+            listen_addr: None,
         });
 
         assert!(diagnostic_bundle_build(&state).get("status").is_some());
@@ -2564,6 +2607,7 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             admin_token: Some("tok".into()),
             edge_addr: None,
+            admin_public_addr: None,
         };
         let t2 = token.clone();
         tokio::spawn(async move {
@@ -2590,6 +2634,7 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: Some(edge_state.clone()),
             edge_addr: Some("edge.example.com:4433".into()),
+            listen_addr: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2672,8 +2717,28 @@ mod tests {
             audit_log: Arc::new(AuditLog::default()),
             edge_state: Some(edge_state.clone()),
             edge_addr: Some("  ".into()),
+            listen_addr: Some("10.0.0.10:20242".into()),
         });
         assert_eq!(state.resolved_edge_addr(), "127.0.0.1:4433");
+        assert_eq!(
+            advertised_bind_addr("0.0.0.0:20242".parse().unwrap()),
+            "127.0.0.1:20242"
+        );
+        assert_eq!(
+            advertised_bind_addr("[::]:8443".parse().unwrap()),
+            "[::1]:8443"
+        );
+        assert_eq!(
+            advertised_bind_addr("10.0.1.5:20242".parse().unwrap()),
+            "10.0.1.5:20242"
+        );
+        assert_eq!(
+            resolve_advertised_admin_addr(
+                Some("control.acme.internal:8443"),
+                "0.0.0.0:20242".parse().unwrap(),
+            ),
+            "control.acme.internal:8443"
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2686,15 +2751,17 @@ mod tests {
             .await;
         });
 
-        // UI shell routes
+        // UI shell routes render configured listen_addr and ignore spoofed Host headers
         for path in ["/", "/ui"] {
             let resp = send_http(
                 addr,
-                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+                &format!("GET {path} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"),
             )
             .await;
             assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
             assert!(resp.contains("Opentun Control"));
+            assert!(resp.contains("10.0.0.10:20242"), "{resp}");
+            assert!(!resp.contains("evil.example"), "{resp}");
         }
 
         // UI partials require auth and succeed with bearer token

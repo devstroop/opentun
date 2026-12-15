@@ -264,4 +264,108 @@ mod tests {
         assert!(render_overview_partial(&st_custom)
             .contains("opentun-origin --edge edge.prod.internal:4433 --config origin.toml"));
     }
+
+    #[test]
+    fn control_ui_partials_render_empty_active_draining_tenants_and_audit_states() {
+        let resp = control_ui_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        let toast = render_toast_html("<script>x</script>");
+        assert!(!toast.contains("<script>"));
+        assert!(toast.contains("&lt;script&gt;x&lt;/script&gt;"));
+
+        let registry = Registry::default();
+        let audit_log = Arc::new(crate::admin::AuditLog::default());
+        let st = AdminState {
+            admin_token: None,
+            registry: registry.clone(),
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: audit_log.clone(),
+            edge_state: None,
+            edge_addr: None,
+        };
+
+        assert!(render_tunnels_rows(&st).contains("No active tunnels."));
+        assert!(render_tenants_rows(&st).contains("No tenants recorded."));
+        assert!(render_audit_rows(&st).contains("No audit entries yet."));
+
+        // Active connections covering tenant, account_tag fallback, default fallback, and remote fallback
+        let t1 = [0x11u8; 16];
+        let t2 = [0x22u8; 16];
+        let t3 = [0x33u8; 16];
+        registry.register(
+            t1,
+            crate::admin::ConnectionInfo {
+                conn_uuid: "c1".into(),
+                tunnel_id: crate::admin::hex_encode(&t1),
+                account_tag: "acct-1".into(),
+                tenant_id: "tenant-alpha".into(),
+                tenant: "tenant-alpha".into(),
+                account_id: "acct-1".into(),
+                account: "acct-1".into(),
+                remote: "10.0.0.5:51000".into(),
+            },
+        );
+        registry.register(
+            t2,
+            crate::admin::ConnectionInfo {
+                conn_uuid: "c2".into(),
+                tunnel_id: crate::admin::hex_encode(&t2),
+                account_tag: "tag-beta".into(),
+                tenant_id: String::new(),
+                tenant: String::new(),
+                account_id: String::new(),
+                account: String::new(),
+                remote: String::new(),
+            },
+        );
+        registry.register(
+            t3,
+            crate::admin::ConnectionInfo {
+                conn_uuid: "c3".into(),
+                tunnel_id: crate::admin::hex_encode(&t3),
+                account_tag: String::new(),
+                tenant_id: String::new(),
+                tenant: String::new(),
+                account_id: String::new(),
+                account: String::new(),
+                remote: String::new(),
+            },
+        );
+        assert!(registry.drain_tunnel(&crate::admin::hex_encode(&t1)));
+        registry.set_cordoned(true);
+
+        let ov = render_overview_partial(&st);
+        assert!(ov.contains("active tunnel(s) connected"));
+        assert!(ov.contains("Traffic Paused"));
+        assert!(ov.contains("Resume Traffic"));
+
+        let rows = render_tunnels_rows(&st);
+        assert!(rows.contains("tenant-alpha"));
+        assert!(rows.contains("10.0.0.5:51000"));
+        assert!(rows.contains("tag-beta"));
+        assert!(rows.contains("default"));
+        assert!(rows.contains("Draining"));
+        assert!(rows.contains("Drain</button>"));
+
+        let tenants_html = render_tenants_rows(&st);
+        assert!(tenants_html.contains("tenant-alpha"));
+        assert!(tenants_html.contains("tag-beta"));
+
+        audit_log.record("admin", "edge.cordon", "edge", Some("maint".into()));
+        audit_log.record("admin", "edge.uncordon", "edge", None);
+        let audit_html = render_audit_rows(&st);
+        assert!(audit_html.contains("edge.cordon"));
+        assert!(audit_html.contains("maint"));
+        assert!(audit_html.contains("edge.uncordon"));
+    }
 }

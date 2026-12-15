@@ -366,7 +366,10 @@ async fn read_chunked_body(
                 break pos + rel;
             }
             if buf.len() - pos > MAX_HEADER_BYTES {
-                return Err(HttpReadError::Status("400 Bad Request", "Invalid chunk size"));
+                return Err(HttpReadError::Status(
+                    "400 Bad Request",
+                    "Invalid chunk size",
+                ));
             }
             if read_more_bytes(stream, buf).await? == 0 {
                 return Err(HttpReadError::Status(
@@ -446,7 +449,10 @@ async fn read_http_request(
             if buf.is_empty() {
                 return Err(HttpReadError::Closed);
             }
-            return Err(HttpReadError::Status("400 Bad Request", "Incomplete request"));
+            return Err(HttpReadError::Status(
+                "400 Bad Request",
+                "Incomplete request",
+            ));
         }
     };
 
@@ -459,7 +465,10 @@ async fn read_http_request(
     let raw_target = parts.next().unwrap_or("/");
     let path = raw_target.split('?').next().unwrap_or("/").to_string();
     if method.is_empty() || parts.next().is_none() {
-        return Err(HttpReadError::Status("400 Bad Request", "Malformed request line"));
+        return Err(HttpReadError::Status(
+            "400 Bad Request",
+            "Malformed request line",
+        ));
     }
 
     let mut content_length: Option<usize> = None;
@@ -483,13 +492,12 @@ async fn read_http_request(
                 }
             }
             content_length = Some(parsed);
-        } else if name_lower == "transfer-encoding" {
-            if val
+        } else if name_lower == "transfer-encoding"
+            && val
                 .split(',')
                 .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-            {
-                is_chunked = true;
-            }
+        {
+            is_chunked = true;
         }
     }
 
@@ -841,10 +849,16 @@ mod tests {
         stream.flush().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         let mid = json_body.len() / 2;
-        stream.write_all(&json_body.as_bytes()[..mid]).await.unwrap();
+        stream
+            .write_all(&json_body.as_bytes()[..mid])
+            .await
+            .unwrap();
         stream.flush().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        stream.write_all(&json_body.as_bytes()[mid..]).await.unwrap();
+        stream
+            .write_all(&json_body.as_bytes()[mid..])
+            .await
+            .unwrap();
         stream.flush().await.unwrap();
 
         let mut buf = Vec::new();

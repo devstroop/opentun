@@ -209,6 +209,11 @@ mod tests {
         assert!(html.contains("Opentun Origin"));
         assert!(html.contains("/logs"));
         assert!(html.contains(env!("CARGO_PKG_VERSION")));
+        assert!(html.contains("for=\"token-input\""));
+        assert!(html.contains("for=\"log-level\""));
+        assert!(html.contains("for=\"log-target\""));
+        assert!(html.contains("for=\"log-search\""));
+        assert!(html.contains("MAX_LOG_LINES"));
 
         let unauth_html = render_origin_ui_html(false);
         assert!(unauth_html.contains("auth-required"));

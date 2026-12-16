@@ -21,6 +21,7 @@ tutorials, how-to guides, reference, and explanation.
 
 ## Reference (information-oriented)
 
+- [System requirements](reference/system-requirements.md)
 - [Configuration](reference/configuration.md)
 - [CLI](reference/cli.md)
 - [Control plane API](reference/api-control-plane.md)

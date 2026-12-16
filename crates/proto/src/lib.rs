@@ -225,6 +225,8 @@ pub struct RegisterConnectionResponse {
     pub sync_config: bool,
     pub capabilities: u64,
     pub min_protocol_version: u16,
+    #[serde(default)]
+    pub assigned_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -639,6 +641,8 @@ impl<'de> serde::Deserialize<'de> for RegisterConnectionResponse {
                 let capabilities: u64 = seq.next_element::<u64>().ok().flatten().unwrap_or(0);
                 let min_protocol_version: u16 =
                     seq.next_element::<u16>().ok().flatten().unwrap_or(1);
+                let assigned_port: Option<u16> =
+                    seq.next_element::<Option<u16>>().ok().flatten().flatten();
                 Ok(RegisterConnectionResponse {
                     conn_uuid,
                     location,
@@ -646,10 +650,11 @@ impl<'de> serde::Deserialize<'de> for RegisterConnectionResponse {
                     sync_config,
                     capabilities,
                     min_protocol_version,
+                    assigned_port,
                 })
             }
         }
-        deserializer.deserialize_tuple(6, V)
+        deserializer.deserialize_tuple(7, V)
     }
 }
 

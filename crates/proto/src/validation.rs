@@ -705,6 +705,7 @@ mod tests {
             sync_config: false,
             capabilities: 0,
             min_protocol_version: crate::PROTOCOL_VERSION,
+            assigned_port: None,
         };
         assert!(reg_resp.validate().is_ok());
         reg_resp.min_protocol_version = 0;

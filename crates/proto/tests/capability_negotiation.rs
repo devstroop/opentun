@@ -72,11 +72,13 @@ fn register_connection_response_v2_roundtrip() {
         sync_config: true,
         capabilities: 0b1100,
         min_protocol_version: 2,
+        assigned_port: Some(22000),
     };
     let bytes = encode(&resp).unwrap();
     let dec: RegisterConnectionResponse = decode(&bytes).unwrap();
     assert_eq!(dec.capabilities, 0b1100);
     assert_eq!(dec.min_protocol_version, 2);
+    assert_eq!(dec.assigned_port, Some(22000));
 }
 
 #[test]

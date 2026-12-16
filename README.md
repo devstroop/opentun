@@ -82,7 +82,7 @@ cargo run --bin opentun-client -- --edge 127.0.0.1:4433 --target 127.0.0.1:8080
 ## Packaging
 
 - Docker: `docker/` (includes `Dockerfile.control`, `Dockerfile.edge`, `Dockerfile.origin`, `Dockerfile.client`, and `docker-compose.yml` with an optional control dependency for edge)
-- systemd: `systemd/` (includes `opentun-control.service`)
+- systemd: `systemd/` (`opentun-control.service`, `opentun-edge.service`, `opentun-origin.service`, `opentun-client.service`, `opentun-k8s.service`)
 - Install script: `scripts/install.sh`
 - Kubernetes: `k8s/`
 

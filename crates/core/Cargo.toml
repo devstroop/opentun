@@ -9,7 +9,7 @@ license.workspace = true
 default = ["std", "webpki-roots"]
 std = []
 # Optional ACME provisioning (off by default).
-acme = ["dep:reqwest", "dep:rcgen"]
+acme = ["dep:reqwest", "dep:rcgen", "dep:aws-lc-rs"]
 sni-passthrough = []
 passthrough = []
 tls-passthrough = []
@@ -40,6 +40,7 @@ rustls.workspace = true
 tokio-rustls = "0.26"
 rustls-pemfile.workspace = true
 rcgen = { workspace = true, optional = true }
+aws-lc-rs = { version = "1", optional = true }
 toml.workspace = true
 notify.workspace = true
 arc-swap.workspace = true

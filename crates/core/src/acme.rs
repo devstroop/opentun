@@ -415,10 +415,8 @@ impl DnsProvider for CloudflareDnsProvider {
                         if let Ok(dj) = d.json::<serde_json::Value>().await {
                             if let Some(success) = dj.get("success").and_then(|v| v.as_bool()) {
                                 if !success {
-                                    let errors = dj
-                                        .get("errors")
-                                        .map(|e| e.to_string())
-                                        .unwrap_or_default();
+                                    let errors =
+                                        dj.get("errors").map(|e| e.to_string()).unwrap_or_default();
                                     return Err(DnsError(format!(
                                         "cloudflare delete failed: {}",
                                         errors
@@ -1188,7 +1186,9 @@ impl AcmeProvisioner {
                 return Err(anyhow::anyhow!("dns propagation timed out"));
             }
             let remaining = timeout - elapsed;
-            let sleep_for = interval.min(remaining).max(std::time::Duration::from_millis(10));
+            let sleep_for = interval
+                .min(remaining)
+                .max(std::time::Duration::from_millis(10));
             tokio::time::sleep(sleep_for).await;
         }
     }
@@ -1271,19 +1271,450 @@ impl AcmeProvisioner {
     }
 
     /// Run a background renewal/reload loop.
+    ///
+    /// When `cert_dir` is configured, reloads on-disk certificates periodically.
+    /// When `enabled`, `challenge == Dns01`, `directory_url`, and `domains` are
+    /// configured, orchestrates native RFC 8555 DNS-01 certificate issuance and
+    /// renewal via the configured [`DnsProvider`].
     pub async fn run(&self) {
-        if let Some(dir) = self.config.cert_dir.clone() {
-            let r = self.resolver.clone();
-            loop {
-                let _ = r.reload();
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                let _ = dir;
-            }
+        let dns01_active = self.config.enabled
+            && self.config.challenge == AcmeChallenge::Dns01
+            && self.config.directory_url.is_some()
+            && !self.config.domains.is_empty();
+        // Poll at least every 5 minutes when hot-reloading `cert_dir` or actively
+        // managing a DNS-01 certificate lifecycle so renewals start promptly upon
+        // entering the `renew_before_days` window even without `cert_dir`.
+        let interval = if self.config.cert_dir.is_some() || dns01_active {
+            std::time::Duration::from_secs(300)
         } else {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            std::time::Duration::from_secs(3600)
+        };
+        loop {
+            if self.config.cert_dir.is_some() {
+                let _ = self.resolver.reload();
+            }
+            if dns01_active && self.cert_needs_renewal() {
+                if let Err(e) = self.issue_dns01_certificate().await {
+                    tracing::warn!(%e, "ACME DNS-01 issuance/renewal failed");
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    /// Return whether a new certificate should be issued/renewed from ACME.
+    pub fn cert_needs_renewal(&self) -> bool {
+        let Some((cert_path, key_path)) = self.output_cert_key_paths() else {
+            return true;
+        };
+        if !cert_path.exists() || !key_path.exists() {
+            return true;
+        }
+        let sans = crate::tls::extract_cert_dns_names_from_path(&cert_path);
+        for d in &self.config.domains {
+            let norm = d.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !sans.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                return true;
             }
         }
+        let Ok(pem) = std::fs::read(&cert_path) else {
+            return true;
+        };
+        let mut reader = std::io::BufReader::new(pem.as_slice());
+        let Ok(certs) = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>() else {
+            return true;
+        };
+        let Some(leaf) = certs.first() else {
+            return true;
+        };
+        let Some(not_after) = parse_cert_not_after_unix(leaf.as_ref()) else {
+            return true;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let renew_window_secs = i64::try_from(self.config.renew_before_days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86400);
+        not_after <= now.saturating_add(renew_window_secs)
+    }
+
+    fn output_cert_key_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        if let (Some(c), Some(k)) = (&self.config.cert_path, &self.config.key_path) {
+            return Some((PathBuf::from(c), PathBuf::from(k)));
+        }
+        if let Some(dir) = &self.config.cert_dir {
+            let primary = self.config.domains.first()?.trim();
+            if primary.is_empty() {
+                return None;
+            }
+            let stem = primary
+                .trim_start_matches("*.")
+                .replace(['*', '/', '\\', ':'], "_");
+            let stem = if primary.starts_with("*.") {
+                format!("wildcard.{stem}")
+            } else {
+                stem
+            };
+            return Some((
+                PathBuf::from(dir).join(format!("{stem}.crt")),
+                PathBuf::from(dir).join(format!("{stem}.key")),
+            ));
+        }
+        None
+    }
+
+    /// Execute a full RFC 8555 ACME DNS-01 order, clean up TXT records, persist
+    /// the issued certificate/key if paths are configured, and install it into
+    /// the underlying [`CertResolver`].
+    pub async fn issue_dns01_certificate(&self) -> anyhow::Result<()> {
+        let cert_key =
+            rcgen::KeyPair::generate().map_err(|e| anyhow::anyhow!("generate cert key: {e}"))?;
+        self.issue_dns01_certificate_with_key(&cert_key).await
+    }
+
+    pub(crate) async fn issue_dns01_certificate_with_key(
+        &self,
+        cert_key: &rcgen::KeyPair,
+    ) -> anyhow::Result<()> {
+        if !self.config.enabled {
+            anyhow::bail!("ACME is not enabled");
+        }
+        if self.config.challenge != AcmeChallenge::Dns01 {
+            anyhow::bail!("issue_dns01_certificate requires DNS-01 challenge");
+        }
+        if !self.config.accept_tos {
+            anyhow::bail!("ACME terms of service must be accepted (accept_tos = true)");
+        }
+        let domains: Vec<String> = self
+            .config
+            .domains
+            .iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        if domains.is_empty() {
+            anyhow::bail!("ACME domains list is empty");
+        }
+        let directory_url = self
+            .config
+            .directory_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("ACME directory_url is not configured"))?;
+        let provider = self
+            .dns_provider()
+            .ok_or_else(|| anyhow::anyhow!("no DNS-01 provider configured"))?;
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+
+        #[derive(serde::Deserialize)]
+        struct AcmeDirectory {
+            #[serde(rename = "newNonce")]
+            new_nonce: String,
+            #[serde(rename = "newAccount")]
+            new_account: String,
+            #[serde(rename = "newOrder")]
+            new_order: String,
+        }
+        let dir: AcmeDirectory = client
+            .get(directory_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let account_key = load_or_create_acme_account_key(self.config.account_key_path.as_deref())?;
+        let thumbprint = acme_jwk_thumbprint(&account_key)?;
+        let mut nonce = fetch_acme_nonce(&client, &dir.new_nonce).await?;
+
+        // 1. Register / look up account.
+        let mut acct_body = serde_json::json!({
+            "termsOfServiceAgreed": true,
+        });
+        if let Some(email) = self
+            .config
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let contact = if email.starts_with("mailto:") {
+                email.to_string()
+            } else {
+                format!("mailto:{email}")
+            };
+            acct_body["contact"] = serde_json::json!([contact]);
+        }
+        let acct_resp = acme_signed_post(
+            &client,
+            &dir.new_account,
+            &dir.new_nonce,
+            &account_key,
+            None,
+            Some(&acct_body),
+            &mut nonce,
+        )
+        .await?;
+        let account_kid = acct_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("ACME newAccount response missing Location header"))?;
+
+        // 2. Create order.
+        let identifiers: Vec<serde_json::Value> = domains
+            .iter()
+            .map(|d| serde_json::json!({ "type": "dns", "value": d }))
+            .collect();
+        let order_body = serde_json::json!({ "identifiers": identifiers });
+        let order_resp = acme_signed_post(
+            &client,
+            &dir.new_order,
+            &dir.new_nonce,
+            &account_key,
+            Some(&account_kid),
+            Some(&order_body),
+            &mut nonce,
+        )
+        .await?;
+        let order_url = order_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        #[derive(serde::Deserialize)]
+        struct OrderResponse {
+            status: String,
+            #[serde(default)]
+            authorizations: Vec<String>,
+            finalize: String,
+            #[serde(default)]
+            certificate: Option<String>,
+        }
+        let mut order: OrderResponse = order_resp.json().await?;
+
+        #[derive(serde::Deserialize)]
+        struct AuthzChallenge {
+            #[serde(rename = "type")]
+            kind: String,
+            url: String,
+            token: String,
+            status: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct AuthzIdentifier {
+            value: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct AuthzResponse {
+            status: String,
+            identifier: AuthzIdentifier,
+            #[serde(default)]
+            challenges: Vec<AuthzChallenge>,
+        }
+
+        // Track created TXT records so every exit path cleans them up.
+        let mut created_records: Vec<(String, String, String)> = Vec::new();
+        let authz_res: anyhow::Result<()> = async {
+            let timeout = self.config.propagation_timeout_secs.max(1);
+            let interval = self.config.poll_interval_secs.max(1);
+            for authz_url in &order.authorizations {
+                let authz: AuthzResponse = acme_signed_post(
+                    &client,
+                    authz_url,
+                    &dir.new_nonce,
+                    &account_key,
+                    Some(&account_kid),
+                    None,
+                    &mut nonce,
+                )
+                .await?
+                .json()
+                .await?;
+                if authz.status == "valid" {
+                    continue;
+                }
+                let dns_ch = authz
+                    .challenges
+                    .into_iter()
+                    .find(|c| c.kind == "dns-01")
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "authorization for {} has no dns-01 challenge",
+                            authz.identifier.value
+                        )
+                    })?;
+                if dns_ch.status != "valid" {
+                    let key_auth = format!("{}.{}", dns_ch.token, thumbprint);
+                    let ch = self.add_dns01_challenge_with_key_authorization(
+                        &authz.identifier.value,
+                        &key_auth,
+                    );
+                    provider
+                        .create_txt_record(&ch.domain, &ch.txt_name, &ch.txt_value)
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    created_records.push((
+                        ch.domain.clone(),
+                        ch.txt_name.clone(),
+                        ch.txt_value.clone(),
+                    ));
+                    self.wait_for_dns_propagation(&ch, provider.as_ref(), timeout, interval)
+                        .await?;
+                    acme_signed_post(
+                        &client,
+                        &dns_ch.url,
+                        &dir.new_nonce,
+                        &account_key,
+                        Some(&account_kid),
+                        Some(&serde_json::json!({})),
+                        &mut nonce,
+                    )
+                    .await?;
+                }
+                for _ in 0..60 {
+                    let cur: AuthzResponse = acme_signed_post(
+                        &client,
+                        authz_url,
+                        &dir.new_nonce,
+                        &account_key,
+                        Some(&account_kid),
+                        None,
+                        &mut nonce,
+                    )
+                    .await?
+                    .json()
+                    .await?;
+                    match cur.status.as_str() {
+                        "valid" => break,
+                        "invalid" => anyhow::bail!(
+                            "ACME dns-01 authorization failed for {}",
+                            authz.identifier.value
+                        ),
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        for (domain, name, val) in &created_records {
+            let mut last_err = None;
+            for attempt in 0..3 {
+                match provider.delete_txt_record(domain, name, val).await {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                250 * (1u64 << attempt),
+                            ))
+                            .await;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = last_err {
+                tracing::warn!(%domain, %e, "failed to clean up ACME dns-01 TXT record after retries");
+            }
+            self.remove_dns01_challenge(domain);
+        }
+        authz_res?;
+
+        // 3. Finalize order with a CSR for `cert_key`.
+        let mut cert_params = rcgen::CertificateParams::new(domains.clone())
+            .map_err(|e| anyhow::anyhow!("build CSR params: {e}"))?;
+        cert_params.distinguished_name = rcgen::DistinguishedName::new();
+        let csr = cert_params
+            .serialize_request(cert_key)
+            .map_err(|e| anyhow::anyhow!("serialize CSR: {e}"))?;
+        let finalize_body = serde_json::json!({ "csr": base64url_encode(csr.der()) });
+        order = acme_signed_post(
+            &client,
+            &order.finalize,
+            &dir.new_nonce,
+            &account_key,
+            Some(&account_kid),
+            Some(&finalize_body),
+            &mut nonce,
+        )
+        .await?
+        .json()
+        .await?;
+
+        if order.status != "valid" || order.certificate.is_none() {
+            if let Some(url) = order_url.as_deref() {
+                for _ in 0..60 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    order = acme_signed_post(
+                        &client,
+                        url,
+                        &dir.new_nonce,
+                        &account_key,
+                        Some(&account_kid),
+                        None,
+                        &mut nonce,
+                    )
+                    .await?
+                    .json()
+                    .await?;
+                    if order.status == "valid" && order.certificate.is_some() {
+                        break;
+                    }
+                    if order.status == "invalid" {
+                        anyhow::bail!("ACME order became invalid during finalization");
+                    }
+                }
+            }
+        }
+        let cert_url = order
+            .certificate
+            .ok_or_else(|| anyhow::anyhow!("ACME order completed without certificate URL"))?;
+        let cert_pem = acme_signed_post(
+            &client,
+            &cert_url,
+            &dir.new_nonce,
+            &account_key,
+            Some(&account_kid),
+            None,
+            &mut nonce,
+        )
+        .await?
+        .text()
+        .await?;
+        let key_pem = cert_key.serialize_pem();
+
+        if let Some((cert_out, key_out)) = self.output_cert_key_paths() {
+            if let Some(parent) = cert_out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    anyhow::anyhow!(
+                        "create ACME certificate directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            if let Some(parent) = key_out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    anyhow::anyhow!("create ACME key directory {}: {e}", parent.display())
+                })?;
+            }
+            std::fs::write(&cert_out, cert_pem.as_bytes())?;
+            write_private_file(&key_out, key_pem.as_bytes())?;
+        }
+        self.install_cert(&cert_pem, &key_pem, &domains)?;
+        tracing::info!(?domains, "ACME DNS-01 certificate issued and installed");
+        Ok(())
     }
 
     /// Spawn the provisioner loop.
@@ -1459,6 +1890,336 @@ impl AcmeProvisioner {
             .unwrap_or(120);
         Self::new(c, resolver)
     }
+}
+
+fn load_or_create_acme_account_key(
+    account_key_path: Option<&std::path::Path>,
+) -> anyhow::Result<aws_lc_rs::signature::EcdsaKeyPair> {
+    use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    if let Some(path) = account_key_path {
+        if path.exists() {
+            let pem = std::fs::read(path)?;
+            let mut reader = std::io::BufReader::new(pem.as_slice());
+            match rustls_pemfile::private_key(&mut reader)? {
+                Some(rustls::pki_types::PrivateKeyDer::Pkcs8(der)) => {
+                    return EcdsaKeyPair::from_pkcs8(
+                        &ECDSA_P256_SHA256_FIXED_SIGNING,
+                        der.secret_pkcs8_der(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("load ACME account key: {e:?}"));
+                }
+                Some(rustls::pki_types::PrivateKeyDer::Sec1(sec1)) => {
+                    let pkcs8 = wrap_sec1_p256_to_pkcs8(sec1.secret_sec1_der());
+                    return EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8)
+                        .map_err(|e| anyhow::anyhow!("load SEC1 P-256 ACME account key: {e:?}"));
+                }
+                Some(_) => {
+                    anyhow::bail!(
+                        "existing ACME account key {} uses an unsupported key format; refusing to overwrite",
+                        path.display()
+                    );
+                }
+                None => {
+                    anyhow::bail!(
+                        "existing ACME account key {} contains no private key; refusing to overwrite",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+        .map_err(|e| anyhow::anyhow!("generate ACME account key: {e:?}"))?;
+    if let Some(path) = account_key_path {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                anyhow::anyhow!(
+                    "create ACME account key directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let pem = encode_pem_block("PRIVATE KEY", pkcs8.as_ref());
+        write_private_file(path, pem.as_bytes())?;
+    }
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+        .map_err(|e| anyhow::anyhow!("parse generated ACME account key: {e:?}"))
+}
+
+fn wrap_sec1_p256_to_pkcs8(sec1_der: &[u8]) -> Vec<u8> {
+    fn push_der_tlv(buf: &mut Vec<u8>, tag: u8, content: &[u8]) {
+        buf.push(tag);
+        let len = content.len();
+        if len < 0x80 {
+            buf.push(len as u8);
+        } else if len <= 0xff {
+            buf.push(0x81);
+            buf.push(len as u8);
+        } else {
+            buf.push(0x82);
+            buf.push((len >> 8) as u8);
+            buf.push((len & 0xff) as u8);
+        }
+        buf.extend_from_slice(content);
+    }
+
+    // PKCS#8 PrivateKeyInfo for EC P-256:
+    // version INTEGER 0 || AlgorithmIdentifier (id-ecPublicKey + prime256v1) || OCTET STRING(sec1_der)
+    const VERSION_0: &[u8] = &[0x02, 0x01, 0x00];
+    const P256_ALG_ID: &[u8] = &[
+        0x30, 0x13, // SEQUENCE (19)
+        0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, // id-ecPublicKey
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, // prime256v1
+    ];
+    let mut inner = Vec::with_capacity(VERSION_0.len() + P256_ALG_ID.len() + 4 + sec1_der.len());
+    inner.extend_from_slice(VERSION_0);
+    inner.extend_from_slice(P256_ALG_ID);
+    push_der_tlv(&mut inner, 0x04, sec1_der);
+
+    let mut pkcs8 = Vec::with_capacity(4 + inner.len());
+    push_der_tlv(&mut pkcs8, 0x30, &inner);
+    pkcs8
+}
+
+fn acme_jwk(key: &aws_lc_rs::signature::EcdsaKeyPair) -> anyhow::Result<serde_json::Value> {
+    use aws_lc_rs::signature::KeyPair as _;
+    let raw = key.public_key().as_ref();
+    if raw.len() != 65 || raw[0] != 0x04 {
+        anyhow::bail!("unexpected P-256 public key encoding");
+    }
+    let x = base64url_encode(&raw[1..33]);
+    let y = base64url_encode(&raw[33..65]);
+    Ok(serde_json::json!({
+        "crv": "P-256",
+        "kty": "EC",
+        "x": x,
+        "y": y,
+    }))
+}
+
+fn acme_jwk_thumbprint(key: &aws_lc_rs::signature::EcdsaKeyPair) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let jwk = acme_jwk(key)?;
+    let crv = jwk["crv"].as_str().unwrap_or("");
+    let kty = jwk["kty"].as_str().unwrap_or("");
+    let x = jwk["x"].as_str().unwrap_or("");
+    let y = jwk["y"].as_str().unwrap_or("");
+    let canonical = format!(r#"{{"crv":"{crv}","kty":"{kty}","x":"{x}","y":"{y}"}}"#);
+    Ok(base64url_encode(&Sha256::digest(canonical.as_bytes())))
+}
+
+async fn fetch_acme_nonce(client: &reqwest::Client, new_nonce_url: &str) -> anyhow::Result<String> {
+    let resp = client
+        .head(new_nonce_url)
+        .send()
+        .await?
+        .error_for_status()?;
+    resp.headers()
+        .get("replay-nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("ACME newNonce missing Replay-Nonce header"))
+}
+
+async fn acme_signed_post(
+    client: &reqwest::Client,
+    url: &str,
+    new_nonce_url: &str,
+    key: &aws_lc_rs::signature::EcdsaKeyPair,
+    kid: Option<&str>,
+    payload: Option<&serde_json::Value>,
+    nonce: &mut String,
+) -> anyhow::Result<reqwest::Response> {
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let payload_b64 = match payload {
+        Some(v) => base64url_encode(&serde_json::to_vec(v)?),
+        None => String::new(),
+    };
+    for attempt in 0..2 {
+        let mut protected = serde_json::json!({
+            "alg": "ES256",
+            "nonce": nonce.as_str(),
+            "url": url,
+        });
+        if let Some(k) = kid {
+            protected["kid"] = serde_json::json!(k);
+        } else {
+            protected["jwk"] = acme_jwk(key)?;
+        }
+        let protected_b64 = base64url_encode(&serde_json::to_vec(&protected)?);
+        let signing_input = format!("{protected_b64}.{payload_b64}");
+        let sig = key
+            .sign(&rng, signing_input.as_bytes())
+            .map_err(|e| anyhow::anyhow!("sign ACME JWS: {e:?}"))?;
+        anyhow::ensure!(
+            sig.as_ref().len() == 64,
+            "unexpected ACME ES256 signature length: {}",
+            sig.as_ref().len()
+        );
+        let body = serde_json::json!({
+            "protected": protected_b64,
+            "payload": payload_b64,
+            "signature": base64url_encode(sig.as_ref()),
+        });
+        let resp = client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/jose+json")
+            .json(&body)
+            .send()
+            .await?;
+        if let Some(next_nonce) = resp
+            .headers()
+            .get("replay-nonce")
+            .and_then(|v| v.to_str().ok())
+        {
+            *nonce = next_nonce.to_string();
+        }
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if attempt == 0 && text.contains("badNonce") {
+            *nonce = fetch_acme_nonce(client, new_nonce_url).await?;
+            continue;
+        }
+        anyhow::bail!("ACME request {url} failed ({status}): {text}");
+    }
+    anyhow::bail!("ACME request {url} exhausted nonce retries")
+}
+
+fn encode_pem_block(label: &str, der: &[u8]) -> String {
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= der.len() {
+        let n = ((der[i] as u32) << 16) | ((der[i + 1] as u32) << 8) | (der[i + 2] as u32);
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push(B64[((n >> 6) & 63) as usize] as char);
+        b64.push(B64[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = der.len() - i;
+    if rem == 1 {
+        let n = (der[i] as u32) << 16;
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push('=');
+        b64.push('=');
+    } else if rem == 2 {
+        let n = ((der[i] as u32) << 16) | ((der[i + 1] as u32) << 8);
+        b64.push(B64[((n >> 18) & 63) as usize] as char);
+        b64.push(B64[((n >> 12) & 63) as usize] as char);
+        b64.push(B64[((n >> 6) & 63) as usize] as char);
+        b64.push('=');
+    }
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn write_private_file(path: &std::path::Path, data: &[u8]) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)?;
+        Ok(())
+    }
+}
+
+fn parse_cert_not_after_unix(cert_der: &[u8]) -> Option<i64> {
+    fn tlv(data: &[u8]) -> Option<(u8, &[u8], usize)> {
+        if data.is_empty() {
+            return None;
+        }
+        let tag = data[0];
+        let b1 = *data.get(1)?;
+        let (len, hlen) = if b1 & 0x80 == 0 {
+            (b1 as usize, 1usize)
+        } else {
+            let num = (b1 & 0x7f) as usize;
+            if num == 0 || num > std::mem::size_of::<usize>() || data.len() < 2 + num {
+                return None;
+            }
+            let mut l = 0usize;
+            for i in 0..num {
+                l = (l << 8) | (*data.get(2 + i)? as usize);
+            }
+            (l, 1 + num)
+        };
+        let start = 1usize.checked_add(hlen)?;
+        let end = start.checked_add(len)?;
+        Some((tag, data.get(start..end)?, end))
+    }
+    let (tag, outer, _) = tlv(cert_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, tbs, _) = tlv(outer)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut seq_idx = 0usize;
+    while pos < tbs.len() {
+        let (t, c, total) = tlv(&tbs[pos..])?;
+        pos += total;
+        if t == 0x30 {
+            seq_idx += 1;
+            // TBSCertificate SEQUENCE children: [algorithmId, issuer, validity, ...]
+            // Verify child tags are UTCTime (0x17) / GeneralizedTime (0x18).
+            if seq_idx >= 3 {
+                if let Some((t1, _, p1)) = tlv(c) {
+                    if matches!(t1, 0x17 | 0x18) {
+                        if let Some((t2, not_after_bytes, _)) = tlv(&c[p1..]) {
+                            return parse_asn1_time(t2, not_after_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<i64> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    let (year, rest): (i32, &str) = match tag {
+        0x17 if s.len() >= 13 => {
+            let yy: i32 = s[..2].parse().ok()?;
+            let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (y, &s[2..])
+        }
+        0x18 if s.len() >= 15 => (s[..4].parse().ok()?, &s[4..]),
+        _ => return None,
+    };
+    let month: u8 = rest.get(0..2)?.parse().ok()?;
+    let day: u8 = rest.get(2..4)?.parse().ok()?;
+    let hour: u8 = rest.get(4..6)?.parse().ok()?;
+    let min: u8 = rest.get(6..8)?.parse().ok()?;
+    let sec: u8 = rest.get(8..10)?.parse().ok()?;
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
+    let dt = date.with_hms(hour, min, sec).ok()?.assume_utc();
+    Some(dt.unix_timestamp())
 }
 
 #[cfg(test)]
@@ -1729,7 +2490,9 @@ mod tests {
     #[test]
     fn dns01_provider_types_and_aliases() {
         let _ = DnsProviderType::default();
-        let p = CloudflareDnsProvider::new("token").with_zone_id("zone").with_base_url("http://example");
+        let p = CloudflareDnsProvider::new("token")
+            .with_zone_id("zone")
+            .with_base_url("http://example");
         assert_eq!(p.api_token, "token");
         assert_eq!(p.zone_id.as_deref(), Some("zone"));
         let w = WebhookDnsProvider::new("http://hook").with_method("PUT");
@@ -1745,16 +2508,40 @@ mod tests {
         let resolver = Arc::new(CertResolver::new());
         let p = AcmeProvisioner::new(AcmeConfig::dns01(), resolver);
         let ch = p.add_dns01_challenge_with_key_authorization("example.com", "tok.thumbprint");
-        assert_eq!(p.dns01_challenge("example.com").unwrap().txt_value, ch.txt_value);
-        assert_eq!(p.get_dns01_challenge("example.com").unwrap().txt_value, ch.txt_value);
-        assert_eq!(p.dns01_key_authorization("example.com"), Some("tok.thumbprint".to_string()));
-        assert_eq!(p.dns01_txt_value_for_domain("example.com"), Some(ch.txt_value.clone()));
-        assert_eq!(p.dns01_txt_name_for_domain("example.com"), Some(ch.txt_name.clone()));
+        assert_eq!(
+            p.dns01_challenge("example.com").unwrap().txt_value,
+            ch.txt_value
+        );
+        assert_eq!(
+            p.get_dns01_challenge("example.com").unwrap().txt_value,
+            ch.txt_value
+        );
+        assert_eq!(
+            p.dns01_key_authorization("example.com"),
+            Some("tok.thumbprint".to_string())
+        );
+        assert_eq!(
+            p.dns01_txt_value_for_domain("example.com"),
+            Some(ch.txt_value.clone())
+        );
+        assert_eq!(
+            p.dns01_txt_name_for_domain("example.com"),
+            Some(ch.txt_name.clone())
+        );
         let token = p.dns01_token("example.com");
         assert!(token.starts_with("opentun-dns01-"));
-        assert_eq!(AcmeProvisioner::txt_name_for_domain("example.com"), "_acme-challenge.example.com");
-        assert_eq!(AcmeProvisioner::challenge_txt_name("example.com"), "_acme-challenge.example.com");
-        assert_eq!(AcmeProvisioner::dns01_txt_value("ka"), dns01_txt_value("ka"));
+        assert_eq!(
+            AcmeProvisioner::txt_name_for_domain("example.com"),
+            "_acme-challenge.example.com"
+        );
+        assert_eq!(
+            AcmeProvisioner::challenge_txt_name("example.com"),
+            "_acme-challenge.example.com"
+        );
+        assert_eq!(
+            AcmeProvisioner::dns01_txt_value("ka"),
+            dns01_txt_value("ka")
+        );
     }
 
     #[test]
@@ -1770,13 +2557,25 @@ mod tests {
     async fn dns01_no_provider_errors() {
         let resolver = Arc::new(CertResolver::new());
         let p = AcmeProvisioner::new(AcmeConfig::dns01(), resolver);
-        assert!(p.create_dns01_txt_record("example.com", None).await.is_err());
+        assert!(p
+            .create_dns01_txt_record("example.com", None)
+            .await
+            .is_err());
         assert!(p.cleanup_dns01_txt("example.com", None).await.is_err());
-        assert!(p.provision_dns01("example.com", None, Some(1), Some(1)).await.is_err());
+        assert!(p
+            .provision_dns01("example.com", None, Some(1), Some(1))
+            .await
+            .is_err());
         assert!(p.create_dns01_record("example.com", None).await.is_err());
         assert!(p.provision_dns01_txt("example.com", None).await.is_err());
-        assert!(p.delete_dns01_txt_record("example.com", None).await.is_err());
-        assert!(p.remove_dns01_txt_record("example.com", None).await.is_err());
+        assert!(p
+            .delete_dns01_txt_record("example.com", None)
+            .await
+            .is_err());
+        assert!(p
+            .remove_dns01_txt_record("example.com", None)
+            .await
+            .is_err());
         assert!(p.cleanup_dns01("example.com", None).await.is_err());
     }
 
@@ -1788,9 +2587,13 @@ mod tests {
         provider.set_propagated(true);
         let p = AcmeProvisioner::new_with_dns_provider(cfg, resolver, provider.clone());
         let ch = p.add_dns01_challenge("example.com", "tok");
-        p.wait_for_dns_propagation(&ch, provider.as_ref(), 1, 1).await.unwrap();
+        p.wait_for_dns_propagation(&ch, provider.as_ref(), 1, 1)
+            .await
+            .unwrap();
         // alias
-        p.wait_for_propagation(&ch, provider.as_ref(), 1, 1).await.unwrap();
+        p.wait_for_propagation(&ch, provider.as_ref(), 1, 1)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1799,10 +2602,15 @@ mod tests {
         let cfg = AcmeConfig::dns01();
         let provider = Arc::new(MockDnsProvider::new());
         let p = AcmeProvisioner::new(cfg, resolver);
-        let _ch = p.create_dns01_txt_record("example.com", Some(provider.clone())).await.unwrap();
+        let _ch = p
+            .create_dns01_txt_record("example.com", Some(provider.clone()))
+            .await
+            .unwrap();
         assert_eq!(provider.create_count(), 1);
         // cleanup via alias provider arg
-        p.cleanup_dns01("example.com", Some(provider.clone())).await.unwrap();
+        p.cleanup_dns01("example.com", Some(provider.clone()))
+            .await
+            .unwrap();
         assert_eq!(provider.delete_count(), 1);
         assert!(p.dns01_challenge("example.com").is_none());
     }
@@ -1814,7 +2622,10 @@ mod tests {
         let provider = Arc::new(MockDnsProvider::new());
         provider.set_propagated(true);
         let p = AcmeProvisioner::new_with_dns_provider(cfg, resolver, provider.clone());
-        let ch = p.provision_dns01("example.com", Some(provider.clone()), Some(1), Some(1)).await.unwrap();
+        let ch = p
+            .provision_dns01("example.com", Some(provider.clone()), Some(1), Some(1))
+            .await
+            .unwrap();
         assert_eq!(ch.domain, "example.com");
         assert_eq!(provider.create_count(), 1);
     }
@@ -1848,5 +2659,339 @@ mod tests {
         let dbg = format!("{:?}", cfg);
         assert!(!dbg.contains("secret"));
         assert!(dbg.contains("redacted"));
+    }
+
+    #[tokio::test]
+    async fn dns01_runtime_acme_order_issues_installs_and_cleans_up() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_spki = leaf_key.public_key_der();
+        let leaf_params = rcgen::CertificateParams::new(vec!["*.example.com".into()]).unwrap();
+        let expected_cert_pem = leaf_params
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .unwrap()
+            .pem();
+        let mut issued_cert_pem = String::new();
+
+        let challenge_triggered = Arc::new(AtomicBool::new(false));
+        let challenge_flag = challenge_triggered.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_srv = base.clone();
+
+        let srv_handle = tokio::spawn(async move {
+            for idx in 0..16 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let nonce = format!("nonce-{idx}");
+                let (status, content_type, extra_hdr, body) = match (method, path) {
+                    ("GET", "/directory") => (
+                        "200 OK",
+                        "application/json",
+                        String::new(),
+                        serde_json::json!({
+                            "newNonce": format!("{base_srv}/new-nonce"),
+                            "newAccount": format!("{base_srv}/new-acct"),
+                            "newOrder": format!("{base_srv}/new-order"),
+                        })
+                        .to_string(),
+                    ),
+                    ("HEAD", "/new-nonce") => {
+                        ("200 OK", "text/plain", String::new(), String::new())
+                    }
+                    ("POST", "/new-acct") => {
+                        // Verify JWS uses raw fixed-width 64-byte ES256 (r||s), not ASN.1 DER.
+                        let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let jws: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                        let protected_b64 = jws["protected"].as_str().unwrap();
+                        let payload_b64 = jws["payload"].as_str().unwrap();
+                        let sig_bytes = base64url_decode_test(jws["signature"].as_str().unwrap());
+                        assert_eq!(sig_bytes.len(), 64, "ES256 JWS signature must be raw r||s");
+                        let prot_json: serde_json::Value =
+                            serde_json::from_slice(&base64url_decode_test(protected_b64)).unwrap();
+                        assert_eq!(prot_json["alg"], "ES256");
+                        let x = base64url_decode_test(prot_json["jwk"]["x"].as_str().unwrap());
+                        let y = base64url_decode_test(prot_json["jwk"]["y"].as_str().unwrap());
+                        let mut pub_bytes = Vec::with_capacity(65);
+                        pub_bytes.push(0x04);
+                        pub_bytes.extend_from_slice(&x);
+                        pub_bytes.extend_from_slice(&y);
+                        let signing_input = format!("{protected_b64}.{payload_b64}");
+                        aws_lc_rs::signature::UnparsedPublicKey::new(
+                            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED,
+                            &pub_bytes,
+                        )
+                        .verify(signing_input.as_bytes(), &sig_bytes)
+                        .expect("ACME JWS ES256 raw r||s signature must verify");
+                        (
+                            "201 Created",
+                            "application/json",
+                            format!("Location: {base_srv}/acct/1\r\n"),
+                            serde_json::json!({ "status": "valid" }).to_string(),
+                        )
+                    }
+                    ("POST", "/new-order") => (
+                        "201 Created",
+                        "application/json",
+                        format!("Location: {base_srv}/order/1\r\n"),
+                        serde_json::json!({
+                            "status": "pending",
+                            "authorizations": [format!("{base_srv}/authz/1")],
+                            "finalize": format!("{base_srv}/order/1/finalize"),
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/authz/1") => {
+                        let status = if challenge_flag.load(Ordering::SeqCst) {
+                            "valid"
+                        } else {
+                            "pending"
+                        };
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            serde_json::json!({
+                                "status": status,
+                                "identifier": { "type": "dns", "value": "*.example.com" },
+                                "challenges": [{
+                                    "type": "dns-01",
+                                    "url": format!("{base_srv}/chall/1"),
+                                    "token": "acme-tok-123",
+                                    "status": status,
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/chall/1") => {
+                        challenge_flag.store(true, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            serde_json::json!({
+                                "type": "dns-01",
+                                "url": format!("{base_srv}/chall/1"),
+                                "token": "acme-tok-123",
+                                "status": "valid"
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/order/1/finalize") => {
+                        let req_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let jws: serde_json::Value = serde_json::from_str(req_body).unwrap();
+                        let payload_b64 = jws["payload"].as_str().unwrap();
+                        let payload_bytes = base64url_decode_test(payload_b64);
+                        let finalize_json: serde_json::Value =
+                            serde_json::from_slice(&payload_bytes).unwrap();
+                        let csr_der = base64url_decode_test(finalize_json["csr"].as_str().unwrap());
+                        let spki_der = extract_csr_spki_der(&csr_der).expect("CSR SPKI DER");
+                        assert_eq!(spki_der, leaf_spki.as_slice());
+                        issued_cert_pem = expected_cert_pem.clone();
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            serde_json::json!({
+                                "status": "valid",
+                                "authorizations": [format!("{base_srv}/authz/1")],
+                                "finalize": format!("{base_srv}/order/1/finalize"),
+                                "certificate": format!("{base_srv}/cert/1"),
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/cert/1") => (
+                        "200 OK",
+                        "application/pem-certificate-chain",
+                        String::new(),
+                        issued_cert_pem.clone(),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "text/plain",
+                        String::new(),
+                        "not found".into(),
+                    ),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nReplay-Nonce: {nonce}\r\nContent-Type: {content_type}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "opentun-acme-rt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = AcmeConfig::dns01();
+        cfg.enabled = true;
+        cfg.accept_tos = true;
+        cfg.domains = vec!["*.example.com".into()];
+        cfg.directory_url = Some(format!("{base}/directory"));
+        cfg.account_key_path = Some(dir.join("account.key"));
+        cfg.cert_path = Some(dir.join("wild.crt"));
+        cfg.key_path = Some(dir.join("wild.key"));
+        cfg.propagation_timeout_secs = 2;
+        cfg.poll_interval_secs = 1;
+
+        let provider = Arc::new(MockDnsProvider::new());
+        provider.set_propagated(true);
+        let resolver = Arc::new(CertResolver::new());
+        let p = AcmeProvisioner::new_with_dns_provider(cfg, resolver.clone(), provider.clone());
+
+        assert!(p.cert_needs_renewal());
+        p.issue_dns01_certificate_with_key(&leaf_key).await.unwrap();
+
+        assert_eq!(provider.create_count(), 1);
+        assert_eq!(provider.delete_count(), 1);
+        assert!(provider.records().is_empty());
+        assert!(dir.join("account.key").exists());
+        assert!(dir.join("wild.crt").exists());
+        assert!(dir.join("wild.key").exists());
+        assert!(resolver
+            .registered_hosts()
+            .iter()
+            .any(|h| h == "*.example.com"));
+        assert!(!p.cert_needs_renewal());
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_key_loader_supports_sec1_and_refuses_to_overwrite_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "opentun-acme-key-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Valid P-256 SEC1 EC PRIVATE KEY (RFC 5915) should load cleanly without overwriting.
+        // Build a synthetic SEC1 DER wrapping a valid P-256 scalar (0x01..=0x20) + version 1.
+        let mut sec1_der = vec![
+            0x30, 0x26, // SEQUENCE (38)
+            0x02, 0x01, 0x01, // version = 1
+            0x04, 0x20, // privateKey OCTET STRING (32)
+        ];
+        sec1_der.extend(1u8..=32u8);
+        sec1_der.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        // Adjust outer SEQUENCE length cleanly:
+        let sec1_body_len = sec1_der.len() - 2;
+        sec1_der[1] = sec1_body_len as u8;
+        let sec1_pem = encode_pem_block("EC PRIVATE KEY", &sec1_der);
+        let sec1_path = dir.join("sec1.key");
+        std::fs::write(&sec1_path, &sec1_pem).unwrap();
+        let sec1_loaded = load_or_create_acme_account_key(Some(&sec1_path)).unwrap();
+        assert_eq!(std::fs::read_to_string(&sec1_path).unwrap(), sec1_pem);
+        {
+            use aws_lc_rs::signature::{KeyPair as _, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+            let rng = aws_lc_rs::rand::SystemRandom::new();
+            let msg = b"sec1-pkcs8-roundtrip";
+            let sig = sec1_loaded.sign(&rng, msg).unwrap();
+            assert_eq!(sig.as_ref().len(), 64);
+            UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, sec1_loaded.public_key().as_ref())
+                .verify(msg, sig.as_ref())
+                .unwrap();
+        }
+
+        // Unsupported PKCS#1 RSA key must fail without being overwritten.
+        let rsa_path = dir.join("rsa.key");
+        let rsa_pem = encode_pem_block("RSA PRIVATE KEY", &[0x30, 0x03, 0x02, 0x01, 0x00]);
+        std::fs::write(&rsa_path, &rsa_pem).unwrap();
+        assert!(load_or_create_acme_account_key(Some(&rsa_path)).is_err());
+        assert_eq!(std::fs::read_to_string(&rsa_path).unwrap(), rsa_pem);
+
+        // Corrupt/empty key file must also fail without being overwritten.
+        let bad_path = dir.join("empty.key");
+        std::fs::write(&bad_path, "not-a-pem").unwrap();
+        assert!(load_or_create_acme_account_key(Some(&bad_path)).is_err());
+        assert_eq!(std::fs::read_to_string(&bad_path).unwrap(), "not-a-pem");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn extract_csr_spki_der(csr_der: &[u8]) -> Option<&[u8]> {
+        fn tlv(data: &[u8]) -> Option<(u8, &[u8], usize)> {
+            let tag = *data.first()?;
+            let b1 = *data.get(1)?;
+            let (len, hlen) = if b1 & 0x80 == 0 {
+                (b1 as usize, 1usize)
+            } else {
+                let n = (b1 & 0x7f) as usize;
+                let mut l = 0usize;
+                for i in 0..n {
+                    l = (l << 8) | (*data.get(2 + i)? as usize);
+                }
+                (l, 1 + n)
+            };
+            let start = 1 + hlen;
+            let end = start + len;
+            Some((tag, data.get(start..end)?, end))
+        }
+        let (_, outer, _) = tlv(csr_der)?;
+        let (_, info, _) = tlv(outer)?;
+        let (_, _, p1) = tlv(info)?; // version
+        let (_, _, p2) = tlv(&info[p1..])?; // subject
+        let (_, _, p3) = tlv(&info[p1 + p2..])?; // subjectPKInfo
+        info.get(p1 + p2..p1 + p2 + p3)
+    }
+
+    fn base64url_decode_test(input: &str) -> Vec<u8> {
+        let mut val: u32 = 0;
+        let mut valb: i32 = -8;
+        let mut out = Vec::new();
+        for b in input.bytes() {
+            let d = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'-' | b'+' => 62,
+                b'_' | b'/' => 63,
+                b'=' => break,
+                _ => continue,
+            };
+            val = (val << 6) | (d as u32);
+            valb += 6;
+            if valb >= 0 {
+                out.push(((val >> valb) & 0xff) as u8);
+                valb -= 8;
+            }
+        }
+        out
     }
 }

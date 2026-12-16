@@ -1686,3 +1686,61 @@ pub fn cert_san_dns_names(path: &std::path::Path) -> Vec<String> {
 pub fn extract_dns_names(path: &std::path::Path) -> Vec<String> {
     extract_cert_dns_names_from_path(path)
 }
+
+#[cfg(test)]
+mod wildcard_and_san_edge_tests {
+    use super::*;
+
+    #[test]
+    fn cert_resolver_wildcard_and_san_edge_cases() {
+        install_crypto();
+        static NEXT_TLS_TEST_DIR: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "opentun-tls-wildcard-{}-{}-{}",
+            std::process::id(),
+            NEXT_TLS_TEST_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("wild.crt");
+        let key_path = dir.join("wild.key");
+        let mut params = rcgen::CertificateParams::new(vec![
+            "*.example.com".to_string(),
+            "exact.example.com".to_string(),
+        ])
+        .unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&kp).unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, kp.serialize_pem()).unwrap();
+
+        let resolver = CertResolver::new();
+        resolver.load_cert(&cert_path, &key_path, &[]).unwrap();
+        let hosts = resolver.registered_hosts();
+        assert!(hosts.iter().any(|h| h == "*.example.com"));
+        assert!(hosts.iter().any(|h| h == "exact.example.com"));
+
+        // SAN extraction edge cases: DER path, PEM path, missing path, malformed DER.
+        let der_path = dir.join("wild.der");
+        std::fs::write(&der_path, cert.der().as_ref()).unwrap();
+        let sans_der = extract_cert_dns_names_from_path(&der_path);
+        assert!(sans_der.iter().any(|s| s == "*.example.com"));
+        assert_eq!(extract_sans(cert.der().as_ref()), sans_der);
+        assert_eq!(san_dns_names(cert.der().as_ref()), sans_der);
+        assert_eq!(cert_dns_names(cert.der().as_ref()), sans_der);
+        assert_eq!(extract_san_names(cert.der().as_ref()), sans_der);
+        assert_eq!(cert_san_dns_names(&der_path), sans_der);
+        assert_eq!(extract_dns_names(&der_path), sans_der);
+        assert!(extract_cert_dns_names_from_path(&dir.join("missing.pem")).is_empty());
+        assert!(extract_cert_dns_names(b"").is_empty());
+        assert!(extract_cert_dns_names(b"\x04\x01\x00").is_empty());
+        assert!(extract_cert_dns_names(b"\x30\x03\x04\x01\x00").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

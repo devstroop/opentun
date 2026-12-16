@@ -877,6 +877,10 @@ pub struct EdgeConfig {
         alias = "minimum_tls_version"
     )]
     pub tls_min_version: Option<String>,
+    #[serde(default, alias = "origin_cert", alias = "origin-cert")]
+    pub origin_cert_path: Option<String>,
+    #[serde(default, alias = "origin_key", alias = "origin-key")]
+    pub origin_key_path: Option<String>,
     // ACME optional provisioning.
     #[serde(default, alias = "acme_config", alias = "acme_settings")]
     pub acme: Option<AcmeConfig>,

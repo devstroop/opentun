@@ -185,6 +185,102 @@ async fn eyeball_http_and_https_route_through_origin_via_send_local_config() {
         "{https_resp}"
     );
 
+    // 6. Exercise server::handle_origin_connection follow-up Heartbeat + UnregisterConnection
+    //    on an extra bi-stream.
+    let cli_quic = quinn::crypto::rustls::QuicClientConfig::try_from(
+        opentun_core::tls::dev_client_config().as_ref().clone(),
+    )
+    .unwrap();
+    let mut ctrl_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ctrl_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(cli_quic)));
+    let tid2 = [0x99u8; 16];
+    state.admin_registry.register_provisioned_tunnel(
+        tid2,
+        "ctrl-probe".into(),
+        "dev".into(),
+        origin_secret,
+    );
+    let qconn = ctrl_ep
+        .connect(quic_addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut s0, mut r0) = qconn.open_bi().await.unwrap();
+    let reg = opentun_proto::RegisterConnection {
+        auth: opentun_proto::TunnelAuth {
+            account_tag: "dev".into(),
+            tunnel_secret: origin_secret.as_bytes().to_vec(),
+        },
+        tunnel_id: tid2,
+        conn_index: 0,
+        config_hash: 0,
+        options: opentun_proto::ConnectionOptions {
+            client_version: "0.1.0".into(),
+            os_arch: "x86_64".into(),
+            replace_existing: false,
+            compression_quality: 0,
+            num_previous_attempts: 0,
+        },
+        capabilities: opentun_proto::ORIGIN_CAPABILITIES,
+        min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+    };
+    let rb = opentun_proto::encode(&opentun_proto::Envelope::new(
+        opentun_proto::MessageKind::RegisterConnection,
+        opentun_proto::encode(&reg).unwrap(),
+    ))
+    .unwrap();
+    s0.write_all(&(rb.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    s0.write_all(&rb).await.unwrap();
+    s0.flush().await.unwrap();
+    let mut lb = [0u8; 4];
+    r0.read_exact(&mut lb).await.unwrap();
+    let mut rpl = vec![0u8; u32::from_be_bytes(lb) as usize];
+    r0.read_exact(&mut rpl).await.unwrap();
+    assert_eq!(
+        opentun_proto::decode::<opentun_proto::Envelope>(&rpl)
+            .unwrap()
+            .kind,
+        opentun_proto::MessageKind::RegisterConnectionResponse
+    );
+    let (mut shb, mut rhb) = qconn.open_bi().await.unwrap();
+    let hb = opentun_proto::encode(&opentun_proto::Envelope::new(
+        opentun_proto::MessageKind::Heartbeat,
+        vec![],
+    ))
+    .unwrap();
+    shb.write_all(&(hb.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    shb.write_all(&hb).await.unwrap();
+    shb.flush().await.unwrap();
+    rhb.read_exact(&mut lb).await.unwrap();
+    let mut hpl = vec![0u8; u32::from_be_bytes(lb) as usize];
+    rhb.read_exact(&mut hpl).await.unwrap();
+    assert_eq!(
+        opentun_proto::decode::<opentun_proto::Envelope>(&hpl)
+            .unwrap()
+            .kind,
+        opentun_proto::MessageKind::HeartbeatAck
+    );
+    let unreg = opentun_proto::encode(&opentun_proto::Envelope::new(
+        opentun_proto::MessageKind::UnregisterConnection,
+        opentun_proto::encode(&opentun_proto::UnregisterConnection {
+            conn_uuid: tid2,
+            reason: "test".into(),
+        })
+        .unwrap(),
+    ))
+    .unwrap();
+    shb.write_all(&(unreg.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    shb.write_all(&unreg).await.unwrap();
+    shb.flush().await.unwrap();
+    let _ = shb.finish();
+    drop(s0);
+
     token.cancel();
     let _ = origin_handle.await;
 }

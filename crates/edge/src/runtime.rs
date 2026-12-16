@@ -146,6 +146,13 @@ impl Registry {
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
+    run_with_shutdown(args, opentun_core::shutdown::signal_token()).await
+}
+
+pub async fn run_with_shutdown(
+    args: Args,
+    shutdown: opentun_core::CancellationToken,
+) -> anyhow::Result<()> {
     let json_logs = args.log_json
         || args.log_format.eq_ignore_ascii_case("json")
         || opentun_core::tracing_init::json_from_env();
@@ -263,8 +270,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if admin_addr.ip().is_unspecified() {
         tracing::warn!(%admin_addr, "admin server bound to all interfaces; consider 127.0.0.1");
     }
-
-    let shutdown = opentun_core::shutdown::signal_token();
 
     let registry = Registry::new();
     let admin_registry = AdminRegistry::new();
@@ -1877,5 +1882,256 @@ mod origin_auth_tests {
         assert!(!state.connections.contains_key(&t1));
         assert!(state.conn_capabilities.get(&t1).is_none());
         assert!(state.registry.find(t1).is_none());
+
+        // Exercise DummyTransport methods directly so test stub doesn't leave dead branches.
+        assert!(tr1.open_bi().await.is_err());
+        assert!(tr1.accept_bi().await.is_err());
+        assert!(tr1
+            .send_datagram(bytes::Bytes::from_static(b"x"))
+            .await
+            .is_err());
+        assert!(tr1.recv_datagram().await.is_err());
+        tr1.close("done").await;
+    }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn run_with_shutdown_starts_eyeball_health_and_exits_cleanly() {
+        use clap::Parser;
+        let args = super::Args::try_parse_from([
+            "opentun-edge",
+            "--listen",
+            "127.0.0.1:0",
+            "--eyeball-listen",
+            "127.0.0.1:0",
+            "--eyeball-http-listen",
+            "127.0.0.1:0",
+            "--admin-listen",
+            "127.0.0.1:0",
+            "--admin-token",
+            "tok-test",
+            "--dev-mode",
+        ])
+        .unwrap();
+        let shutdown = opentun_core::CancellationToken::new();
+        let cancel = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            cancel.cancel();
+        });
+        assert!(super::run_with_shutdown(args, shutdown).await.is_ok());
+    }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn handle_stream_registers_applies_local_config_heartbeats_and_cleans_up() {
+        opentun_core::tls::install_crypto();
+        let srv_tls = opentun_core::tls::dev_server_config();
+        let quic_srv =
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls.as_ref().clone()).unwrap();
+        let srv_ep = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(quic_srv)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        let cli_tls = opentun_core::tls::dev_client_config();
+        let quic_cli =
+            quinn::crypto::rustls::QuicClientConfig::try_from(cli_tls.as_ref().clone()).unwrap();
+        let mut cli_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        cli_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_cli)));
+
+        let registry = super::Registry::new();
+        let admin_registry = AdminRegistry::new();
+        let state = Arc::new(EdgeState::new());
+        let tunnel_ids = Arc::new(DashMap::new());
+        let tid = [0x42u8; 16];
+
+        let st_srv = state.clone();
+        let reg_srv = registry.clone();
+        let areg_srv = admin_registry.clone();
+        let tids_srv = tunnel_ids.clone();
+        let srv_ep_accept = srv_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            let conn = srv_ep_accept.accept().await.unwrap().await.unwrap();
+            let mut tasks = Vec::new();
+            while let Ok((send, recv)) = conn.accept_bi().await {
+                let c = conn.clone();
+                let r = reg_srv.clone();
+                let ar = areg_srv.clone();
+                let s = st_srv.clone();
+                let t = tids_srv.clone();
+                tasks.push(tokio::spawn(async move {
+                    let _ = handle_stream(c, send, recv, r, ar, s, None, true, t).await;
+                }));
+            }
+            for h in tasks {
+                let _ = h.await;
+            }
+        });
+
+        let conn = cli_ep
+            .connect(srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut s0, mut r0) = conn.open_bi().await.unwrap();
+        let reg_env = Envelope::new(
+            MessageKind::RegisterConnection,
+            opentun_proto::encode(&make_reg(tid, "acme", b"dev")).unwrap(),
+        );
+        let rb = opentun_proto::encode(&reg_env).unwrap();
+        s0.write_all(&(rb.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        s0.write_all(&rb).await.unwrap();
+        s0.flush().await.unwrap();
+
+        let mut lb = [0u8; 4];
+        r0.read_exact(&mut lb).await.unwrap();
+        let mut rpl = vec![0u8; u32::from_be_bytes(lb) as usize];
+        r0.read_exact(&mut rpl).await.unwrap();
+        let resp_env: Envelope = opentun_proto::decode(&rpl).unwrap();
+        assert_eq!(resp_env.kind, MessageKind::RegisterConnectionResponse);
+
+        // Follow-up Heartbeat and SendLocalConfiguration on registration stream.
+        let hb = opentun_proto::encode(&Envelope::new(MessageKind::Heartbeat, vec![])).unwrap();
+        s0.write_all(&(hb.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        s0.write_all(&hb).await.unwrap();
+        s0.flush().await.unwrap();
+        r0.read_exact(&mut lb).await.unwrap();
+        let mut hpl = vec![0u8; u32::from_be_bytes(lb) as usize];
+        r0.read_exact(&mut hpl).await.unwrap();
+        assert_eq!(
+            opentun_proto::decode::<Envelope>(&hpl).unwrap().kind,
+            MessageKind::HeartbeatAck
+        );
+
+        let slc = SendLocalConfiguration {
+            config_hash: 1,
+            routes: serde_json::to_vec(&serde_json::json!({
+                "rules": [{ "hostname": "stream0.test", "path": "*", "service_url": "http://127.0.0.1:8080" }]
+            }))
+            .unwrap(),
+        };
+        let slc_env = Envelope::new(
+            MessageKind::SendLocalConfiguration,
+            opentun_proto::encode(&slc).unwrap(),
+        );
+        let sb = opentun_proto::encode(&slc_env).unwrap();
+        s0.write_all(&(sb.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        s0.write_all(&sb).await.unwrap();
+        s0.flush().await.unwrap();
+
+        // Separate control bi-stream: Heartbeat + SendLocalConfiguration.
+        let (mut s1, mut r1) = conn.open_bi().await.unwrap();
+        s1.write_all(&(hb.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        s1.write_all(&hb).await.unwrap();
+        s1.flush().await.unwrap();
+        r1.read_exact(&mut lb).await.unwrap();
+        let mut hpl1 = vec![0u8; u32::from_be_bytes(lb) as usize];
+        r1.read_exact(&mut hpl1).await.unwrap();
+        assert_eq!(
+            opentun_proto::decode::<Envelope>(&hpl1).unwrap().kind,
+            MessageKind::HeartbeatAck
+        );
+
+        let (mut s2, _r2) = conn.open_bi().await.unwrap();
+        let slc2 = SendLocalConfiguration {
+            config_hash: 2,
+            routes: serde_json::to_vec(&serde_json::json!({
+                "rules": [{ "hostname": "stream2.test", "path": "*", "service_url": "http://127.0.0.1:8080" }]
+            }))
+            .unwrap(),
+        };
+        let sb2 = opentun_proto::encode(&Envelope::new(
+            MessageKind::SendLocalConfiguration,
+            opentun_proto::encode(&slc2).unwrap(),
+        ))
+        .unwrap();
+        s2.write_all(&(sb2.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        s2.write_all(&sb2).await.unwrap();
+        s2.flush().await.unwrap();
+        let _ = s2.finish();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !state.hostname_to_tunnel.contains_key("stream2.test") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(state.connections.contains_key(&tid));
+
+        conn.close(0u32.into(), b"done");
+        drop(s0);
+        drop(s1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.connections.contains_key(&tid) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        srv_ep.close(0u32.into(), b"done");
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn handle_transport_registers_over_yamux_and_cleans_up_on_drop() {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+        let (cli_io, srv_io) = tokio::io::duplex(65536);
+        let cli_tr = Arc::new(YamuxTransport::client(cli_io.compat()));
+        let srv_tr: Arc<dyn opentun_core::TunnelTransport + Send + Sync> =
+            Arc::new(YamuxTransport::server(srv_io.compat()));
+
+        let admin_reg = AdminRegistry::new();
+        let state = Arc::new(EdgeState::new());
+        let peer: SocketAddr = "127.0.0.1:4444".parse().unwrap();
+
+        let st_h = state.clone();
+        let ar_h = admin_reg.clone();
+        let srv_task = tokio::spawn(async move {
+            handle_transport(srv_tr, ar_h, st_h, None, true, peer).await;
+        });
+
+        let tid = [0x55u8; 16];
+        let (mut st, ()) = cli_tr.open_bi().await.unwrap();
+        let rb = opentun_proto::encode(&Envelope::new(
+            MessageKind::RegisterConnection,
+            opentun_proto::encode(&make_reg(tid, "acme", b"dev")).unwrap(),
+        ))
+        .unwrap();
+        st.write_all(&(rb.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        st.write_all(&rb).await.unwrap();
+        st.flush().await.unwrap();
+
+        let mut lb = [0u8; 4];
+        st.read_exact(&mut lb).await.unwrap();
+        let mut rpl = vec![0u8; u32::from_be_bytes(lb) as usize];
+        st.read_exact(&mut rpl).await.unwrap();
+        assert_eq!(
+            opentun_proto::decode::<Envelope>(&rpl).unwrap().kind,
+            MessageKind::RegisterConnectionResponse
+        );
+        assert!(state.connections.contains_key(&tid));
+        assert!(state.fallback_connections.contains_key("acme"));
+
+        drop(st);
+        cli_tr.close("done").await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv_task).await;
+        assert!(!state.connections.contains_key(&tid));
+        assert!(!state.fallback_connections.contains_key("acme"));
     }
 }

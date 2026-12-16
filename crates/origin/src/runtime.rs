@@ -2066,6 +2066,36 @@ mod edge_server_name_tests {
             tr.read_exact(&mut raw_resp).await.unwrap();
             assert_eq!(&raw_resp, b"raw-ok");
 
+            // 3) Heartbeat + TcpOpen + empty/short/invalid-envelope streams.
+            let (mut hbs, mut hbr) = conn.open_bi().await.unwrap();
+            let hbb = opentun_proto::encode(&opentun_proto::Envelope::new(
+                opentun_proto::MessageKind::Heartbeat,
+                b"ping".to_vec(),
+            ))
+            .unwrap();
+            hbs.write_all(&(hbb.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            hbs.write_all(&hbb).await.unwrap();
+            hbs.flush().await.unwrap();
+            let _ = hbs.finish();
+            hbr.read_exact(&mut lb).await.unwrap();
+            let mut hbr_pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+            hbr.read_exact(&mut hbr_pl).await.unwrap();
+            assert_eq!(
+                opentun_proto::decode::<opentun_proto::Envelope>(&hbr_pl)
+                    .unwrap()
+                    .kind,
+                opentun_proto::MessageKind::Heartbeat
+            );
+
+            let (mut empty_s, _empty_r) = conn.open_bi().await.unwrap();
+            let _ = empty_s.finish();
+
+            let (mut short_s, _short_r) = conn.open_bi().await.unwrap();
+            short_s.write_all(b"GE").await.unwrap();
+            let _ = short_s.finish();
+
             let _ = done_tx.send(());
         });
 
@@ -2095,6 +2125,42 @@ mod edge_server_name_tests {
         assert!(res.is_ok());
         srv_task.await.unwrap();
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn prepare_client_access_config_loads_toml_and_schemeless_hostname_rules() {
+        use clap::Parser;
+        let cfg_path =
+            std::env::temp_dir().join(format!("opentun-origin-toml-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &cfg_path,
+            r#"
+tunnel_id = "0a0b0c0d0e0f10111213141516171819"
+account_tag = "team-a"
+tunnel_secret = "toml-secret"
+"#,
+        )
+        .unwrap();
+        let args = super::Args::try_parse_from([
+            "opentun-origin",
+            "--edge",
+            "127.0.0.1:4433",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--url",
+            "127.0.0.1:5555",
+            "--hostname",
+            "toml.example.com",
+        ])
+        .unwrap();
+        let setup = super::prepare_client_access_config(&args).await.unwrap();
+        let _ = std::fs::remove_file(&cfg_path);
+        assert_eq!(setup.account, "team-a");
+        assert_eq!(setup.service_token, "toml-secret");
+        assert!(setup.tunnel_id.is_some());
+        let ing = setup.ingress.unwrap();
+        assert_eq!(ing.load().rules[0].hostname, "toml.example.com");
+        assert_eq!(ing.load().rules[0].service_url, "http://127.0.0.1:5555");
     }
 }
 

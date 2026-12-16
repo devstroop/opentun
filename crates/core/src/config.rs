@@ -1721,3 +1721,51 @@ pub fn validate_public_port_range(s: Option<&str>) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod public_port_and_dns01_config_tests {
+    use super::*;
+
+    #[test]
+    fn edge_config_public_port_helpers_and_dns01_debug() {
+        let dns_cfg = Dns01Config {
+            cloudflare_api_token: Some("secret-token".into()),
+            zone: Some("example.com".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{dns_cfg:?}");
+        assert!(dbg.contains("[redacted]"));
+        assert!(!dbg.contains("secret-token"));
+
+        let empty_edge = EdgeConfig::default();
+        assert_eq!(empty_edge.public_port_range_bounds(), None);
+        assert_eq!(empty_edge.public_port_range(), None);
+        assert_eq!(empty_edge.public_port_pool(), None);
+        assert!(!empty_edge.public_ports_enabled());
+        assert!(empty_edge.validate_public_port_range().is_ok());
+
+        let toml_cfg: EdgeConfig = toml::from_str(
+            r#"
+            public-port-range = "22000-22099"
+            max-public-ports = 50
+            max-public-ports-per-tenant = 5
+            default-public-port-quota = 3
+            "#,
+        )
+        .unwrap();
+        assert_eq!(toml_cfg.public_port_range_bounds(), Some((22000, 22099)));
+        assert_eq!(toml_cfg.public_port_range(), Some((22000, 22099)));
+        assert_eq!(toml_cfg.public_port_pool(), Some((22000, 22099)));
+        assert!(toml_cfg.public_ports_enabled());
+        assert!(toml_cfg.validate_public_port_range().is_ok());
+        assert_eq!(toml_cfg.max_public_ports, Some(50));
+        assert_eq!(toml_cfg.max_public_ports_per_tenant, Some(5));
+        assert_eq!(toml_cfg.default_public_port_quota, Some(3));
+
+        let bad_edge = EdgeConfig {
+            public_port_range: Some("0-10".into()),
+            ..Default::default()
+        };
+        assert!(bad_edge.validate_public_port_range().is_err());
+    }
+}

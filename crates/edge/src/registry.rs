@@ -2713,4 +2713,94 @@ mod edge_state_and_registry_tests {
         assert!(state.release_tunnel_conn_if_unreferenced(tid, 1002));
         assert_eq!(state.public_port_for_tunnel_id(tid), None);
     }
+
+    #[test]
+    fn public_port_quotas_release_aliases_and_cooldown_coverage() {
+        let mut cfg = opentun_core::config::EdgeConfig {
+            public_port_range: Some("22200-22210".into()),
+            max_public_ports: Some(10),
+            max_public_ports_per_tenant: Some(4),
+            default_public_port_quota: Some(3),
+            ..Default::default()
+        };
+        let mut qmap = std::collections::HashMap::new();
+        qmap.insert(
+            "t1".to_string(),
+            opentun_core::config::TenantQuota {
+                max_public_ports: Some(2),
+                ..Default::default()
+            },
+        );
+        cfg.tenant_quotas = Some(qmap);
+        cfg.tenants = Some(vec![
+            opentun_core::config::TenantConfig {
+                tenant_id: String::new(),
+                ..Default::default()
+            },
+            opentun_core::config::TenantConfig {
+                tenant_id: "t2".into(),
+                quota: Some(opentun_core::config::TenantQuota {
+                    max_public_ports: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ]);
+
+        let state = EdgeState::from_config(&cfg);
+        assert_eq!(state.public_port_range, Some((22200, 22210)));
+        assert_eq!(
+            state.public_port_tenant_limits.get("t1").map(|v| *v),
+            Some(2)
+        );
+        assert_eq!(
+            state.public_port_tenant_limits.get("t2").map(|v| *v),
+            Some(1)
+        );
+
+        let tid = [0x77u8; 16];
+        let p = state.allocate_public_port(tid, "t2").unwrap();
+        assert!(!state.public_port_in_cooldown(p));
+        assert!(state.release_public_port(p));
+        assert!(!state.release_public_port(p));
+        assert!(state.public_port_in_cooldown(p));
+
+        // Exercise allocate + release aliases cleanly.
+        let p_a = state.allocate_port(tid, "t1").unwrap();
+        assert!(state.release_port(tid));
+        assert!(state.public_port_in_cooldown(p_a));
+        let _ = state.allocate(tid, "t1").unwrap();
+        assert!(state.free_public_port(tid));
+        let _ = state.acquire_public_port(tid, "t1").unwrap();
+        assert!(state.deallocate_public_port(tid));
+        let _ = state.reserve_public_port(tid, "t1").unwrap();
+        assert!(state.unregister_public_port(tid));
+        let _ = state.allocate_public_port(tid, "t1").unwrap();
+        assert!(state.remove_public_port(tid));
+        let _ = state.allocate_public_port(tid, "t1").unwrap();
+        state.release_public_ports_for_tunnel(tid);
+        assert_eq!(state.public_port_for_tunnel_id(tid), None);
+
+        // Cover service URL parsing variants used for dynamic public-port TCP routing.
+        assert_eq!(
+            parse_local_service_host_port("ws://svc.internal/chat"),
+            Some(("svc.internal".into(), 80))
+        );
+        assert_eq!(
+            parse_local_service_host_port("tcp://db.internal:5432"),
+            Some(("db.internal".into(), 5432))
+        );
+        assert_eq!(
+            parse_local_service_host_port("http://[::1]:9000/api"),
+            Some(("::1".into(), 9000))
+        );
+        assert_eq!(parse_local_service_host_port("https://"), None);
+        assert_eq!(parse_local_service_host_port(""), None);
+        assert_eq!(
+            parse_local_service_host_port("localhost:8080"),
+            Some(("localhost".into(), 8080))
+        );
+        assert_eq!(parse_local_service_host_port("tcp://host:99999"), None);
+        assert_eq!(parse_local_service_host_port("tcp://::1:5432"), None);
+    }
 }

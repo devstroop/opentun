@@ -142,7 +142,7 @@ pub fn render_tunnels_rows(state: &AdminState) -> String {
         .filter(|p| !active_ids.contains(p.tunnel_id.as_str()))
         .collect();
     if tunnels.is_empty() && pending.is_empty() {
-        return r#"<tr><td colspan="5" style="color:var(--muted);">No active tunnels.</td></tr>"#
+        return r#"<tr><td colspan="6" style="color:var(--muted);">No active tunnels.</td></tr>"#
             .to_string();
     }
     let mut rows: Vec<String> = tunnels
@@ -163,16 +163,22 @@ pub fn render_tunnels_rows(state: &AdminState) -> String {
             let remote = c0
                 .map(|c| if c.remote.is_empty() { "-" } else { c.remote.as_str() })
                 .unwrap_or("-");
+            let public_endpoint = t
+                .public_endpoint
+                .clone()
+                .or_else(|| t.assigned_port.and_then(|p| state.public_endpoint_for_port(p)))
+                .unwrap_or_else(|| "-".to_string());
             let tid_esc = escape_html(&t.tunnel_id);
             let action = render_tunnel_action_cell(
                 &tid_esc,
                 state.registry.is_tunnel_draining(&t.tunnel_id),
             );
             format!(
-                r#"<tr><td class="mono">{tid_esc}</td><td>{}</td><td>{}</td><td class="mono">{}</td><td>{action}</td></tr>"#,
+                r#"<tr><td class="mono">{tid_esc}</td><td>{}</td><td>{}</td><td class="mono">{}</td><td class="mono">{}</td><td>{action}</td></tr>"#,
                 escape_html(tenant),
                 t.connections.len(),
                 escape_html(remote),
+                escape_html(&public_endpoint),
             )
         })
         .collect();
@@ -182,7 +188,7 @@ pub fn render_tunnels_rows(state: &AdminState) -> String {
         let action =
             render_tunnel_action_cell(&tid_esc, state.registry.is_tunnel_draining(&p.tunnel_id));
         rows.push(format!(
-            r#"<tr><td class="mono">{tid_esc}</td><td>{}</td><td>0</td><td class="mono">{status_label}</td><td>{action}</td></tr>"#,
+            r#"<tr><td class="mono">{tid_esc}</td><td>{}</td><td>0</td><td class="mono">{status_label}</td><td class="mono">-</td><td>{action}</td></tr>"#,
             escape_html(&p.tenant),
         ));
     }

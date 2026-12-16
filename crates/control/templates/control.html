@@ -108,9 +108,9 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
           <button class="btn" type="button" hx-get="/ui/partials/tunnels" hx-target="#tunnels-body" hx-swap="innerHTML">Refresh</button>
         </div>
         <table>
-          <thead><tr><th>Tunnel ID</th><th>Tenant</th><th>Connections</th><th>Remote</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Tunnel ID</th><th>Tenant</th><th>Connections</th><th>Remote</th><th>Public Endpoint</th><th>Actions</th></tr></thead>
           <tbody id="tunnels-body" hx-get="/ui/partials/tunnels" hx-trigger="load, every 5s, refreshControl from:body" hx-swap="innerHTML">
-            <tr><td colspan="5" style="color:var(--muted);">Loading tunnels...</td></tr>
+            <tr><td colspan="6" style="color:var(--muted);">Loading tunnels...</td></tr>
           </tbody>
         </table>
       </div>

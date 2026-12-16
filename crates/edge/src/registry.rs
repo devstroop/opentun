@@ -789,6 +789,9 @@ pub struct EdgeState {
     pub tcp_target: Option<(String, u16)>,
     pub expected_account_tag: Option<String>,
     pub expected_tunnel_secret: Option<Vec<u8>>,
+    /// Whether HTTP eyeball traffic is redirected to HTTPS (301) when
+    /// `--always-use-https` is enabled.
+    pub always_use_https: Arc<AtomicBool>,
     /// Whether the edge is cordoned (reject new work).
     pub cordoned: Arc<AtomicBool>,
     /// Tunnel ids currently draining.
@@ -837,6 +840,7 @@ static TENANT_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 impl EdgeState {
     pub fn new() -> Self {
         let cordoned = Arc::new(AtomicBool::new(false));
+        let always_use_https = Arc::new(AtomicBool::new(false));
         let draining_tunnels: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let policy_snapshot = Arc::new(arc_swap::ArcSwap::from_pointee(
             opentun_proto::CompiledPolicy::default(),
@@ -916,6 +920,7 @@ impl EdgeState {
             tcp_target: None,
             expected_account_tag: None,
             expected_tunnel_secret: None,
+            always_use_https: always_use_https.clone(),
             cordoned,
             draining_tunnels,
             policy_snapshot: policy_snapshot.clone(),
@@ -980,6 +985,9 @@ impl EdgeState {
         let stream_limit = config.stream_limit();
         state.stream_limiter =
             Arc::new(opentun_core::backpressure::StreamLimiter::new(stream_limit));
+        state
+            .always_use_https
+            .store(config.always_use_https, std::sync::atomic::Ordering::SeqCst);
 
         // TLS routing / SNI passthrough from config.
         state.tls_routing_mode = config.tls_routing_mode;

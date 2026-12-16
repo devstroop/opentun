@@ -238,6 +238,16 @@ impl SniCertResolver {
         *self.dir.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     }
 
+    pub fn registered_hosts(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .hosts
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     pub fn insert(&self, names: &[String], key: Arc<rustls::sign::CertifiedKey>) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         for n in names {
@@ -293,8 +303,10 @@ impl SniCertResolver {
         };
         let certified = rustls::sign::CertifiedKey::from_der(certs.clone(), key, &provider)?;
         let mut all_names: Vec<String> = names.to_vec();
-        for cert in &certs {
-            for n in extract_cert_dns_names(cert.as_ref()) {
+        // Extract SAN dNSName entries strictly from the leaf certificate so
+        // intermediate/root CAs in a fullchain never register their SANs.
+        if let Some(leaf) = certs.first() {
+            for n in extract_cert_dns_names(leaf.as_ref()) {
                 if !all_names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
                     all_names.push(n);
                 }
@@ -1438,6 +1450,43 @@ mod comprehensive_tls_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn der_length_rejects_overflow_and_pem_chain_only_reads_leaf_sans() {
+        assert!(read_der_tlv(&[0x30, 0x80]).is_none());
+        assert!(read_der_tlv(&[0x30, 0xff, 1, 2, 3, 4, 5]).is_none());
+        assert!(
+            read_der_tlv(&[0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_none()
+        );
+
+        let leaf = rcgen::generate_simple_self_signed(vec!["leaf.example.com".into()]).unwrap();
+        let inter = rcgen::generate_simple_self_signed(vec!["inter.example.com".into()]).unwrap();
+        let chain_pem = format!("{}\n{}", leaf.cert.pem(), inter.cert.pem());
+        let key_pem = leaf.key_pair.serialize_pem();
+
+        let dir = std::env::temp_dir().join(format!(
+            "opentun-tls-leaf-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chain_path = dir.join("fullchain.pem");
+        std::fs::write(&chain_path, &chain_pem).unwrap();
+
+        let names = extract_cert_dns_names_from_path(&chain_path);
+        assert!(names.iter().any(|n| n == "leaf.example.com"));
+        assert!(!names.iter().any(|n| n == "inter.example.com"));
+
+        let resolver = SniCertResolver::new();
+        resolver.load_cert_pem(&chain_pem, &key_pem, &[]).unwrap();
+        let hosts = resolver.registered_hosts();
+        assert!(hosts.iter().any(|h| h == "leaf.example.com"));
+        assert!(!hosts.iter().any(|h| h == "inter.example.com"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,8 +1616,8 @@ fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], usize)> {
     }
     let tag = data[0];
     let (len, header_len) = parse_der_length(&data[1..])?;
-    let content_start = 1 + header_len;
-    let end = content_start + len;
+    let content_start = 1usize.checked_add(header_len)?;
+    let end = content_start.checked_add(len)?;
     if end > data.len() {
         return None;
     }
@@ -1583,12 +1632,12 @@ fn parse_der_length(bytes: &[u8]) -> Option<(usize, usize)> {
         Some((bytes[0] as usize, 1))
     } else {
         let num = (bytes[0] & 0x7f) as usize;
-        if num == 0 || bytes.len() < 1 + num {
+        if num == 0 || num > std::mem::size_of::<usize>() || bytes.len() < 1 + num {
             return None;
         }
         let mut len = 0usize;
         for i in 0..num {
-            len = (len << 8) | (bytes[1 + i] as usize);
+            len = len.checked_shl(8)? | (bytes[1 + i] as usize);
         }
         Some((len, 1 + num))
     }
@@ -1600,7 +1649,7 @@ pub fn extract_cert_dns_names_from_path(path: &std::path::Path) -> Vec<String> {
         Ok(d) => d,
         Err(_) => return Vec::new(),
     };
-    // Try PEM first.
+    // Try PEM first (leaf certificate only so intermediate/CA SANs are ignored).
     if data.windows(11).any(|w| w == b"-----BEGIN ") {
         use std::io::BufReader;
         let mut reader = BufReader::new(data.as_slice());
@@ -1609,17 +1658,10 @@ pub fn extract_cert_dns_names_from_path(path: &std::path::Path) -> Vec<String> {
                 Ok(c) => c,
                 Err(_) => return Vec::new(),
             };
-        let mut out = Vec::new();
-        for c in certs {
-            for n in extract_cert_dns_names(c.as_ref()) {
-                if !out.iter().any(|x: &String| x == &n) {
-                    out.push(n);
-                }
-            }
+        if let Some(leaf) = certs.first() {
+            return extract_cert_dns_names(leaf.as_ref());
         }
-        if !out.is_empty() {
-            return out;
-        }
+        return Vec::new();
     }
     // Treat as DER.
     extract_cert_dns_names(&data)

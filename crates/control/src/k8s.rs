@@ -750,11 +750,31 @@ pub fn apply_ingresses(
     for host in managed.clone() {
         if !desired.contains_key(&host) {
             state.hostname_to_tunnel.remove(&host);
+            state.hostname_tenants.remove(&host);
+            for entry in state.tenant_hostname_to_tunnel.iter() {
+                entry.value().remove(&host);
+            }
         }
     }
     // Insert/update desired.
     for (host, id) in &desired {
         state.hostname_to_tunnel.insert(host.clone(), *id);
+        // Remove any stale tenant association for this host before reassigning.
+        for entry in state.tenant_hostname_to_tunnel.iter() {
+            entry.value().remove(host);
+        }
+        let tenant = state
+            .connection_tenants
+            .get(id)
+            .map(|v| v.clone())
+            .unwrap_or_else(|| "default".to_string());
+        state.hostname_tenants.insert(host.clone(), tenant.clone());
+        let tenant_map = state
+            .tenant_hostname_to_tunnel
+            .entry(tenant)
+            .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+            .clone();
+        tenant_map.insert(host.clone(), *id);
     }
 
     managed.clear();

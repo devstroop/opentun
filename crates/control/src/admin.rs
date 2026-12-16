@@ -1257,6 +1257,22 @@ async fn ui_hostname_mapping_action(
             }
             if ok {
                 es.hostname_to_tunnel.insert(host.clone(), out);
+                // Remove any stale tenant association for this host before reassigning.
+                for entry in es.tenant_hostname_to_tunnel.iter() {
+                    entry.value().remove(&host);
+                }
+                let tenant = es
+                    .connection_tenants
+                    .get(&out)
+                    .map(|v| v.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                es.hostname_tenants.insert(host.clone(), tenant.clone());
+                let tenant_map = es
+                    .tenant_hostname_to_tunnel
+                    .entry(tenant)
+                    .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+                    .clone();
+                tenant_map.insert(host.clone(), out);
                 applied = 1;
             }
         }
@@ -1727,7 +1743,24 @@ fn apply_hostname_mapping_updates(es: &ControlState, updates: &HostnameMappingUp
         match tid {
             Some(id) => {
                 if norm != "*" && opentun_proto::validation::validate_hostname(&norm).is_ok() {
-                    es.hostname_to_tunnel.insert(norm, *id);
+                    es.hostname_to_tunnel.insert(norm.clone(), *id);
+                    // Remove any stale tenant association for this host before reassigning.
+                    for entry in es.tenant_hostname_to_tunnel.iter() {
+                        entry.value().remove(&norm);
+                    }
+                    // Keep tenant maps synchronized.
+                    let tenant = es
+                        .connection_tenants
+                        .get(id)
+                        .map(|v| v.clone())
+                        .unwrap_or_else(|| "default".to_string());
+                    es.hostname_tenants.insert(norm.clone(), tenant.clone());
+                    let tenant_map = es
+                        .tenant_hostname_to_tunnel
+                        .entry(tenant)
+                        .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+                        .clone();
+                    tenant_map.insert(norm.clone(), *id);
                     applied += 1;
                 }
             }

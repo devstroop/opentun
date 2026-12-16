@@ -13,7 +13,7 @@ Base URL: `http://<admin-listen>` (default `http://127.0.0.1:20242`).
 | GET | `/status` | Cordon/draining status (JSON). |
 | GET | `/metrics` | Prometheus metrics. |
 
-The edge is intentionally thin: only health/readiness/metrics.
+The edge is intentionally thin: health, readiness, status, metrics, and internal hostname-mapping sync (`/admin/hostname-mappings`, token/loopback protected).
 
 ## Origin (`opentun-origin`)
 

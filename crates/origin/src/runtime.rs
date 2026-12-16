@@ -893,7 +893,7 @@ async fn run_client_access_session(
         let resp_env: Envelope =
             opentun_proto::decode(&payload).map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
         let resp = validate_registration_response(resp_env)?;
-        tracing::info!(?resp, "registered");
+        tracing::info!(?resp, assigned_port = ?resp.assigned_port, "registered");
         backoff.reset();
         drop(send);
         drop(recv);
@@ -1454,6 +1454,7 @@ mod edge_server_name_tests {
                         sync_config: false,
                         capabilities: 0,
                         min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                        assigned_port: None,
                     };
                     opentun_proto::Envelope::new(
                         opentun_proto::MessageKind::RegisterConnectionResponse,
@@ -1634,6 +1635,7 @@ mod edge_server_name_tests {
                 sync_config: false,
                 capabilities: 0,
                 min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                assigned_port: None,
             };
             let ok_env = opentun_proto::Envelope::new(
                 opentun_proto::MessageKind::RegisterConnectionResponse,
@@ -1763,6 +1765,7 @@ mod edge_server_name_tests {
                             sync_config: false,
                             capabilities: 0,
                             min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                            assigned_port: None,
                         };
                         let mut env = opentun_proto::Envelope::new(
                             opentun_proto::MessageKind::RegisterConnectionResponse,
@@ -1786,6 +1789,7 @@ mod edge_server_name_tests {
                             sync_config: false,
                             capabilities: 0,
                             min_protocol_version: opentun_proto::PROTOCOL_VERSION + 1,
+                            assigned_port: None,
                         };
                         let env = opentun_proto::Envelope::new(
                             opentun_proto::MessageKind::RegisterConnectionResponse,
@@ -1808,6 +1812,7 @@ mod edge_server_name_tests {
                             sync_config: false,
                             capabilities: 0,
                             min_protocol_version: 0,
+                            assigned_port: None,
                         };
                         let env = opentun_proto::Envelope::new(
                             opentun_proto::MessageKind::RegisterConnectionResponse,
@@ -1830,6 +1835,7 @@ mod edge_server_name_tests {
                             sync_config: false,
                             capabilities: 0,
                             min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                            assigned_port: None,
                         };
                         let env = opentun_proto::Envelope::new(
                             opentun_proto::MessageKind::RegisterConnectionResponse,
@@ -1983,6 +1989,7 @@ mod edge_server_name_tests {
                 sync_config: true,
                 capabilities: opentun_proto::ORIGIN_CAPABILITIES,
                 min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                assigned_port: None,
             };
             let env = opentun_proto::Envelope::new(
                 opentun_proto::MessageKind::RegisterConnectionResponse,

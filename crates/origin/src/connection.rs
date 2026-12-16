@@ -542,13 +542,17 @@ async fn control_loop(
                                 let ingress = ingress.clone();
                                 tokio::spawn(async move {
                                     let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
-                                        if let Some(ing) = ingress.as_ref().filter(|i| !i.load().rules.is_empty()) {
+                                        let active_table = ingress
+                                            .as_ref()
+                                            .map(|i| i.load_full())
+                                            .filter(|t| !t.rules.is_empty());
+                                        if let Some(table) = active_table {
                                             let stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin> =
                                                 Box::new(opentun_core::transport::quic::QuinnBiStream { send, recv });
-                                            crate::proxy::handle_predecoded_http_request(
+                                            crate::proxy::handle_predecoded_http_request_with_table(
                                                 head,
                                                 stream,
-                                                ing.clone(),
+                                                table,
                                                 zero_copy,
                                             )
                                             .await;

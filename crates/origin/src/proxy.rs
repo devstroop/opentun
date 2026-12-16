@@ -189,11 +189,19 @@ pub(crate) async fn handle_predecoded_http_request(
     ingress: SharedIngress,
     zero_copy: bool,
 ) {
+    handle_predecoded_http_request_with_table(head, stream, ingress.load_full(), zero_copy).await;
+}
+
+pub(crate) async fn handle_predecoded_http_request_with_table(
+    head: HttpRequestHead,
+    stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+    table: Arc<crate::ingress::IngressTable>,
+    zero_copy: bool,
+) {
     ZERO_COPY
         .scope(zero_copy, async move {
-            let _bp_guard = opentun_core::backpressure::BackpressureGuard::new(
-                ingress.load().stream_limiter.clone(),
-            );
+            let _bp_guard =
+                opentun_core::backpressure::BackpressureGuard::new(table.stream_limiter.clone());
             if !_bp_guard.acquired() {
                 let mut framed = Framed::new(stream, FrameCodec::new());
                 send_simple_error(&mut framed, 503, b"stream limit exceeded").await;
@@ -211,7 +219,7 @@ pub(crate) async fn handle_predecoded_http_request(
                     None => return,
                 }
             };
-            dispatch_http_request(head, req_body, framed, ingress).await;
+            dispatch_http_request_with_table(head, req_body, framed, table).await;
         })
         .await;
 }
@@ -299,8 +307,17 @@ pub async fn handle_data_stream_inner(
 async fn dispatch_http_request(
     head: HttpRequestHead,
     req_body: Vec<u8>,
-    mut framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+    framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
     ingress: SharedIngress,
+) {
+    dispatch_http_request_with_table(head, req_body, framed, ingress.load_full()).await;
+}
+
+async fn dispatch_http_request_with_table(
+    head: HttpRequestHead,
+    req_body: Vec<u8>,
+    mut framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+    table: Arc<crate::ingress::IngressTable>,
 ) {
     // determine host
     let mut host = String::new();
@@ -333,7 +350,6 @@ async fn dispatch_http_request(
         format!("/{}", full_path)
     };
 
-    let table = ingress.load();
     // table.allowed_targets already includes env overrides via
     // effective_allowed_targets_with_env() at construction time.
     let allowed_targets = table.allowed_targets.clone();

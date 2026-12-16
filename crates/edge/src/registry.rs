@@ -831,6 +831,30 @@ pub struct EdgeState {
     /// Hostnames currently populated from control-plane snapshots (used for
     /// stale-route reconciliation without clobbering origin/admin routes).
     pub control_synced_hosts: Arc<Mutex<std::collections::HashMap<String, [u8; 16]>>>,
+    /// Opt-in dynamic public port pool range (start, end) for no-hostname/raw-TCP tunnels.
+    pub public_port_range: Option<(u16, u16)>,
+    /// Allocated dynamic public ports: port -> tunnel id.
+    pub public_port_allocations: Arc<DashMap<u16, [u8; 16]>>,
+    /// Reverse lookup: tunnel id -> allocated public port.
+    pub public_port_for_tunnel: Arc<DashMap<[u8; 16], u16>>,
+    /// Owner (tenant) for each allocated tunnel, for deterministic release.
+    pub public_port_owner_for_tunnel: Arc<DashMap<[u8; 16], String>>,
+    /// Lock serializing public-port allocation/release bookkeeping.
+    pub public_port_alloc_lock: Arc<std::sync::Mutex<()>>,
+    /// Per-tenant count of allocated dynamic public ports.
+    pub public_port_tenant_counts: Arc<DashMap<String, usize>>,
+    /// Cooldown tracking: port -> last release instant (epoch millis).
+    pub public_port_cooldowns: Arc<Mutex<std::collections::HashMap<u16, std::time::Instant>>>,
+    /// Cooldown duration before a released port may be reused.
+    pub public_port_cooldown: std::time::Duration,
+    /// Global max allocated dynamic public ports (None = range size).
+    pub max_public_ports: Option<usize>,
+    /// Per-tenant max allocated dynamic public ports (None = use tenant connection limit or 10).
+    pub max_public_ports_per_tenant: Option<usize>,
+    /// Default per-tenant max allocated dynamic public ports.
+    pub default_public_port_quota: Option<usize>,
+    /// Per-tenant configured max allocated dynamic public ports.
+    pub public_port_tenant_limits: Arc<DashMap<String, usize>>,
 }
 
 static TENANT_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -932,6 +956,18 @@ impl EdgeState {
             control_snapshot: shared_snapshot,
             snapshot_guard: std::sync::Arc::new(opentun_core::SnapshotVersionGuard::default()),
             control_synced_hosts: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            public_port_range: None,
+            public_port_allocations: Arc::new(DashMap::new()),
+            public_port_for_tunnel: Arc::new(DashMap::new()),
+            public_port_owner_for_tunnel: Arc::new(DashMap::new()),
+            public_port_alloc_lock: Arc::new(std::sync::Mutex::new(())),
+            public_port_tenant_counts: Arc::new(DashMap::new()),
+            public_port_cooldowns: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            public_port_cooldown: std::time::Duration::from_secs(30),
+            max_public_ports: None,
+            max_public_ports_per_tenant: None,
+            default_public_port_quota: None,
+            public_port_tenant_limits: Arc::new(DashMap::new()),
         }
     }
 
@@ -1066,6 +1102,46 @@ impl EdgeState {
             }
         }
         state.allowed_targets = allowed;
+
+        // Dynamic public port pool from config (opt-in).
+        state.public_port_range = config.public_port_range_bounds();
+        state.max_public_ports = config.max_public_ports;
+        state.max_public_ports_per_tenant = config.max_public_ports_per_tenant;
+        state.default_public_port_quota = config.default_public_port_quota;
+        // Per-tenant public-port quotas from tenant_quotas.
+        if let Some(quotas) = &config.tenant_quotas {
+            for (tenant, quota) in quotas {
+                if let Some(limit) = quota.max_public_ports {
+                    state
+                        .public_port_tenant_limits
+                        .insert(tenant.clone(), limit);
+                }
+            }
+        }
+        // Per-tenant public-port quotas from tenants list.
+        if let Some(tenants) = &config.tenants {
+            for tenant in tenants {
+                if tenant.tenant_id.is_empty() {
+                    continue;
+                }
+                let limit = tenant
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.max_public_ports)
+                    .or_else(|| {
+                        tenant
+                            .quotas
+                            .as_ref()
+                            .and_then(|q| q.max_public_ports)
+                    });
+                // Also honor top-level max_public_ports on TenantConfig? It doesn't have one; quota only.
+                if let Some(limit) = limit {
+                    state
+                        .public_port_tenant_limits
+                        .insert(tenant.tenant_id.clone(), limit);
+                }
+            }
+        }
 
         // Multi-PoP mesh config.
         for p in &config.peers {
@@ -1561,6 +1637,264 @@ impl EdgeState {
     }
     pub fn target_allowed(&self, target: &str) -> bool {
         opentun_core::target_allowed(target, &self.effective_allowed_targets())
+    }
+}
+
+impl EdgeState {
+    /// Whether dynamic public port provisioning is enabled.
+    pub fn public_ports_enabled(&self) -> bool {
+        self.public_port_range.is_some()
+    }
+
+    /// The configured dynamic public port range, if any.
+    pub fn public_port_range_bounds(&self) -> Option<(u16, u16)> {
+        self.public_port_range
+    }
+
+    /// Alias.
+    pub fn public_port_pool(&self) -> Option<(u16, u16)> {
+        self.public_port_range
+    }
+
+    /// Number of currently allocated dynamic public ports.
+    pub fn public_port_allocation_count(&self) -> usize {
+        self.public_port_allocations.len()
+    }
+
+    /// Number of allocated dynamic public ports for a tenant.
+    pub fn public_port_count_for_tenant(&self, tenant: &str) -> usize {
+        self.public_port_tenant_counts
+            .get(tenant)
+            .map(|v| *v)
+            .unwrap_or(0)
+    }
+
+    /// Alias.
+    pub fn tenant_public_port_count(&self, tenant: &str) -> usize {
+        self.public_port_count_for_tenant(tenant)
+    }
+
+    /// Get the allocated public port for a tunnel, if any.
+    pub fn public_port_for_tunnel_id(&self, tunnel_id: [u8; 16]) -> Option<u16> {
+        self.public_port_for_tunnel.get(&tunnel_id).map(|v| *v)
+    }
+
+    /// Alias: public_port_for.
+    pub fn public_port_for(&self, tunnel_id: [u8; 16]) -> Option<u16> {
+        self.public_port_for_tunnel_id(tunnel_id)
+    }
+
+    /// Alias: assigned_port_for_tunnel.
+    pub fn assigned_port_for_tunnel(&self, tunnel_id: [u8; 16]) -> Option<u16> {
+        self.public_port_for_tunnel_id(tunnel_id)
+    }
+
+    /// Alias: assigned_public_port.
+    pub fn assigned_public_port(&self, tunnel_id: [u8; 16]) -> Option<u16> {
+        self.public_port_for_tunnel_id(tunnel_id)
+    }
+
+    /// Allocate a dynamic public port for a tunnel. Enforces global and per-tenant quotas
+    /// and cooldown. Returns the allocated port.
+    pub fn allocate_public_port(&self, tunnel_id: [u8; 16], tenant: &str) -> Result<u16, String> {
+        self.allocate_public_port_for_tenant(tunnel_id, tenant)
+    }
+
+    /// Alias.
+    pub fn allocate_public_port_for_tenant(
+        &self,
+        tunnel_id: [u8; 16],
+        tenant: &str,
+    ) -> Result<u16, String> {
+        let _guard = self
+            .public_port_alloc_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let range = self
+            .public_port_range
+            .ok_or_else(|| "public ports disabled".to_string())?;
+        // Idempotent: already allocated for this tunnel.
+        if let Some(p) = self.public_port_for_tunnel.get(&tunnel_id) {
+            return Ok(*p);
+        }
+        let owner = if tenant.trim().is_empty() {
+            "default".to_string()
+        } else {
+            tenant.trim().to_string()
+        };
+        // Per-tenant quota (reuse max_connections_per_tenant? separate small default 10).
+        let max_per_tenant = self
+            .public_port_tenant_limits
+            .get(&owner)
+            .map(|v| *v)
+            .or(self.max_public_ports_per_tenant)
+            .or(self.default_public_port_quota)
+            .or_else(|| self.tenant_connection_limits.get(&owner).map(|v| *v))
+            .unwrap_or(10);
+        if self.public_port_count_for_tenant(&owner) >= max_per_tenant {
+            return Err("per-tenant public port quota exceeded".to_string());
+        }
+        // Global quota: range size.
+        let global_cap = self
+            .max_public_ports
+            .unwrap_or(range.1 as usize - range.0 as usize + 1);
+        if self.public_port_allocations.len() >= global_cap {
+            return Err("public port pool exhausted".to_string());
+        }
+        let now = std::time::Instant::now();
+        // Find a free port respecting cooldown.
+        let mut chosen: Option<u16> = None;
+        for port in range.0..=range.1 {
+            if self.public_port_allocations.contains_key(&port) {
+                continue;
+            }
+            let cooldown_ok = {
+                let guard = self
+                    .public_port_cooldowns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match guard.get(&port) {
+                    None => true,
+                    Some(last) => now.duration_since(*last) >= self.public_port_cooldown,
+                }
+            };
+            if !cooldown_ok {
+                continue;
+            }
+            chosen = Some(port);
+            break;
+        }
+        let port = chosen.ok_or_else(|| "public port pool exhausted".to_string())?;
+        self.public_port_allocations.insert(port, tunnel_id);
+        self.public_port_for_tunnel.insert(tunnel_id, port);
+        self.public_port_owner_for_tunnel
+            .insert(tunnel_id, owner.clone());
+        let mut e = self.public_port_tenant_counts.entry(owner).or_insert(0);
+        *e += 1;
+        Ok(port)
+    }
+
+    /// Alias with various names.
+    pub fn allocate_port(&self, tunnel_id: [u8; 16], tenant: &str) -> Result<u16, String> {
+        self.allocate_public_port(tunnel_id, tenant)
+    }
+    pub fn allocate(&self, tunnel_id: [u8; 16], tenant: &str) -> Result<u16, String> {
+        self.allocate_public_port(tunnel_id, tenant)
+    }
+    pub fn acquire_public_port(&self, tunnel_id: [u8; 16], tenant: &str) -> Result<u16, String> {
+        self.allocate_public_port(tunnel_id, tenant)
+    }
+    pub fn reserve_public_port(&self, tunnel_id: [u8; 16], tenant: &str) -> Result<u16, String> {
+        self.allocate_public_port(tunnel_id, tenant)
+    }
+
+    /// Release a dynamic public port by tunnel id.
+    pub fn release_public_port_for_tunnel(&self, tunnel_id: [u8; 16]) -> bool {
+        let _guard = self
+            .public_port_alloc_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, port)) = self.public_port_for_tunnel.remove(&tunnel_id) {
+            self.public_port_allocations.remove(&port);
+            // Determine owner deterministically from allocation record, falling
+            // back to connection_tenants for legacy entries.
+            let owner = self
+                .public_port_owner_for_tunnel
+                .remove(&tunnel_id)
+                .map(|(_, t)| t)
+                .or_else(|| {
+                    self.connection_tenants
+                        .get(&tunnel_id)
+                        .map(|t| t.clone())
+                });
+            if let Some(t) = owner {
+                if let Some(mut c) = self.public_port_tenant_counts.get_mut(&t) {
+                    if *c > 0 {
+                        *c -= 1;
+                    }
+                }
+            }
+            // cooldown
+            let mut guard = self
+                .public_port_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(port, std::time::Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release by port number.
+    pub fn release_public_port(&self, port: u16) -> bool {
+        let _guard = self
+            .public_port_alloc_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tunnel_id)) = self.public_port_allocations.remove(&port) {
+            self.public_port_for_tunnel.remove(&tunnel_id);
+            let owner = self
+                .public_port_owner_for_tunnel
+                .remove(&tunnel_id)
+                .map(|(_, t)| t)
+                .or_else(|| {
+                    self.connection_tenants
+                        .get(&tunnel_id)
+                        .map(|t| t.clone())
+                });
+            if let Some(t) = owner {
+                if let Some(mut c) = self.public_port_tenant_counts.get_mut(&t) {
+                    if *c > 0 {
+                        *c -= 1;
+                    }
+                }
+            }
+            let mut guard = self
+                .public_port_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(port, std::time::Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Aliases.
+    pub fn release_port(&self, tunnel_id: [u8; 16]) -> bool {
+        self.release_public_port_for_tunnel(tunnel_id)
+    }
+    pub fn free_public_port(&self, tunnel_id: [u8; 16]) -> bool {
+        self.release_public_port_for_tunnel(tunnel_id)
+    }
+    pub fn deallocate_public_port(&self, tunnel_id: [u8; 16]) -> bool {
+        self.release_public_port_for_tunnel(tunnel_id)
+    }
+    pub fn unregister_public_port(&self, tunnel_id: [u8; 16]) -> bool {
+        self.release_public_port_for_tunnel(tunnel_id)
+    }
+    pub fn remove_public_port(&self, tunnel_id: [u8; 16]) -> bool {
+        self.release_public_port_for_tunnel(tunnel_id)
+    }
+
+    /// Release all ports for a tunnel on disconnect/drain.
+    pub fn release_public_ports_for_tunnel(&self, tunnel_id: [u8; 16]) {
+        let _ = self.release_public_port_for_tunnel(tunnel_id);
+    }
+
+    /// Check cooldown active for a port.
+    pub fn public_port_in_cooldown(&self, port: u16) -> bool {
+        let guard = self
+            .public_port_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get(&port) {
+            None => false,
+            Some(last) => {
+                std::time::Instant::now().duration_since(*last) < self.public_port_cooldown
+            }
+        }
     }
 }
 

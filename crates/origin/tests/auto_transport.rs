@@ -50,6 +50,10 @@ fn origin_connects_via_auto() {
             "127.0.0.1:0",
             "--admin-listen",
             "127.0.0.1:0",
+            "--eyeball-http-listen",
+            "off",
+            "--eyeball-listen",
+            "off",
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -89,6 +93,10 @@ fn origin_connects_via_auto() {
             "--admin-listen",
             "127.0.0.1:0",
             "--dev-mode",
+            "--eyeball-http-listen",
+            "off",
+            "--eyeball-listen",
+            "off",
         ])
         .env("RUST_LOG", "info")
         .stdout(Stdio::null())

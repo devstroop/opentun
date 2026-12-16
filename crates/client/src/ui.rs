@@ -1302,7 +1302,7 @@ pub async fn serve_client_ui(
                                     .get("local_listen")
                                     .map(|s| s.trim().to_string())
                                     .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+                                    .unwrap_or_else(|| "127.0.0.1:18080".to_string());
                                 let protocol = match form.get("protocol").map(|s| s.as_str()) {
                                     Some("udp") => ServiceProtocol::Udp,
                                     _ => ServiceProtocol::Tcp,
@@ -2316,7 +2316,7 @@ mod tests {
         std::env::set_var("OPENTUN_SSO_CLIENT_ID", "cli-123");
         std::env::set_var(
             "OPENTUN_SSO_REDIRECT_URI",
-            "http://127.0.0.1:20243/ui/auth/callback",
+            "http://127.0.0.1:20242/ui/auth/callback",
         );
         let env_state = ClientUiState::default();
         assert!(env_state.sso_jwt_policy.is_some());

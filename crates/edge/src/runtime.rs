@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 #[derive(Parser, Debug)]
 pub struct Args {
-    #[arg(short, long, default_value = "127.0.0.1:4433")]
+    #[arg(short, long, default_value = "127.0.0.1:7844")]
     listen: String,
     #[arg(long, aliases = ["eyeball-https-listen", "https-listen"])]
     eyeball_listen: Option<String>,
@@ -48,8 +48,11 @@ pub struct Args {
     #[arg(long, alias = "dev", alias = "dev_mode", alias = "dev-mode")]
     dev_mode: bool,
     // admin / management / observability
-    #[arg(long, default_value = "127.0.0.1:20242", aliases = ["admin-address", "admin-addr", "admin", "metrics"])]
+    #[arg(long, default_value = "127.0.0.1:17842", aliases = ["admin-address", "admin-addr", "admin", "metrics"])]
     admin_listen: String,
+    /// Redirect HTTP eyeball traffic to HTTPS with a 301 when enabled.
+    #[arg(long, default_value_t = false, aliases = ["always-use-https"])]
+    always_use_https: bool,
     #[arg(long, default_value = "", aliases = ["admin-token", "token"])]
     admin_token: String,
     // Control-sync (outbound to opentun-control)
@@ -289,12 +292,22 @@ pub async fn run_with_shutdown(
     let admin_registry = AdminRegistry::new();
 
     // Local edge state (cordon/drain/snapshot flags) used for origin gating.
+    if args.always_use_https {
+        if let Some(c) = cfg.as_mut() {
+            c.always_use_https = true;
+        }
+    }
     let mut state = if let Some(c) = cfg.as_ref() {
         EdgeState::from_config(c)
     } else {
         EdgeState::new()
     };
     state.admin_registry = admin_registry.clone();
+    if args.always_use_https {
+        state
+            .always_use_https
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let state = std::sync::Arc::new(state);
 
     // Local health / admin surface (/healthz, /readyz, /metrics, /admin/hostname-mappings).

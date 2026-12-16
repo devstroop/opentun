@@ -470,7 +470,7 @@ pub struct Args {
     #[arg(long)]
     pub otlp_endpoint: Option<String>,
     /// Local client status/control web UI listen address (set to "off" to disable)
-    #[arg(long, default_value = "127.0.0.1:20243", aliases = ["ui-addr", "ui"])]
+    #[arg(long, default_value = "127.0.0.1:20242", aliases = ["ui-addr", "ui"])]
     pub ui_listen: String,
 }
 
@@ -480,7 +480,7 @@ pub async fn resolve_edge_addr(edge_url: &str) -> anyhow::Result<std::net::Socke
         Err(_) => {
             let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host(edge_url).await {
                 Ok(a) => a.collect(),
-                Err(_) => tokio::net::lookup_host(format!("{edge_url}:4433"))
+                Err(_) => tokio::net::lookup_host(format!("{edge_url}:7844"))
                     .await?
                     .collect(),
             };
@@ -699,7 +699,7 @@ pub async fn run_with_args(args: Args) -> anyhow::Result<()> {
         };
     let edge_url = args.edge.clone().unwrap_or_else(|| {
         if cfg.edge_url.is_empty() {
-            "127.0.0.1:4433".into()
+            "127.0.0.1:7844".into()
         } else {
             cfg.edge_url.clone()
         }
@@ -724,7 +724,7 @@ pub async fn run_with_args(args: Args) -> anyhow::Result<()> {
     }
     let local_listen = args.local_listen.clone().unwrap_or_else(|| {
         if cfg.local_listen.is_empty() {
-            "127.0.0.1:8080".into()
+            "127.0.0.1:18080".into()
         } else {
             cfg.local_listen.clone()
         }
@@ -1002,7 +1002,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_edge_addr_resolves_bare_host() {
         let a = resolve_edge_addr("localhost").await.unwrap();
-        assert_eq!(a.port(), 4433);
+        assert_eq!(a.port(), 7844);
     }
 
     #[test]
@@ -1217,7 +1217,7 @@ mod tests {
         assert!(args.log_json);
         assert_eq!(args.log_format, "json");
         assert_eq!(args.log_sample_rate, Some(0.5));
-        assert_eq!(args.ui_listen, "127.0.0.1:20243");
+        assert_eq!(args.ui_listen, "127.0.0.1:20242");
 
         let off_tok = opentun_core::CancellationToken::new();
         assert!(spawn_cli_ui_server(

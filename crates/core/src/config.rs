@@ -817,6 +817,13 @@ pub struct EdgeConfig {
         alias = "dev"
     )]
     pub dev_mode: bool,
+    #[serde(
+        default,
+        alias = "always-use-https",
+        alias = "always_use_https",
+        alias = "alwaysUseHttps"
+    )]
+    pub always_use_https: bool,
     // TLS / CA hardening
     #[serde(
         default,

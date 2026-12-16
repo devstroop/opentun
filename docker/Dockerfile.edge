@@ -7,11 +7,12 @@ RUN cargo build --release -p opentun-edge --no-default-features --features "prod
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates libcap2-bin \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --home /var/lib/opentun --create-home --shell /usr/sbin/nologin opentun
 COPY --from=builder /src/target/release/opentun-edge /usr/local/bin/opentun-edge
+RUN setcap cap_net_bind_service=+ep /usr/local/bin/opentun-edge
 USER opentun
-EXPOSE 4433/tcp 4433/udp
+EXPOSE 80/tcp 443/tcp 7844/tcp 7844/udp 17842/tcp
 ENTRYPOINT ["/usr/local/bin/opentun-edge"]
-CMD ["--listen", "0.0.0.0:4433"]
+CMD ["--eyeball-http-listen", "0.0.0.0:80", "--eyeball-listen", "0.0.0.0:443", "--listen", "0.0.0.0:7844", "--admin-listen", "0.0.0.0:17842"]

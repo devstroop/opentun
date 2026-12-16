@@ -13,4 +13,4 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/opentun-origin /usr/local/bin/opentun-origin
 USER opentun
 ENTRYPOINT ["/usr/local/bin/opentun-origin"]
-CMD ["--edge", "edge:4433", "--dev-mode"]
+CMD ["--edge", "edge:7844", "--dev-mode"]

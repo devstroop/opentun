@@ -6,8 +6,8 @@ opentun ships Dockerfiles per binary under `docker/` and a `docker-compose.yml`.
 
 | Dockerfile | Binary | Exposed ports |
 |---|---|---|
-| `docker/Dockerfile.control` | `opentun-control` | 20242/tcp |
-| `docker/Dockerfile.edge` | `opentun-edge` | 4433/tcp, 4433/udp |
+| `docker/Dockerfile.control` | `opentun-control` | 17840/tcp, 17841/tcp |
+| `docker/Dockerfile.edge` | `opentun-edge` | 80/tcp, 443/tcp, 7844/tcp, 7844/udp, 17842/tcp |
 | `docker/Dockerfile.origin` | `opentun-origin` | — |
 | `docker/Dockerfile.client` | `opentun-client` | — |
 
@@ -21,8 +21,6 @@ docker compose -f docker/docker-compose.yml up --build
 
 The compose file mounts example configs from `examples/*.toml` into `/etc/opentun/*.toml` and starts control, edge, origin, and client.
 Origin and client override `edge_url` to the `edge` service name so they reach the edge container.
-
-Edge admin listens on 20242 in-container and is published as 20243 on the host to avoid clashing with control's 20242.
 
 ## Configuration
 

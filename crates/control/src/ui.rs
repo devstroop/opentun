@@ -275,7 +275,7 @@ mod tests {
             listen_addr: None,
         };
         let ov = render_overview_partial(&st);
-        assert!(ov.contains("opentun-origin --edge 127.0.0.1:4433 --config origin.toml"));
+        assert!(ov.contains("opentun-origin --edge 127.0.0.1:7844 --config origin.toml"));
         assert!(ov.contains("<hx-partial hx-target=\"#edge-state-badge\""));
 
         let st_custom = AdminState {

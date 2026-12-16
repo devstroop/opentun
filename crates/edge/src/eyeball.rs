@@ -138,6 +138,56 @@ async fn handle_request_inner(
 
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+    // Optional Always-Use-HTTPS redirect on the HTTP eyeball listener.
+    if state
+        .always_use_https
+        .load(std::sync::atomic::Ordering::SeqCst)
+        && forwarded_proto == "http"
+        && !path.starts_with("/.well-known/acme-challenge/")
+    {
+        // Build the redirect target from the already-validated, port-stripped
+        // host rather than the raw (untrusted) Host header, to avoid
+        // host-header injection / open-redirect behavior. A well-formed
+        // numeric port from the original Host header is preserved.
+        let safe_host = {
+            let stripped = host.as_str();
+            let mut result = stripped.to_string();
+            // Extract a port from the raw Host header without requiring an
+            // exact (case/whitespace-sensitive) prefix match, so a valid
+            // numeric port is not silently dropped.
+            let raw = host_header.trim();
+            if let Some(prefix) = raw.get(..stripped.len()) {
+                if prefix.eq_ignore_ascii_case(stripped) {
+                    let rest = &raw[stripped.len()..];
+                if let Some(port) = rest.strip_prefix(':') {
+                    if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                        result = format!("{}:{}", stripped, port);
+                    }
+                }
+            }
+        }
+        result
+    };
+        let location = if query.is_empty() {
+            format!("https://{}{}", safe_host, req.uri().path())
+        } else {
+            format!("https://{}{}?{}", safe_host, req.uri().path(), query)
+        };
+        let mut resp = Response::new(
+            http_body_util::Full::new(bytes::Bytes::from(""))
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        *resp.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        if let Ok(v) = hyper::header::HeaderValue::from_str(&location) {
+            resp.headers_mut().insert(hyper::header::LOCATION, v);
+        }
+        // Preserve forwarded proto hint for downstream consumers.
+        if let Ok(v) = hyper::header::HeaderValue::from_str("https") {
+            resp.headers_mut().insert("X-Forwarded-Proto", v);
+        }
+        return Ok(resp);
+    }
     if path == "/cdn-cgi/trace" {
         let pop = state.mesh.local_id();
         let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");

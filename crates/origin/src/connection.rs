@@ -795,12 +795,12 @@ pub async fn resolve_edge_addr(s: &str) -> anyhow::Result<std::net::SocketAddr> 
         return Ok(addr);
     }
     if let Ok(ip) = host_port.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 4433));
+        return Ok(SocketAddr::new(ip, 7844));
     }
     let lookup_target = if has_explicit_port(host_port) {
         host_port.to_string()
     } else {
-        format!("{host_port}:4433")
+        format!("{host_port}:7844")
     };
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&lookup_target).await?.collect();
     // Prefer IPv4 addresses for broader reachability.
@@ -1488,15 +1488,15 @@ mod connection_validation_tests {
         let ip = resolve_edge_addr("127.0.0.1:4433").await.unwrap();
         assert_eq!(ip, "127.0.0.1:4433".parse::<SocketAddr>().unwrap());
         let bare_v4 = resolve_edge_addr("127.0.0.1").await.unwrap();
-        assert_eq!(bare_v4, "127.0.0.1:4433".parse::<SocketAddr>().unwrap());
+        assert_eq!(bare_v4, "127.0.0.1:7844".parse::<SocketAddr>().unwrap());
         let bare_v6 = resolve_edge_addr("::1").await.unwrap();
-        assert_eq!(bare_v6, "[::1]:4433".parse::<SocketAddr>().unwrap());
+        assert_eq!(bare_v6, "[::1]:7844".parse::<SocketAddr>().unwrap());
         let bracket_v6 = resolve_edge_addr("[::1]").await.unwrap();
-        assert_eq!(bracket_v6, "[::1]:4433".parse::<SocketAddr>().unwrap());
+        assert_eq!(bracket_v6, "[::1]:7844".parse::<SocketAddr>().unwrap());
         let host = resolve_edge_addr("localhost:4433").await.unwrap();
         assert_eq!(host.port(), 4433);
         let bare = resolve_edge_addr("localhost").await.unwrap();
-        assert_eq!(bare.port(), 4433);
+        assert_eq!(bare.port(), 7844);
         let quic = resolve_edge_addr("quic://localhost:4433").await.unwrap();
         assert_eq!(quic.port(), 4433);
         // Existing explicit port must not get ":4433" appended on failure.

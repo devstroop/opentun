@@ -1,6 +1,6 @@
 # Minimal client configuration
-edge_url = "127.0.0.1:4433"      # edge address
+edge_url = "127.0.0.1:7844"      # edge address
 service_token = "secret"          # service token
-local_listen = "127.0.0.1:8080"  # local listen for bridged TCP
+local_listen = "127.0.0.1:18080"  # local listen for bridged TCP
 target = "default"                # target label
 dev_mode = true                   # disable auth (loopback only)

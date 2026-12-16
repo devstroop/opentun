@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 #[derive(Parser, Debug)]
 pub struct Args {
-    #[arg(short, long, default_value = "127.0.0.1:4433")]
+    #[arg(short, long, default_value = "127.0.0.1:7844")]
     edge: String,
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -998,7 +998,7 @@ fn resolve_addr(rest: &str) -> anyhow::Result<std::net::SocketAddr> {
             return Ok(a);
         }
     }
-    let with_port = format!("{}:4433", rest);
+    let with_port = format!("{}:7844", rest);
     if let Ok(it) = with_port.to_socket_addrs() {
         let mut addrs: Vec<std::net::SocketAddr> = it.collect();
         addrs.sort_by_key(|a| a.is_ipv6());
@@ -1555,7 +1555,7 @@ mod edge_server_name_tests {
         ])
         .unwrap();
         let s1 = super::prepare_client_access_config(&ok_url).await.unwrap();
-        assert_eq!(s1.addr.port(), 4433);
+        assert_eq!(s1.addr.port(), 7844);
         assert!(s1.addr.ip().is_loopback());
         assert_eq!(s1.server_name, "localhost");
         assert!(s1.service_token.is_empty());

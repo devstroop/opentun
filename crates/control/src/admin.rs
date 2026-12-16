@@ -667,7 +667,7 @@ impl AdminState {
         resolve_configured_addr(
             self.edge_addr.as_deref(),
             "OPENTUN_EDGE_ADDR",
-            "127.0.0.1:4433",
+            "127.0.0.1:7844",
         )
     }
 
@@ -675,7 +675,7 @@ impl AdminState {
         resolve_configured_addr(
             self.listen_addr.as_deref(),
             "OPENTUN_ADMIN_PUBLIC_ADDR",
-            "127.0.0.1:20242",
+            "127.0.0.1:17840",
         )
     }
 }
@@ -2883,7 +2883,7 @@ mod tests {
             edge_addr: Some("  ".into()),
             listen_addr: Some("10.0.0.10:20242".into()),
         });
-        assert_eq!(state.resolved_edge_addr(), "127.0.0.1:4433");
+        assert_eq!(state.resolved_edge_addr(), "127.0.0.1:7844");
         assert_eq!(
             advertised_bind_addr("0.0.0.0:20242".parse().unwrap()),
             "127.0.0.1:20242"

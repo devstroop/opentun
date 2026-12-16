@@ -5,8 +5,9 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.control
     ports:
-      - "20242:20242/tcp"
-    command: ["--admin-listen", "0.0.0.0:20242"]
+      - "17840:17840/tcp"
+      - "17841:17841/tcp"
+    command: ["--admin-listen", "0.0.0.0:17840", "--sync-listen", "0.0.0.0:17841"]
 
   edge:
     build:
@@ -17,13 +18,14 @@ services:
         condition: service_started
         required: false
     ports:
-      - "4433:4433/tcp"
-      - "4433:4433/udp"
-      # Edge admin listens on 20242 in-container; published as 20243 on the host to avoid clashing with control.
-      - "20243:20242/tcp"
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "7844:7844/tcp"
+      - "7844:7844/udp"
+      - "17842:17842/tcp"
     volumes:
       - ../examples/edge.toml:/etc/opentun/edge.toml:ro
-    command: ["--config", "/etc/opentun/edge.toml", "--admin-listen", "0.0.0.0:20242"]
+    command: ["--config", "/etc/opentun/edge.toml", "--eyeball-http-listen", "0.0.0.0:80", "--eyeball-listen", "0.0.0.0:443", "--listen", "0.0.0.0:7844", "--admin-listen", "0.0.0.0:17842"]
 
   origin:
     build:
@@ -32,7 +34,7 @@ services:
     depends_on: [edge]
     volumes:
       - ../examples/origin.toml:/etc/opentun/origin.toml:ro
-    command: ["--config", "/etc/opentun/origin.toml", "--edge", "edge:4433"]
+    command: ["--config", "/etc/opentun/origin.toml", "--edge", "edge:7844"]
 
   client:
     build:
@@ -40,8 +42,8 @@ services:
       dockerfile: docker/Dockerfile.client
     depends_on: [edge]
     ports:
-      - "8080:8080/tcp"
+      - "18080:18080/tcp"
+      - "20242:20242/tcp"
     volumes:
       - ../examples/client.toml:/etc/opentun/client.toml:ro
-    command: ["--config", "/etc/opentun/client.toml", "--edge", "edge:4433"]
-
+    command: ["--config", "/etc/opentun/client.toml", "--edge", "edge:7844"]

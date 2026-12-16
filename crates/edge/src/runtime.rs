@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 #[derive(Parser, Debug)]
 pub struct Args {
-    #[arg(short, long, default_value = "127.0.0.1:4433")]
+    #[arg(short, long, default_value = "127.0.0.1:7844")]
     listen: String,
     #[arg(long, aliases = ["eyeball-https-listen", "https-listen"])]
     eyeball_listen: Option<String>,

@@ -21,14 +21,18 @@ spec:
           image: opentun-edge:v0.1.1
           imagePullPolicy: IfNotPresent
           args:
+            - "--eyeball-http-listen"
+            - "0.0.0.0:80"
+            - "--eyeball-listen"
+            - "0.0.0.0:443"
             - "--listen"
-            - "0.0.0.0:4433"
+            - "0.0.0.0:7844"
             - "--admin-listen"
-            - "0.0.0.0:20242"
+            - "0.0.0.0:17842"
             - "--config"
             - "/etc/opentun/edge.toml"
             - "--control-sync-endpoint"
-            - "opentun-control:20243"
+            - "opentun-control:17841"
             - "--admin-token"
             - "$(OPENTUN_ADMIN_TOKEN)"
             - "--control-sync-ca"
@@ -56,11 +60,15 @@ spec:
                   name: opentun-secrets
                   key: sync-signing-key
           ports:
-            - containerPort: 4433
+            - containerPort: 80
               protocol: TCP
-            - containerPort: 4433
+            - containerPort: 443
+              protocol: TCP
+            - containerPort: 7844
+              protocol: TCP
+            - containerPort: 7844
               protocol: UDP
-            - containerPort: 20242
+            - containerPort: 17842
               protocol: TCP
           resources:
             requests:
@@ -72,7 +80,7 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 20242
+              port: 17842
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 3
@@ -80,7 +88,7 @@ spec:
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 20242
+              port: 17842
             initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 3
@@ -90,6 +98,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
           volumeMounts:
             - name: config
               mountPath: /etc/opentun
@@ -138,9 +147,9 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - "--admin-listen"
-            - "0.0.0.0:20242"
+            - "0.0.0.0:17840"
             - "--sync-listen"
-            - "0.0.0.0:20243"
+            - "0.0.0.0:17841"
             - "--admin-token"
             - "$(OPENTUN_ADMIN_TOKEN)"
             - "--sync-cert"
@@ -168,9 +177,9 @@ spec:
                   name: opentun-secrets
                   key: tunnel-secret
           ports:
-            - containerPort: 20242
+            - containerPort: 17840
               protocol: TCP
-            - containerPort: 20243
+            - containerPort: 17841
               protocol: TCP
           resources:
             requests:
@@ -182,7 +191,7 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 20242
+              port: 17840
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 3
@@ -190,7 +199,7 @@ spec:
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 20242
+              port: 17840
             initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 3
@@ -215,7 +224,7 @@ spec:
             - "--poll-seconds"
             - "30"
             - "--edge-admin-url"
-            - "http://127.0.0.1:20242"
+            - "http://opentun-edge:17842"
             - "--edge-admin-token"
             - "$(OPENTUN_ADMIN_TOKEN)"
           env:
@@ -272,8 +281,39 @@ spec:
     app: opentun-control
   ports:
     - name: admin
-      port: 20242
-      targetPort: 20242
+      port: 17840
+      targetPort: 17840
     - name: sync
-      port: 20243
-      targetPort: 20243
+      port: 17841
+      targetPort: 17841
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opentun-edge
+  namespace: opentun
+spec:
+  selector:
+    app: opentun-edge
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+    - name: https
+      port: 443
+      targetPort: 443
+      protocol: TCP
+    - name: tunnel-tcp
+      port: 7844
+      targetPort: 7844
+      protocol: TCP
+    - name: tunnel-udp
+      port: 7844
+      targetPort: 7844
+      protocol: UDP
+    - name: admin
+      port: 17842
+      targetPort: 17842
+      protocol: TCP

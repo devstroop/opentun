@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 #[derive(Parser, Debug)]
 struct Args {
     // Admin plane
-    #[arg(long, default_value = "127.0.0.1:20242", aliases = ["admin-address", "admin-addr", "admin", "metrics", "admin-listen-address", "admin_listen_address"])]
+    #[arg(long, default_value = "127.0.0.1:17840", aliases = ["admin-address", "admin-addr", "admin", "metrics", "admin-listen-address", "admin_listen_address"])]
     admin_listen: String,
     #[arg(long, default_value = "", aliases = ["admin-token", "token", "admin_password", "password"])]
     admin_token: String,

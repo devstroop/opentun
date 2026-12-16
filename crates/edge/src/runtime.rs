@@ -292,7 +292,11 @@ pub async fn run_with_shutdown(
     };
     let shutdown_health = shutdown.clone();
     let health_handle = tokio::spawn(async move {
-        let app = health::router_with_token(Some(health_state), health_token);
+        let app = health::router_with_token_and_loopback(
+            Some(health_state),
+            health_token,
+            admin_addr.ip().is_loopback(),
+        );
         match tokio::net::TcpListener::bind(admin_addr).await {
             Ok(listener) => {
                 if let Err(e) = axum::serve(listener, app)

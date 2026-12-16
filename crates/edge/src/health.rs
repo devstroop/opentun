@@ -15,6 +15,14 @@ pub fn router(state: Option<Arc<EdgeState>>) -> Router {
 }
 
 pub fn router_with_token(state: Option<Arc<EdgeState>>, admin_token: Option<String>) -> Router {
+    router_with_token_and_loopback(state, admin_token, false)
+}
+
+pub fn router_with_token_and_loopback(
+    state: Option<Arc<EdgeState>>,
+    admin_token: Option<String>,
+    allow_unauth_loopback: bool,
+) -> Router {
     let st = state.clone();
     let st_status = state.clone();
     let tok = admin_token.filter(|t| !t.trim().is_empty());
@@ -24,7 +32,7 @@ pub fn router_with_token(state: Option<Arc<EdgeState>>, admin_token: Option<Stri
         move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
             let st = st.clone();
             let tok = tok.clone();
-            async move { handle_hostname_mappings(st, tok, headers, body).await }
+            async move { handle_hostname_mappings(st, tok, allow_unauth_loopback, headers, body).await }
         }
     };
     Router::new()
@@ -76,6 +84,7 @@ pub fn router_with_token(state: Option<Arc<EdgeState>>, admin_token: Option<Stri
 async fn handle_hostname_mappings(
     state: Option<Arc<EdgeState>>,
     admin_token: Option<String>,
+    allow_unauth_loopback: bool,
     headers: HeaderMap,
     body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
@@ -94,6 +103,8 @@ async fn handle_hostname_mappings(
         if !ok {
             return StatusCode::UNAUTHORIZED.into_response();
         }
+    } else if !allow_unauth_loopback {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(es) = state else {
         return Json(json!({"ok": true, "applied": 0})).into_response();
@@ -122,12 +133,15 @@ async fn handle_hostname_mappings(
         }
         match tid {
             Some(id) => {
-                if opentun_proto::validation::validate_hostname(&norm).is_ok() {
+                if norm != "*" && opentun_proto::validation::validate_hostname(&norm).is_ok() {
                     es.hostname_to_tunnel.insert(norm, *id);
                     applied += 1;
                 }
             }
-            None => clear_host(&norm),
+            None => {
+                clear_host(&norm);
+                applied += 1;
+            }
         }
     }
     for host in &updates.removals {
@@ -315,5 +329,42 @@ mod tests {
             .unwrap();
         assert_eq!(ok_del.status(), StatusCode::OK);
         assert!(state.hostname_to_tunnel.get("app.example.com").is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_hostname_mappings_denies_unauthenticated_non_loopback_when_no_token() {
+        let state = Arc::new(EdgeState::new());
+        let client = reqwest::Client::new();
+        let tid_hex = "0102030405060708090a0b0c0d0e0f10";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_token_and_loopback(Some(state.clone()), None, false);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let denied = client
+            .post(format!("http://{addr}/admin/hostname-mappings"))
+            .json(&serde_json::json!({ "host": "app.example.com", "tunnel_id": tid_hex }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(state.hostname_to_tunnel.is_empty());
+
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let app2 = router_with_token_and_loopback(Some(state.clone()), None, true);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+        let allowed = client
+            .post(format!("http://{addr2}/admin/hostname-mappings"))
+            .json(&serde_json::json!({ "host": "app.example.com", "tunnel_id": tid_hex }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert!(state.hostname_to_tunnel.contains_key("app.example.com"));
     }
 }

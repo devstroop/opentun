@@ -429,6 +429,8 @@ pub struct TenantQuota {
     pub max_connections: Option<usize>,
     #[serde(default, alias = "max_tunnels", alias = "max-tunnels")]
     pub max_tunnels: Option<usize>,
+    #[serde(default, alias = "max_public_ports", alias = "max-public-ports")]
+    pub max_public_ports: Option<usize>,
     #[serde(
         default,
         alias = "requests_per_minute",
@@ -768,6 +770,30 @@ pub struct EdgeConfig {
     #[serde(default, alias = "tls_passthrough_hosts")]
     pub tls_passthrough_hosts: Vec<String>,
 
+    // Dynamic public port pool for no-hostname/raw-TCP tunnels.
+    #[serde(
+        default,
+        alias = "public-port-range",
+        alias = "public_port_range",
+        alias = "public_port_pool",
+        alias = "public-port-pool"
+    )]
+    pub public_port_range: Option<String>,
+    #[serde(default, alias = "max_public_ports", alias = "max-public-ports")]
+    pub max_public_ports: Option<usize>,
+    #[serde(
+        default,
+        alias = "max_public_ports_per_tenant",
+        alias = "max-public-ports-per-tenant"
+    )]
+    pub max_public_ports_per_tenant: Option<usize>,
+    #[serde(
+        default,
+        alias = "default_public_port_quota",
+        alias = "default-public-port-quota"
+    )]
+    pub default_public_port_quota: Option<usize>,
+
     // Multi-PoP mesh / anycast gossip.
     #[serde(
         default,
@@ -1068,6 +1094,32 @@ impl EdgeConfig {
     /// Alias for [`EdgeConfig::stream_limit`].
     pub fn max_streams_limit(&self) -> usize {
         self.stream_limit()
+    }
+
+    /// Parse the configured dynamic public port range (if any) into inclusive
+    /// (start, end) bounds. Returns `None` when unset/empty.
+    pub fn public_port_range_bounds(&self) -> Option<(u16, u16)> {
+        parse_public_port_range(self.public_port_range.as_deref())
+    }
+
+    /// Alias for [`EdgeConfig::public_port_range_bounds`].
+    pub fn public_port_range(&self) -> Option<(u16, u16)> {
+        self.public_port_range_bounds()
+    }
+
+    /// Alias for [`EdgeConfig::public_port_range_bounds`].
+    pub fn public_port_pool(&self) -> Option<(u16, u16)> {
+        self.public_port_range_bounds()
+    }
+
+    /// Validate the configured dynamic public port range.
+    pub fn validate_public_port_range(&self) -> Result<(), String> {
+        validate_public_port_range(self.public_port_range.as_deref())
+    }
+
+    /// Whether dynamic public port provisioning is enabled.
+    pub fn public_ports_enabled(&self) -> bool {
+        self.public_port_range_bounds().is_some()
     }
 }
 
@@ -1451,4 +1503,64 @@ mod tests_target_acl {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Parse a `"<start>-<end>"` public port range string.
+#[allow(clippy::items_after_test_module)]
+pub fn parse_public_port_range(s: Option<&str>) -> Option<(u16, u16)> {
+    let s = s?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("enabled")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("default")
+    {
+        return Some((22000, 22999));
+    }
+    let (a, b) = s.split_once('-')?;
+    let start: u16 = a.trim().parse().ok()?;
+    let end: u16 = b.trim().parse().ok()?;
+    if start == 0 || start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Validate a public port range string, returning an error message on failure.
+#[allow(clippy::items_after_test_module)]
+pub fn validate_public_port_range(s: Option<&str>) -> Result<(), String> {
+    let s = match s {
+        None => return Ok(()),
+        Some(s) => s.trim(),
+    };
+    if s.is_empty() {
+        return Ok(());
+    }
+    if s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("enabled")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("default")
+    {
+        return Ok(());
+    }
+    let (a, b) = s
+        .split_once('-')
+        .ok_or_else(|| "expected <start>-<end>".to_string())?;
+    let start: u16 = a
+        .trim()
+        .parse()
+        .map_err(|_| "invalid start port".to_string())?;
+    let end: u16 = b
+        .trim()
+        .parse()
+        .map_err(|_| "invalid end port".to_string())?;
+    if start == 0 {
+        return Err("start port must be > 0".to_string());
+    }
+    if start > end {
+        return Err("start port must be <= end port".to_string());
+    }
+    Ok(())
 }

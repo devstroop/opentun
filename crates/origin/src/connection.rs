@@ -303,8 +303,21 @@ impl OriginConnection {
                 n.notify_waiters();
             }
         }
-        tracing::info!(conn_index = self.conn_index, "registered with edge");
+        if let Some(port) = resp.assigned_port {
+            let host = opentun_core::extract_edge_host(&self.edge_addr);
+            let endpoint = opentun_core::format_host_port(&host, port)
+                .unwrap_or_else(|| format!("unknown:{port}"));
+            tracing::info!(
+                conn_index = self.conn_index,
+                assigned_port = port,
+                public_endpoint = %endpoint,
+                "registered with edge"
+            );
+        } else {
+            tracing::info!(conn_index = self.conn_index, "registered with edge");
+        }
         if let Some(t) = tracker {
+            t.set_assigned_endpoint(&self.edge_addr, resp.assigned_port);
             t.set_state(self.conn_index, crate::supervisor::ConnState::Connected);
         }
         if let Some(ing) = &self.ingress {

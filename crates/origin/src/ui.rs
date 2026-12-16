@@ -41,6 +41,7 @@ struct OriginHealthPartialTemplate {
     conns: Vec<ConnRowView>,
     ready_cls: &'static str,
     ready_txt: &'static str,
+    public_endpoint: String,
 }
 
 fn html_or_500_response(res: Result<String, askama::Error>, template_name: &str) -> Response {
@@ -164,6 +165,12 @@ pub fn try_render_origin_health_partial(state: &ManagementState) -> Result<Strin
         })
         .collect();
 
+    let public_endpoint = state
+        .conn_tracker
+        .as_ref()
+        .and_then(|t| t.public_endpoint())
+        .unwrap_or_default();
+
     OriginHealthPartialTemplate {
         connector_id: state.connector_id.to_string(),
         hostname: state.hostname.clone(),
@@ -177,6 +184,7 @@ pub fn try_render_origin_health_partial(state: &ManagementState) -> Result<Strin
         conns,
         ready_cls,
         ready_txt,
+        public_endpoint,
     }
     .render()
 }
@@ -283,6 +291,7 @@ mod tests {
         let tracker = crate::supervisor::ConnTracker::new();
         tracker.set_state(0, ConnState::Connected);
         tracker.set_state(1, ConnState::Draining);
+        tracker.set_assigned_endpoint("quic://edge.example.com:7844", Some(22042));
 
         let rule = IngressRule::new("app.internal", "", "http://127.0.0.1:8080");
         let ing = Arc::new(arc_swap::ArcSwap::from_pointee(IngressTable {
@@ -310,6 +319,7 @@ mod tests {
 
         let partial = render_origin_health_partial(&st);
         assert!(partial.contains("192.0.2.10"));
+        assert!(partial.contains("edge.example.com:22042"));
         assert!(partial.contains("Draining"));
         assert!(partial.contains("Connected"));
         assert!(partial.contains("ANY"));

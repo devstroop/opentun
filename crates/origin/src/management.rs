@@ -295,10 +295,17 @@ async fn origin_health(
     } else {
         json!({})
     };
+    let assigned_port = state.conn_tracker.as_ref().and_then(|t| t.assigned_port());
+    let public_endpoint = state
+        .conn_tracker
+        .as_ref()
+        .and_then(|t| t.public_endpoint());
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "connector_id": state.connector_id.to_string(),
+        "assigned_port": assigned_port,
+        "public_endpoint": public_endpoint,
         "ingress": ingress_rules,
         "conn_tracker": conn_tracker,
         "reload_status": reload_status,
@@ -722,12 +729,19 @@ async fn ready_handler(
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    let assigned_port = state.conn_tracker.as_ref().and_then(|t| t.assigned_port());
+    let public_endpoint = state
+        .conn_tracker
+        .as_ref()
+        .and_then(|t| t.public_endpoint());
     (
         status,
         Json(json!({
             "ready": ready,
             "status": if ready { "ok" } else { "draining" },
             "draining": draining,
+            "assigned_port": assigned_port,
+            "public_endpoint": public_endpoint,
         })),
     )
         .into_response()
@@ -796,11 +810,18 @@ pub fn build_diagnostic_bundle(state: &ManagementState) -> serde_json::Value {
         Vec::new()
     };
     let logs: Vec<serde_json::Value> = Vec::new();
+    let assigned_port = state.conn_tracker.as_ref().and_then(|t| t.assigned_port());
+    let public_endpoint = state
+        .conn_tracker
+        .as_ref()
+        .and_then(|t| t.public_endpoint());
     let mut bundle = serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "connector_id": state.connector_id.to_string(),
         "hostname": state.hostname.clone(),
+        "assigned_port": assigned_port,
+        "public_endpoint": public_endpoint,
         "config": config_value.clone().unwrap_or(serde_json::Value::Null),
         "active_config": config_value.clone().unwrap_or(serde_json::Value::Null),
         "conn_tracker": conn_tracker.clone(),

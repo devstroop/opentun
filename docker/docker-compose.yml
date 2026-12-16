@@ -21,6 +21,10 @@ services:
       - "4433:4433/udp"
       # Edge admin listens on 20242 in-container; published as 20243 on the host to avoid clashing with control.
       - "20243:20242/tcp"
+    # Dynamic public ports (opt-in --public-port-range) are disabled by default.
+    # To enable, either use network_mode: host on the edge service, or publish a
+    # bounded slice such as:
+    #   - "22000-22099:22000-22099/tcp"
     volumes:
       - ../examples/edge.toml:/etc/opentun/edge.toml:ro
     command: ["--config", "/etc/opentun/edge.toml", "--admin-listen", "0.0.0.0:20242"]

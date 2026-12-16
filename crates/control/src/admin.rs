@@ -1564,7 +1564,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
         if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(host) = item.as_str() {
-                    let host = host.trim();
+                    let host = host.trim().to_ascii_lowercase();
                     if !host.is_empty() {
                         removals.push(host.to_string());
                     }
@@ -1574,7 +1574,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                         .or(obj.get("hostname"))
                         .and_then(|v| v.as_str())
                     {
-                        let host = host.trim();
+                        let host = host.trim().to_ascii_lowercase();
                         if !host.is_empty() {
                             removals.push(host.to_string());
                         }
@@ -1622,7 +1622,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                         .or(obj.get("domain"))
                         .and_then(|v| v.as_str());
                     if let Some(host) = host {
-                        let host = host.trim();
+                        let host = host.trim().to_ascii_lowercase();
                         if !host.is_empty() {
                             let tid_val = obj
                                 .get("tunnel_id")
@@ -1649,7 +1649,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
     ] {
         if let Some(obj) = body.get(key).and_then(|v| v.as_object()) {
             for (host, v) in obj {
-                let host = host.trim();
+                let host = host.trim().to_ascii_lowercase();
                 if !host.is_empty() {
                     if let Some(parsed) = parse_upsert_tid(Some(v)) {
                         upserts.push((host.to_string(), parsed));
@@ -1660,7 +1660,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
     }
 
     if let Some(host) = body.get("host").and_then(|v| v.as_str()) {
-        let host = host.trim();
+        let host = host.trim().to_ascii_lowercase();
         if !host.is_empty() {
             let tid_val = body
                 .get("tunnel_id")

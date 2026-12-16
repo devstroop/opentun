@@ -2203,6 +2203,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn always_use_https_http_request_redirects_with_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = Arc::new(EdgeState::new());
+        state
+            .always_use_https
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .eyeball_https_port
+            .store(8443, std::sync::atomic::Ordering::SeqCst);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(serve_eyeball_stream(server, state, "http"));
+        client
+            .write_all(
+                b"GET /hello?k=v HTTP/1.1\r\nHost: app.example:8080\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 301"));
+        assert!(resp.contains("https://app.example:8443/hello?k=v"));
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
     async fn dynamic_public_port_binds_and_serves_raw_tcp_and_releases_on_close() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2349,6 +2376,22 @@ mod tests {
         let mut echo = [0u8; 8];
         client.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"ping-tcp");
+
+        // Second connection on the same dynamic public port using plain HTTP
+        // exercises the HTTP eyeball dispatch branch (`serve_eyeball_stream_for_tunnel`).
+        let mut http_client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect dynamic public port for http");
+        http_client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = vec![0u8; 64];
+        let n = tokio::io::AsyncReadExt::read(&mut http_client, &mut resp_buf)
+            .await
+            .unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_head.starts_with("HTTP/1."));
 
         assert!(state.release_tunnel_conn_if_unreferenced(tid, 1));
         tokio::task::yield_now().await;

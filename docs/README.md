@@ -31,8 +31,13 @@ tutorials, how-to guides, reference, and explanation.
 ## Explanation (understanding-oriented)
 
 - [Architecture book](explanation/architecture.md)
+  - [01 — Overview & transports](explanation/architecture/01-overview-and-transports.md)
+  - [02 — Control plane & HA](explanation/architecture/02-control-plane-and-ha.md)
+  - [03 — Data plane & L7 ingress](explanation/architecture/03-data-plane-and-ingress.md)
+  - [04 — L3 mesh, split-DNS & quick tunnels](explanation/architecture/04-l3-mesh-and-split-dns.md)
+  - [05 — Multi-PoP mesh & Kubernetes](explanation/architecture/05-multipop-and-k8s.md)
+  - [06 — Security, resilience & observability](explanation/architecture/06-security-resilience-observability.md)
 - [Security model](explanation/security-model.md)
-- [Ecosystem comparison](explanation/architecture/07-ecosystem-comparison.md)
 
 ## Contributing
 

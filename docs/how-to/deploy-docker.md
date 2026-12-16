@@ -31,7 +31,7 @@ Pass a config file via volume mount and `--config`, or override with CLI flags i
 When an Origin Connector has no configured hostname (or exposes raw TCP), the
 edge can allocate a dedicated public TCP port from a bounded pool. Enable with:
 
-```
+```text
 --public-port-range 22000-22999
 ```
 

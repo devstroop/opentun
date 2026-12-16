@@ -2994,4 +2994,100 @@ mod tests {
         }
         out
     }
+
+    #[tokio::test]
+    async fn dns_provider_aliases_hook_and_config_debug_coverage() {
+        let err = DnsError("boom".into());
+        assert_eq!(err.to_string(), "dns error: boom");
+
+        let mock = MockDnsProvider::new();
+        mock.set_propagated(true);
+        mock.create_txt("ex.com", "_acme.ex.com", "v1")
+            .await
+            .unwrap();
+        mock.create_record("ex.com", "_acme.ex.com", "v2")
+            .await
+            .unwrap();
+        mock.upsert_txt("ex.com", "_acme.ex.com", "v3")
+            .await
+            .unwrap();
+        mock.set_txt("ex.com", "_acme.ex.com", "v4").await.unwrap();
+        mock.set_record("ex.com", "_acme.ex.com", "v5")
+            .await
+            .unwrap();
+        assert_eq!(mock.create_count(), 5);
+        assert!(mock
+            .verify_txt("ex.com", "_acme.ex.com", "v1")
+            .await
+            .unwrap());
+        assert!(mock
+            .is_propagated("ex.com", "_acme.ex.com", "v1")
+            .await
+            .unwrap());
+
+        mock.delete_txt("ex.com", "_acme.ex.com", "v1")
+            .await
+            .unwrap();
+        mock.delete_record("ex.com", "_acme.ex.com", "v2")
+            .await
+            .unwrap();
+        mock.remove_txt("ex.com", "_acme.ex.com", "v3")
+            .await
+            .unwrap();
+        mock.remove_record("ex.com", "_acme.ex.com", "v4")
+            .await
+            .unwrap();
+        mock.cleanup_txt("ex.com", "_acme.ex.com", "v5")
+            .await
+            .unwrap();
+        assert_eq!(mock.delete_count(), 5);
+        assert!(mock.records().is_empty());
+
+        let arc_p: Arc<dyn DnsProvider> = Arc::new(MockDnsProvider::new());
+        arc_p
+            .create_txt_record("ex.com", "_acme.ex.com", "va")
+            .await
+            .unwrap();
+        assert!(!arc_p
+            .check_propagation("ex.com", "_acme.ex.com", "va")
+            .await
+            .unwrap());
+        arc_p
+            .delete_txt_record("ex.com", "_acme.ex.com", "va")
+            .await
+            .unwrap();
+
+        let hook_ok = HookDnsProvider::new("true");
+        hook_ok
+            .create_txt_record("ex.com", "_acme.ex.com", "vh")
+            .await
+            .unwrap();
+        hook_ok
+            .delete_txt_record("ex.com", "_acme.ex.com", "vh")
+            .await
+            .unwrap();
+        let hook_fail = HookDnsProvider::new("false");
+        assert!(hook_fail
+            .create_txt_record("ex.com", "_acme.ex.com", "vh")
+            .await
+            .is_err());
+
+        let cf = CloudflareDnsProvider::new("tok")
+            .with_zone_id("zone1")
+            .with_base_url("://missing-scheme");
+        assert_eq!(cf.zone_id.as_deref(), Some("zone1"));
+        assert!(cf
+            .create_txt_record("ex.com", "_acme.ex.com", "vc")
+            .await
+            .is_err());
+
+        let cfg = AcmeConfig {
+            cloudflare_api_token: Some("secret".into()),
+            dns01_provider: Some(arc_p),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[redacted]"));
+        assert!(dbg.contains("[redacted-provider]"));
+    }
 }

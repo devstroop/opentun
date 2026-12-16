@@ -158,6 +158,125 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     run_with_shutdown(args, opentun_core::shutdown::signal_token()).await
 }
 
+#[cfg(feature = "acme")]
+fn build_acme_dns_provider_from_config(
+    acme_cfg: &opentun_core::config::AcmeConfig,
+) -> Option<std::sync::Arc<dyn opentun_core::acme::DnsProvider>> {
+    let provider_type = acme_cfg
+        .dns_provider_type
+        .clone()
+        .or_else(|| {
+            acme_cfg
+                .dns01
+                .as_ref()
+                .and_then(|d| d.provider_type.clone())
+        })
+        .or(acme_cfg.dns_provider.clone())
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.provider.clone()))
+        .unwrap_or_default();
+    let token = acme_cfg.cloudflare_api_token.clone().or_else(|| {
+        acme_cfg
+            .dns01
+            .as_ref()
+            .and_then(|d| d.cloudflare_api_token.clone())
+    });
+    let zone = acme_cfg
+        .cloudflare_zone_id
+        .clone()
+        .or_else(|| acme_cfg.dns_zone.clone())
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.zone.clone()))
+        .or_else(|| {
+            acme_cfg
+                .dns01
+                .as_ref()
+                .and_then(|d| d.cloudflare_zone_id.clone())
+        });
+    let webhook_url = acme_cfg
+        .webhook_url
+        .clone()
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.webhook_url.clone()));
+    let webhook_method = acme_cfg.webhook_method.clone().or_else(|| {
+        acme_cfg
+            .dns01
+            .as_ref()
+            .and_then(|d| d.webhook_method.clone())
+    });
+    let hook_command = acme_cfg
+        .hook_command
+        .clone()
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.hook_command.clone()));
+
+    if !provider_type.is_empty() {
+        return match provider_type.to_ascii_lowercase().as_str() {
+            "cloudflare" => {
+                if token.is_none() {
+                    tracing::warn!(
+                        "acme.dns_provider_type='cloudflare' but cloudflare_api_token is missing"
+                    );
+                }
+                token.map(|t| {
+                    let mut p = opentun_core::acme::CloudflareDnsProvider::new(t);
+                    if let Some(z) = zone {
+                        p = p.with_zone_id(z);
+                    }
+                    std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+                })
+            }
+            "webhook" => {
+                if webhook_url.is_none() {
+                    tracing::warn!("acme.dns_provider_type='webhook' but webhook_url is missing");
+                }
+                webhook_url.map(|u| {
+                    let mut p = opentun_core::acme::WebhookDnsProvider::new(u);
+                    if let Some(m) = webhook_method {
+                        p = p.with_method(m);
+                    }
+                    std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+                })
+            }
+            "hook" | "exec" => {
+                if hook_command.is_none() {
+                    tracing::warn!("acme.dns_provider_type='hook' but hook_command is missing");
+                }
+                hook_command.map(|c| {
+                    std::sync::Arc::new(opentun_core::acme::HookDnsProvider::new(c))
+                        as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+                })
+            }
+            "mock" => Some(
+                std::sync::Arc::new(opentun_core::acme::MockDnsProvider::new())
+                    as std::sync::Arc<dyn opentun_core::acme::DnsProvider>,
+            ),
+            other => {
+                tracing::warn!(provider = other, "unknown ACME dns_provider_type");
+                None
+            }
+        };
+    }
+
+    // When `dns_provider_type` is unset, infer a provider: Cloudflare token
+    // only when neither `webhook_url` nor `hook_command` is set; otherwise
+    // `webhook_url` takes precedence over `hook_command`.
+    if let Some(t) = token.filter(|_| webhook_url.is_none() && hook_command.is_none()) {
+        let mut p = opentun_core::acme::CloudflareDnsProvider::new(t);
+        if let Some(z) = zone {
+            p = p.with_zone_id(z);
+        }
+        Some(std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>)
+    } else if let Some(u) = webhook_url {
+        let mut p = opentun_core::acme::WebhookDnsProvider::new(u);
+        if let Some(m) = webhook_method {
+            p = p.with_method(m);
+        }
+        Some(std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>)
+    } else {
+        hook_command.map(|c| {
+            std::sync::Arc::new(opentun_core::acme::HookDnsProvider::new(c))
+                as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+        })
+    }
+}
+
 pub async fn run_with_shutdown(
     args: Args,
     shutdown: opentun_core::CancellationToken,
@@ -462,97 +581,8 @@ pub async fn run_with_shutdown(
             );
 
             // Wire DNS-01 provider from configuration (if any).
-            #[cfg(feature = "acme")]
-            {
-                let provider_type = acme_cfg
-                    .dns_provider_type
-                    .clone()
-                    .or_else(|| {
-                        acme_cfg
-                            .dns01
-                            .as_ref()
-                            .and_then(|d| d.provider_type.clone())
-                    })
-                    .or(acme_cfg.dns_provider.clone())
-                    .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.provider.clone()))
-                    .unwrap_or_default();
-                let token = acme_cfg.cloudflare_api_token.clone().or_else(|| {
-                    acme_cfg
-                        .dns01
-                        .as_ref()
-                        .and_then(|d| d.cloudflare_api_token.clone())
-                });
-                let zone = acme_cfg
-                    .cloudflare_zone_id
-                    .clone()
-                    .or_else(|| acme_cfg.dns_zone.clone())
-                    .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.zone.clone()))
-                    .or_else(|| {
-                        acme_cfg
-                            .dns01
-                            .as_ref()
-                            .and_then(|d| d.cloudflare_zone_id.clone())
-                    });
-                let webhook_url = acme_cfg
-                    .webhook_url
-                    .clone()
-                    .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.webhook_url.clone()));
-                let webhook_method = acme_cfg.webhook_method.clone().or_else(|| {
-                    acme_cfg
-                        .dns01
-                        .as_ref()
-                        .and_then(|d| d.webhook_method.clone())
-                });
-                let hook_command = acme_cfg
-                    .hook_command
-                    .clone()
-                    .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.hook_command.clone()));
-
-                let provider: Option<std::sync::Arc<dyn opentun_core::acme::DnsProvider>> =
-                    if provider_type.eq_ignore_ascii_case("cloudflare")
-                        || (provider_type.is_empty()
-                            && token.is_some()
-                            && webhook_url.is_none()
-                            && hook_command.is_none())
-                    {
-                        token.map(|t| {
-                            let mut p = opentun_core::acme::CloudflareDnsProvider::new(t);
-                            if let Some(z) = zone.clone() {
-                                p = p.with_zone_id(z);
-                            }
-                            std::sync::Arc::new(p)
-                                as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
-                        })
-                    } else if provider_type.eq_ignore_ascii_case("webhook") || webhook_url.is_some()
-                    {
-                        webhook_url.map(|u| {
-                            let mut p = opentun_core::acme::WebhookDnsProvider::new(u);
-                            if let Some(m) = webhook_method {
-                                p = p.with_method(m);
-                            }
-                            std::sync::Arc::new(p)
-                                as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
-                        })
-                    } else if provider_type.eq_ignore_ascii_case("hook")
-                        || provider_type.eq_ignore_ascii_case("exec")
-                        || hook_command.is_some()
-                    {
-                        hook_command.map(|c| {
-                            std::sync::Arc::new(opentun_core::acme::HookDnsProvider::new(c))
-                                as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
-                        })
-                    } else if provider_type.eq_ignore_ascii_case("mock") {
-                        Some(
-                            std::sync::Arc::new(opentun_core::acme::MockDnsProvider::new())
-                                as std::sync::Arc<dyn opentun_core::acme::DnsProvider>,
-                        )
-                    } else {
-                        None
-                    };
-
-                if let Some(p) = provider {
-                    provisioner.set_dns_provider(p);
-                }
+            if let Some(p) = build_acme_dns_provider_from_config(&acme_cfg) {
+                provisioner.set_dns_provider(p);
             }
 
             tokio::spawn(async move {
@@ -2393,5 +2423,51 @@ mod origin_auth_tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv_task).await;
         assert!(!state.connections.contains_key(&tid));
         assert!(!state.fallback_connections.contains_key("acme"));
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn acme_dns_provider_builder_covers_all_variants() {
+        use opentun_core::config::{AcmeConfig, Dns01Config};
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig::default()).is_none());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider_type: Some("mock".into()),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            cloudflare_api_token: Some("tok".into()),
+            cloudflare_zone_id: Some("zone".into()),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns01: Some(Dns01Config {
+                provider_type: Some("webhook".into()),
+                webhook_url: Some("http://127.0.0.1:8080/dns".into()),
+                webhook_method: Some("PUT".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider: Some("exec".into()),
+            hook_command: Some("true".into()),
+            ..Default::default()
+        })
+        .is_some());
+        // Explicit 'mock' must take precedence even if hook_command is also set.
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider_type: Some("mock".into()),
+            hook_command: Some("false".into()),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider_type: Some("webhook".into()),
+            ..Default::default()
+        })
+        .is_none());
     }
 }

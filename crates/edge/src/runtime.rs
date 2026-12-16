@@ -85,6 +85,8 @@ pub struct Args {
     log_sample_rate: Option<f64>,
     #[arg(long)]
     otlp_endpoint: Option<String>,
+    #[arg(long, aliases = ["public-port-range", "public_port_pool", "public-port-pool"], num_args = 0..=1, default_missing_value = "22000-22999")]
+    public_port_range: Option<String>,
 }
 
 struct Registry {
@@ -178,6 +180,18 @@ pub async fn run_with_shutdown(
         .map(|c| c.listen.clone())
         .unwrap_or_else(|| args.listen.clone());
 
+    if let Some(r) = &args.public_port_range {
+        match &mut cfg {
+            Some(c) => c.public_port_range = Some(r.clone()),
+            None => {
+                let c = opentun_core::config::EdgeConfig {
+                    public_port_range: Some(r.clone()),
+                    ..Default::default()
+                };
+                cfg = Some(c);
+            }
+        }
+    }
     let dev_mode = args.dev_mode || cfg.as_ref().map(|c| c.dev_mode).unwrap_or(false);
     if dev_mode {
         tracing::warn!("dev mode enabled: authentication is disabled");
@@ -853,6 +867,7 @@ fn unregister_edge_origin(
         return;
     }
     state.unregister_connection_tenant(tunnel_id);
+    state.release_public_ports_for_tunnel(tunnel_id);
     state.unclaim_hostnames_for_tunnel(tunnel_id);
     state
         .connections
@@ -1094,6 +1109,13 @@ async fn handle_stream(
                 );
             });
 
+            let assigned_port = if state.public_ports_enabled() {
+                state
+                    .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
+                    .ok()
+            } else {
+                None
+            };
             let resp = RegisterConnectionResponse {
                 conn_uuid: [0u8; 16],
                 location: "local".into(),
@@ -1101,6 +1123,7 @@ async fn handle_stream(
                 sync_config: true,
                 capabilities: negotiated_caps,
                 min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                assigned_port,
             };
             let resp_payload = opentun_proto::encode(&resp)?;
             let resp_env = Envelope::new(MessageKind::RegisterConnectionResponse, resp_payload);
@@ -1510,6 +1533,13 @@ async fn handle_transport(
                         v.push(transport.clone());
                     }
                 }
+                let assigned_port = if state.public_ports_enabled() {
+                    state
+                        .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
+                        .ok()
+                } else {
+                    None
+                };
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
                     location: "local".into(),
@@ -1517,6 +1547,7 @@ async fn handle_transport(
                     sync_config: true,
                     capabilities: negotiated_caps,
                     min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                    assigned_port,
                 };
                 let resp_payload = match opentun_proto::encode(&resp) {
                     Ok(b) => b,

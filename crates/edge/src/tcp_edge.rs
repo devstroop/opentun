@@ -282,6 +282,13 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                 let tunnel_id = reg.tunnel_id;
                 let sid = conn.stable_id();
                 use opentun_proto::RegisterConnectionResponse;
+                let assigned_port = if state.public_ports_enabled() {
+                    state
+                        .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
+                        .ok()
+                } else {
+                    None
+                };
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
                     location: "local".into(),
@@ -289,6 +296,7 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                     sync_config: true,
                     capabilities: negotiated_caps,
                     min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                    assigned_port,
                 };
                 let resp_env = Envelope::new(
                     MessageKind::RegisterConnectionResponse,
@@ -307,6 +315,7 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                     .connections
                     .remove_if(&tunnel_id, |_, t| std::sync::Arc::ptr_eq(t, &transport));
                 state.registry.remove(tunnel_id);
+                state.release_public_ports_for_tunnel(tunnel_id);
                 // Only drop capabilities if this connection owned the conns
                 // entry, so a newer connection's caps survive.
                 if removed_conn.is_some() {

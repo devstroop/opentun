@@ -158,6 +158,21 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
 
     let origin_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
     let origin_routes: Arc<Mutex<Vec<OriginRoute>>> = Arc::new(Mutex::new(Vec::new()));
+    let edge_state: Arc<crate::registry::EdgeState> = {
+        let cfg = std::env::var("OPENTUN_EDGE_CONFIG")
+            .or_else(|_| std::env::var("OPENTUN_CONFIG"))
+            .ok()
+            .and_then(|p| {
+                opentun_core::config::load_toml::<opentun_core::config::EdgeConfig>(
+                    std::path::Path::new(&p),
+                )
+                .ok()
+            });
+        Arc::new(match cfg {
+            Some(c) => crate::registry::EdgeState::from_config(&c),
+            None => crate::registry::EdgeState::new(),
+        })
+    };
     let sessions: Arc<Mutex<SessionTable>> = Arc::new(Mutex::new(SessionTable::default()));
     let client_targets: Arc<Mutex<std::collections::HashMap<u64, (IpAddr, u16)>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -185,6 +200,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
             let sessions = sessions_q.clone();
             let client_targets = client_targets_q.clone();
             let client_counter = client_counter_q.clone();
+            let edge_state = edge_state.clone();
             tokio::spawn(handle_quic_conn(
                 conn,
                 origin_slot,
@@ -193,6 +209,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
                 client_targets,
                 client_counter,
                 edge_session_counter_q.clone(),
+                edge_state,
             ));
         }
     });
@@ -247,6 +264,7 @@ async fn handle_quic_conn(
     client_targets: Arc<Mutex<std::collections::HashMap<u64, (IpAddr, u16)>>>,
     client_counter: Arc<AtomicU64>,
     edge_session_counter: Arc<AtomicU64>,
+    state: Arc<crate::registry::EdgeState>,
 ) {
     let mut client_ids: Vec<u64> = Vec::new();
     let mut client_task_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -286,6 +304,13 @@ async fn handle_quic_conn(
                             warn!("origin registration rejected: invalid registration");
                             continue;
                         }
+                        let assigned_port = if state.public_ports_enabled() {
+                            state
+                                .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
+                                .ok()
+                        } else {
+                            None
+                        };
                         let resp = RegisterConnectionResponse {
                             conn_uuid: [0u8; 16],
                             location: "local".into(),
@@ -296,6 +321,7 @@ async fn handle_quic_conn(
                                 opentun_proto::EDGE_CAPABILITIES,
                             ),
                             min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                            assigned_port,
                         };
                         let Ok(payload) = encode(&resp) else {
                             continue;
@@ -334,6 +360,8 @@ async fn handle_quic_conn(
                         let sessions2 = sessions.clone();
                         let conn2 = conn.clone();
                         let conn_id = conn.stable_id();
+                        let tunnel_id_for_release = reg.tunnel_id;
+                        let state_for_release = state.clone();
                         tokio::spawn(async move {
                             origin_recv_loop(conn2.clone(), sessions2.clone()).await;
                             let mut slot = origin_slot2.lock().await;
@@ -347,6 +375,8 @@ async fn handle_quic_conn(
                             // Remove L3 routes for this connection.
                             let mut routes = origin_routes2.lock().await;
                             routes.retain(|(_, _, c)| c.stable_id() != conn_id);
+                            // Release any dynamically allocated public port.
+                            state_for_release.release_public_ports_for_tunnel(tunnel_id_for_release);
                         });
                         info!("origin registered");
                     }

@@ -2319,8 +2319,10 @@ fn parse_local_service_host_port(service: &str) -> Option<(String, u16)> {
         return (!host.is_empty() && port > 0).then(|| (host.to_string(), port));
     }
     if let Some((host, p)) = authority.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return (!host.is_empty() && port > 0).then(|| (host.to_string(), port));
+        if !host.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (!host.is_empty() && port > 0).then(|| (host.to_string(), port));
+            }
         }
     }
     (default_port > 0).then(|| (authority.to_string(), default_port))

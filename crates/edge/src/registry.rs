@@ -1630,16 +1630,15 @@ impl EdgeState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (old_host, old_tid) in synced.iter() {
-            if !desired.contains_key(old_host) {
-                if self
+            if !desired.contains_key(old_host)
+                && self
                     .hostname_to_tunnel
                     .remove_if(old_host, |_, cur| cur == old_tid)
                     .is_some()
-                {
-                    self.hostname_tenants.remove(old_host);
-                    for entry in self.tenant_hostname_to_tunnel.iter() {
-                        entry.value().remove(old_host);
-                    }
+            {
+                self.hostname_tenants.remove(old_host);
+                for entry in self.tenant_hostname_to_tunnel.iter() {
+                    entry.value().remove(old_host);
                 }
             }
         }

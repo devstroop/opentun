@@ -1115,6 +1115,11 @@ mod tests {
     #[tokio::test]
     async fn health_ping_host_details_ingress_and_pprof_endpoints() {
         let state = make_state();
+        state
+            .conn_tracker
+            .as_ref()
+            .unwrap()
+            .set_assigned_endpoint("quic://edge.example.com:7844", Some(22011));
 
         let resp = origin_health(
             Extension(state.clone()),
@@ -1129,6 +1134,8 @@ mod tests {
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["status"], "ok");
         assert!(v["ingress"].is_array());
+        assert_eq!(v["assigned_port"], 22011);
+        assert_eq!(v["public_endpoint"], "edge.example.com:22011");
 
         let resp = ping(
             Extension(state.clone()),

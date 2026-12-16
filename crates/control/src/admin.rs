@@ -2271,20 +2271,7 @@ mod tests {
             },
         );
 
-        let state = Arc::new(AdminState {
-            admin_token: Some("secret-tok".into()),
-            registry: registry.clone(),
-            metrics_handle: None,
-            loopback: true,
-            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
-                1000,
-                std::time::Duration::from_secs(60),
-            )),
-            audit_log: Arc::new(AuditLog::default()),
-            edge_state: None,
-            edge_addr: None,
-            listen_addr: None,
-        });
+        let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2351,20 +2338,7 @@ mod tests {
     #[tokio::test]
     async fn admin_unauthenticated_endpoints_require_token() {
         let registry = Registry::default();
-        let state = Arc::new(AdminState {
-            admin_token: Some("secret-tok".into()),
-            registry: registry.clone(),
-            metrics_handle: None,
-            loopback: true,
-            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
-                1000,
-                std::time::Duration::from_secs(60),
-            )),
-            audit_log: Arc::new(AuditLog::default()),
-            edge_state: None,
-            edge_addr: None,
-            listen_addr: None,
-        });
+        let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = build_admin_router(state.clone());
@@ -2405,20 +2379,7 @@ mod tests {
     #[tokio::test]
     async fn admin_read_endpoints_ok() {
         let registry = Registry::default();
-        let state = Arc::new(AdminState {
-            admin_token: Some("secret-tok".into()),
-            registry: registry.clone(),
-            metrics_handle: None,
-            loopback: true,
-            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
-                1000,
-                std::time::Duration::from_secs(60),
-            )),
-            audit_log: Arc::new(AuditLog::default()),
-            edge_state: None,
-            edge_addr: None,
-            listen_addr: None,
-        });
+        let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = build_admin_router(state.clone());
@@ -2581,6 +2542,44 @@ mod tests {
         fn assigned_port_for_tunnel(&self, _tunnel_id: [u8; 16]) -> Option<u16> {
             Some(22007)
         }
+    }
+
+    fn make_test_state_with_port(registry: &Registry, edge_addr: Option<&str>) -> Arc<AdminState> {
+        let tid_p = [0x55; 16];
+        let tid_p_hex = hex_encode(&tid_p);
+        let mut reg_p = registry.clone();
+        let mock_p = Arc::new(MockUnifiedRegistry {
+            tunnels: std::sync::Mutex::new([tid_p_hex.clone()].into_iter().collect()),
+            drained: std::sync::Mutex::new(HashSet::new()),
+        });
+        reg_p.edge_registry = Some(mock_p);
+        reg_p.register(
+            tid_p,
+            ConnectionInfo {
+                conn_uuid: "c-port".into(),
+                tunnel_id: tid_p_hex,
+                account_tag: "dev".into(),
+                tenant_id: "dev".into(),
+                tenant: "dev".into(),
+                account_id: "dev".into(),
+                account: "dev".into(),
+                remote: "127.0.0.1:9000".into(),
+            },
+        );
+        Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: reg_p,
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: None,
+            edge_addr: edge_addr.map(str::to_string),
+            listen_addr: None,
+        })
     }
 
     #[test]

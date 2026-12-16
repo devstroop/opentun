@@ -1007,13 +1007,13 @@ fn resolve_eyeball_addr(
     Ok(Some(s.parse()?))
 }
 
-fn register_edge_origin(
+fn register_edge_origin_with_key(
     state: &EdgeState,
     reg: &RegisterConnection,
     transport: Arc<dyn TunnelTransport + Send + Sync>,
     quic_conn: Option<&quinn::Connection>,
     negotiated_caps: u64,
-) -> bool {
+) -> Option<usize> {
     let tenant = if reg.auth.account_tag.trim().is_empty() {
         "default".to_string()
     } else {
@@ -1048,9 +1048,22 @@ fn register_edge_origin(
         } else {
             state.conn_capabilities.remove(&reg.tunnel_id);
         }
-        return false;
+        return None;
     }
-    true
+    let conn_key = state.next_tunnel_conn_key();
+    state.register_tunnel_conn(reg.tunnel_id, conn_key);
+    Some(conn_key)
+}
+
+#[cfg(test)]
+fn register_edge_origin(
+    state: &EdgeState,
+    reg: &RegisterConnection,
+    transport: Arc<dyn TunnelTransport + Send + Sync>,
+    quic_conn: Option<&quinn::Connection>,
+    negotiated_caps: u64,
+) -> bool {
+    register_edge_origin_with_key(state, reg, transport, quic_conn, negotiated_caps).is_some()
 }
 
 fn unregister_edge_origin(
@@ -1058,7 +1071,13 @@ fn unregister_edge_origin(
     tunnel_id: [u8; 16],
     transport: &Arc<dyn TunnelTransport + Send + Sync>,
     quic_stable_id: Option<usize>,
+    conn_key: Option<usize>,
 ) {
+    // Release dynamically allocated public port once the final connection key for
+    // this tunnel disconnects (idempotent per connection key).
+    if let Some(conn_key) = conn_key {
+        state.release_tunnel_conn_if_unreferenced(tunnel_id, conn_key);
+    }
     let is_current = state
         .connections
         .get(&tunnel_id)
@@ -1068,7 +1087,6 @@ fn unregister_edge_origin(
         return;
     }
     state.unregister_connection_tenant(tunnel_id);
-    state.release_public_ports_for_tunnel(tunnel_id);
     state.unclaim_hostnames_for_tunnel(tunnel_id);
     state
         .connections
@@ -1248,19 +1266,19 @@ async fn handle_stream(
                 opentun_proto::EDGE_CAPABILITIES,
             );
             let edge_transport = crate::registry::transport_from_conn(conn.clone());
-            if !register_edge_origin(
+            let Some(conn_key) = register_edge_origin_with_key(
                 &state,
                 &reg,
                 edge_transport.clone(),
                 Some(&conn),
                 negotiated_caps,
-            ) {
+            ) else {
                 tracing::warn!(tenant = %reg.auth.account_tag, "origin registration rejected: tenant connection limit");
                 send_registration_error(&mut send, 429, "tenant connection limit reached", true)
                     .await;
                 let _ = send.finish();
                 return Ok(());
-            }
+            };
             tracing::info!(conn_index = reg.conn_index, account = %reg.auth.account_tag, "registered origin");
             let mut keys = vec![reg.auth.account_tag.clone()];
             // Only register a tunnel-id key when the origin provides a unique one;
@@ -1307,16 +1325,16 @@ async fn handle_stream(
                     tid,
                     &transport_for_watch,
                     Some(stable_id_for_watch),
+                    Some(conn_key),
                 );
             });
 
-            let assigned_port = if state.public_ports_enabled() {
-                state
-                    .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
-                    .ok()
-            } else {
-                None
-            };
+            let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+                &state,
+                reg.tunnel_id,
+                &reg.auth.account_tag,
+                conn_key,
+            );
             let resp = RegisterConnectionResponse {
                 conn_uuid: [0u8; 16],
                 location: "local".into(),
@@ -1585,7 +1603,7 @@ async fn send_ack(send: &mut quinn::SendStream, ok: bool, err: Option<&str>) -> 
 /// eyeball traffic; full routing parity for fallback is a follow-up.
 /// RAII guard ensuring fallback registrations are cleaned up even if the
 /// transport task is aborted or panics.
-type FallbackEntries = std::sync::Arc<std::sync::Mutex<Vec<([u8; 16], String)>>>;
+type FallbackEntries = std::sync::Arc<std::sync::Mutex<Vec<([u8; 16], String, usize)>>>;
 
 struct FallbackRegGuard {
     admin_registry: AdminRegistry,
@@ -1600,10 +1618,10 @@ impl Drop for FallbackRegGuard {
     fn drop(&mut self) {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entries = std::mem::take(&mut *g);
-        for (tid, cuuid) in entries {
+        for (tid, cuuid, conn_key) in entries {
             self.admin_registry.unregister_connection(tid, &cuuid);
             self.admin_registry.remove_local_configuration(tid);
-            unregister_edge_origin(&self.state, tid, &self.transport, None);
+            unregister_edge_origin(&self.state, tid, &self.transport, None, Some(conn_key));
         }
         // Remove this transport from every routing key it may have been
         // registered under (including any re-registration path), so no stale
@@ -1687,7 +1705,13 @@ async fn handle_transport(
                     reg.capabilities,
                     opentun_proto::EDGE_CAPABILITIES,
                 );
-                if !register_edge_origin(&state, &reg, transport.clone(), None, negotiated_caps) {
+                let Some(conn_key) = register_edge_origin_with_key(
+                    &state,
+                    &reg,
+                    transport.clone(),
+                    None,
+                    negotiated_caps,
+                ) else {
                     tracing::warn!(tenant = %reg.auth.account_tag, "origin registration rejected: tenant connection limit");
                     send_registration_error(
                         &mut send,
@@ -1698,7 +1722,7 @@ async fn handle_transport(
                     .await;
                     let _ = send.shutdown().await;
                     continue;
-                }
+                };
                 tracing::info!(conn_index = reg.conn_index, account = %reg.auth.account_tag, "registered origin");
 
                 // Admin registry registration (parity with QUIC path).
@@ -1716,10 +1740,11 @@ async fn handle_transport(
                         remote: peer.to_string(),
                     },
                 );
-                entries
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((reg.tunnel_id, conn_uuid_str.clone()));
+                entries.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    reg.tunnel_id,
+                    conn_uuid_str.clone(),
+                    conn_key,
+                ));
 
                 // Make fallback origins routable: register the transport under the
                 // same keys the QUIC `Registry` uses, so eyeball ClientOpen
@@ -1734,13 +1759,12 @@ async fn handle_transport(
                         v.push(transport.clone());
                     }
                 }
-                let assigned_port = if state.public_ports_enabled() {
-                    state
-                        .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
-                        .ok()
-                } else {
-                    None
-                };
+                let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+                    &state,
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    conn_key,
+                );
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
                     location: "local".into(),
@@ -2114,7 +2138,7 @@ mod origin_auth_tests {
         assert!(state.conn_capabilities.get(&t2).is_none());
         assert!(state.registry.find(t2).is_none());
 
-        unregister_edge_origin(&state, t1, &tr1, None);
+        unregister_edge_origin(&state, t1, &tr1, None, None);
         assert!(!state.connections.contains_key(&t1));
         assert!(state.conn_capabilities.get(&t1).is_none());
         assert!(state.registry.find(t1).is_none());

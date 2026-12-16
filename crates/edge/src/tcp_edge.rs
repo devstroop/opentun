@@ -281,14 +281,15 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                 }
                 let tunnel_id = reg.tunnel_id;
                 let sid = conn.stable_id();
+                let conn_key = state.next_tunnel_conn_key();
+                state.register_tunnel_conn(tunnel_id, conn_key);
                 use opentun_proto::RegisterConnectionResponse;
-                let assigned_port = if state.public_ports_enabled() {
-                    state
-                        .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
-                        .ok()
-                } else {
-                    None
-                };
+                let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+                    &state,
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    conn_key,
+                );
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
                     location: "local".into(),
@@ -315,7 +316,7 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                     .connections
                     .remove_if(&tunnel_id, |_, t| std::sync::Arc::ptr_eq(t, &transport));
                 state.registry.remove(tunnel_id);
-                state.release_public_ports_for_tunnel(tunnel_id);
+                state.release_tunnel_conn_if_unreferenced(tunnel_id, conn_key);
                 // Only drop capabilities if this connection owned the conns
                 // entry, so a newer connection's caps survive.
                 if removed_conn.is_some() {

@@ -95,7 +95,11 @@ async fn write_frame(send: &mut quinn::SendStream, env: &Envelope) -> anyhow::Re
     Ok(())
 }
 
-async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>, state: Arc<EdgeState>) {
+async fn handle_origin_conn(
+    conn: quinn::Connection,
+    registry: Arc<EdgeRegistry>,
+    state: Arc<EdgeState>,
+) {
     let (mut send, mut recv) = match conn.accept_bi().await {
         Ok(s) => s,
         Err(e) => {
@@ -149,16 +153,19 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
         return;
     }
     // preserve the full derived tunnel id; do not overwrite bytes with conn_index
+    let conn_key = state.next_tunnel_conn_key();
     let active = ActiveConn::new(uuid, reg.conn_index).with_connection(conn.clone());
     registry.register(active);
+    state.register_tunnel_conn(reg.tunnel_id, conn_key);
     tracing::info!(conn_index = reg.conn_index, "registered origin");
 
     // All origins registered with this edge are remotely managed by it.
-    let assigned_port = if state.public_ports_enabled() {
-        state.allocate_public_port(reg.tunnel_id, &reg.auth.account_tag).ok()
-    } else {
-        None
-    };
+    let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+        &state,
+        reg.tunnel_id,
+        &reg.auth.account_tag,
+        conn_key,
+    );
     let resp = RegisterConnectionResponse {
         conn_uuid: uuid,
         location: "local".into(),
@@ -230,7 +237,7 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
 
     registry.mark_draining(uuid);
     registry.remove_drained();
-    state.release_public_ports_for_tunnel(tunnel_id_for_release);
+    state.release_tunnel_conn_if_unreferenced(tunnel_id_for_release, conn_key);
 }
 
 // push config helper
@@ -580,7 +587,8 @@ impl Drop for OriginCleanupGuard {
         if removed_conn.is_some() {
             self.state.conn_capabilities.remove(&self.tunnel_id);
         }
-        self.state.release_public_ports_for_tunnel(self.tunnel_id);
+        self.state
+            .release_tunnel_conn_if_unreferenced(self.tunnel_id, self.conn_stable_id);
         self.state.registry.remove(self.tunnel_id);
     }
 }
@@ -783,20 +791,17 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
     }
 
     // Cleanup runs via the guard on scope exit (and promptly when dropped).
+    let conn_key = state.next_tunnel_conn_key();
+    state.register_tunnel_conn(reg.tunnel_id, conn_key);
     let cleanup_guard = OriginCleanupGuard {
         state: state.clone(),
         tunnel_id: reg.tunnel_id,
         transport: transport.clone(),
-        conn_stable_id: conn.stable_id(),
+        conn_stable_id: conn_key,
     };
 
-    let assigned_port = if state.public_ports_enabled() {
-        state
-            .allocate_public_port(reg.tunnel_id, &tenant)
-            .ok()
-    } else {
-        None
-    };
+    let assigned_port =
+        crate::eyeball::allocate_and_bind_public_port(&state, reg.tunnel_id, &tenant, conn_key);
     let resp = RegisterConnectionResponse {
         conn_uuid: [0u8; 16],
         location: "local".into(),

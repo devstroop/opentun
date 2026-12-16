@@ -203,13 +203,15 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
             let edge_state = edge_state.clone();
             tokio::spawn(handle_quic_conn(
                 conn,
-                origin_slot,
-                origin_routes,
-                sessions,
-                client_targets,
-                client_counter,
-                edge_session_counter_q.clone(),
-                edge_state,
+                QuicConnCtx {
+                    origin_slot,
+                    origin_routes,
+                    sessions,
+                    client_targets,
+                    client_counter,
+                    edge_session_counter: edge_session_counter_q.clone(),
+                    state: edge_state,
+                },
             ));
         }
     });
@@ -256,8 +258,7 @@ pub async fn run(listen: SocketAddr) -> Result<()> {
     ))
 }
 
-async fn handle_quic_conn(
-    conn: Connection,
+struct QuicConnCtx {
     origin_slot: Arc<Mutex<Option<Connection>>>,
     origin_routes: Arc<Mutex<Vec<OriginRoute>>>,
     sessions: Arc<Mutex<SessionTable>>,
@@ -265,7 +266,18 @@ async fn handle_quic_conn(
     client_counter: Arc<AtomicU64>,
     edge_session_counter: Arc<AtomicU64>,
     state: Arc<crate::registry::EdgeState>,
-) {
+}
+
+async fn handle_quic_conn(conn: Connection, ctx: QuicConnCtx) {
+    let QuicConnCtx {
+        origin_slot,
+        origin_routes,
+        sessions,
+        client_targets,
+        client_counter,
+        edge_session_counter,
+        state,
+    } = ctx;
     let mut client_ids: Vec<u64> = Vec::new();
     let mut client_task_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
@@ -304,13 +316,14 @@ async fn handle_quic_conn(
                             warn!("origin registration rejected: invalid registration");
                             continue;
                         }
-                        let assigned_port = if state.public_ports_enabled() {
-                            state
-                                .allocate_public_port(reg.tunnel_id, &reg.auth.account_tag)
-                                .ok()
-                        } else {
-                            None
-                        };
+                        let conn_key = state.next_tunnel_conn_key();
+                        state.register_tunnel_conn(reg.tunnel_id, conn_key);
+                        let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+                            &state,
+                            reg.tunnel_id,
+                            &reg.auth.account_tag,
+                            conn_key,
+                        );
                         let resp = RegisterConnectionResponse {
                             conn_uuid: [0u8; 16],
                             location: "local".into(),
@@ -375,8 +388,11 @@ async fn handle_quic_conn(
                             // Remove L3 routes for this connection.
                             let mut routes = origin_routes2.lock().await;
                             routes.retain(|(_, _, c)| c.stable_id() != conn_id);
-                            // Release any dynamically allocated public port.
-                            state_for_release.release_public_ports_for_tunnel(tunnel_id_for_release);
+                            // Release any dynamically allocated public port once all connections disconnect.
+                            state_for_release.release_tunnel_conn_if_unreferenced(
+                                tunnel_id_for_release,
+                                conn_key,
+                            );
                         });
                         info!("origin registered");
                     }

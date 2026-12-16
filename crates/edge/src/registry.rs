@@ -218,6 +218,7 @@ pub struct EdgeRegistry {
     pub connections: RwLock<Vec<Arc<ActiveConn>>>,
     pub cordoned: Arc<AtomicBool>,
     pub draining: Arc<Mutex<HashSet<String>>>,
+    pub public_port_for_tunnel: Arc<DashMap<[u8; 16], u16>>,
 }
 
 impl Default for EdgeRegistry {
@@ -232,6 +233,7 @@ impl EdgeRegistry {
             connections: RwLock::new(Vec::new()),
             cordoned: Arc::new(AtomicBool::new(false)),
             draining: Arc::new(Mutex::new(HashSet::new())),
+            public_port_for_tunnel: Arc::new(DashMap::new()),
         }
     }
 
@@ -711,6 +713,10 @@ impl opentun_control::admin::UnifiedEdgeRegistry for EdgeRegistry {
     fn undrain_tunnel(&self, tunnel_id: &str) -> bool {
         EdgeRegistry::undrain_tunnel(self, tunnel_id)
     }
+
+    fn assigned_port_for_tunnel(&self, tunnel_id: [u8; 16]) -> Option<u16> {
+        self.public_port_for_tunnel.get(&tunnel_id).map(|p| *p)
+    }
 }
 
 // --- http-proxy edge state (tunnel transport map) ---
@@ -721,7 +727,14 @@ use quinn::Connection;
 
 pub type TenantHostMap = Arc<DashMap<String, [u8; 16]>>;
 
-#[derive(Clone)]
+/// Tagged connection key separating pointer/stable-id keys from synthetic
+/// test/counter keys so they can never collide on 32-bit or 64-bit targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TunnelConnKey {
+    Real(usize),
+    Synthetic(usize),
+}
+
 pub struct EdgeState {
     pub connections: Arc<DashMap<[u8; 16], Arc<dyn TunnelTransport + Send + Sync>>>,
     /// QUIC origin connections (tcp/socks/bastion/http-v1 proxy path) sharing
@@ -792,6 +805,8 @@ pub struct EdgeState {
     /// Whether HTTP eyeball traffic is redirected to HTTPS (301) when
     /// `--always-use-https` is enabled.
     pub always_use_https: Arc<AtomicBool>,
+    /// Listening port of the HTTPS eyeball server (`0` means unset / default 443).
+    pub eyeball_https_port: Arc<std::sync::atomic::AtomicU16>,
     /// Whether the edge is cordoned (reject new work).
     pub cordoned: Arc<AtomicBool>,
     /// Tunnel ids currently draining.
@@ -850,6 +865,18 @@ pub struct EdgeState {
     pub public_port_cooldowns: Arc<Mutex<std::collections::HashMap<u16, std::time::Instant>>>,
     /// Cooldown duration before a released port may be reused.
     pub public_port_cooldown: std::time::Duration,
+    /// Bind IP used when spawning dynamic public-port TCP listeners (`None` disables binding, e.g. unit tests).
+    pub public_port_bind_ip: Arc<Mutex<Option<std::net::IpAddr>>>,
+    /// Active dynamic public-port listener cancellation tokens (`port -> (listener_id, token)`).
+    pub public_port_listeners: Arc<DashMap<u16, (u64, opentun_core::CancellationToken)>>,
+    /// Per-tunnel default local service target extracted from `SendLocalConfiguration` for raw TCP forwarding.
+    pub public_port_tcp_targets: Arc<DashMap<[u8; 16], (String, u16)>>,
+    /// Active connection keys per tunnel id so HA sibling disconnects keep shared
+    /// dynamic public ports alive cleanly without underflow or double-release.
+    pub tunnel_active_conns:
+        Arc<Mutex<std::collections::HashMap<[u8; 16], HashSet<TunnelConnKey>>>>,
+    /// Per-instance monotonic connection-key generator.
+    pub next_conn_key: Arc<std::sync::atomic::AtomicUsize>,
     /// Global max allocated dynamic public ports (None = range size).
     pub max_public_ports: Option<usize>,
     /// Per-tenant max allocated dynamic public ports (None = use tenant connection limit or 10).
@@ -881,6 +908,8 @@ impl EdgeState {
         let mut shared_edge_registry = EdgeRegistry::new();
         shared_edge_registry.cordoned = cordoned.clone();
         shared_edge_registry.draining = draining_tunnels.clone();
+        let public_port_for_tunnel = Arc::new(DashMap::new());
+        shared_edge_registry.public_port_for_tunnel = public_port_for_tunnel.clone();
         let shared_edge_registry = Arc::new(shared_edge_registry);
         let admin_registry = {
             let mut r = opentun_control::admin::Registry::new();
@@ -945,6 +974,7 @@ impl EdgeState {
             expected_account_tag: None,
             expected_tunnel_secret: None,
             always_use_https: always_use_https.clone(),
+            eyeball_https_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
             cordoned,
             draining_tunnels,
             policy_snapshot: policy_snapshot.clone(),
@@ -963,12 +993,17 @@ impl EdgeState {
             control_synced_hosts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             public_port_range: None,
             public_port_allocations: Arc::new(DashMap::new()),
-            public_port_for_tunnel: Arc::new(DashMap::new()),
+            public_port_for_tunnel,
             public_port_owner_for_tunnel: Arc::new(DashMap::new()),
             public_port_alloc_lock: Arc::new(std::sync::Mutex::new(())),
             public_port_tenant_counts: Arc::new(DashMap::new()),
             public_port_cooldowns: Arc::new(Mutex::new(std::collections::HashMap::new())),
             public_port_cooldown: std::time::Duration::from_secs(30),
+            public_port_bind_ip: Arc::new(Mutex::new(None)),
+            public_port_listeners: Arc::new(DashMap::new()),
+            public_port_tcp_targets: Arc::new(DashMap::new()),
+            tunnel_active_conns: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            next_conn_key: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             max_public_ports: None,
             max_public_ports_per_tenant: None,
             default_public_port_quota: None,
@@ -1136,12 +1171,7 @@ impl EdgeState {
                     .quota
                     .as_ref()
                     .and_then(|q| q.max_public_ports)
-                    .or_else(|| {
-                        tenant
-                            .quotas
-                            .as_ref()
-                            .and_then(|q| q.max_public_ports)
-                    });
+                    .or_else(|| tenant.quotas.as_ref().and_then(|q| q.max_public_ports));
                 // Also honor top-level max_public_ports on TenantConfig? It doesn't have one; quota only.
                 if let Some(limit) = limit {
                     state
@@ -1654,6 +1684,154 @@ impl EdgeState {
         self.public_port_range.is_some()
     }
 
+    /// Set the bind IP used for dynamic public port TCP listeners.
+    pub fn set_public_port_bind_ip(&self, ip: Option<std::net::IpAddr>) {
+        *self
+            .public_port_bind_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ip;
+    }
+
+    /// Get the configured bind IP for dynamic public port TCP listeners.
+    pub fn public_port_bind_ip(&self) -> Option<std::net::IpAddr> {
+        *self
+            .public_port_bind_ip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Return `true` when `tunnel_id` already has at least one mapped hostname.
+    pub fn tunnel_has_hostnames(&self, tunnel_id: [u8; 16]) -> bool {
+        self.hostname_to_tunnel
+            .iter()
+            .any(|e| *e.value() == tunnel_id)
+            || self
+                .tenant_hostname_to_tunnel
+                .iter()
+                .any(|tm| tm.value().iter().any(|e| *e.value() == tunnel_id))
+    }
+
+    /// Register an active connection key for `tunnel_id` (idempotent per `conn_key`)
+    /// and return the resulting active connection count for that tunnel.
+    pub fn next_tunnel_conn_key(&self) -> usize {
+        self.next_conn_key
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn register_tunnel_conn(&self, tunnel_id: [u8; 16], conn_key: usize) -> usize {
+        let mut g = self
+            .tunnel_active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let set = g.entry(tunnel_id).or_default();
+        set.insert(TunnelConnKey::Real(conn_key));
+        set.len()
+    }
+
+    /// Return how many distinct active connections are currently tracked for `tunnel_id`.
+    pub fn active_conn_count(&self, tunnel_id: [u8; 16]) -> usize {
+        self.tunnel_active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tunnel_id)
+            .map(HashSet::len)
+            .unwrap_or(0)
+    }
+
+    /// Remove a specific connection key for `tunnel_id`.
+    /// Returns `None` when that `conn_key` was not registered (making duplicate
+    /// cleanups a safe no-op), or `Some(remaining)` once removed.
+    pub fn release_tunnel_conn_checked(
+        &self,
+        tunnel_id: [u8; 16],
+        conn_key: usize,
+    ) -> Option<usize> {
+        let mut g = self
+            .tunnel_active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let set = g.get_mut(&tunnel_id)?;
+        if !set.remove(&TunnelConnKey::Real(conn_key)) {
+            return None;
+        }
+        let remaining = set.len();
+        if remaining == 0 {
+            g.remove(&tunnel_id);
+        }
+        Some(remaining)
+    }
+
+    /// Release a tunnel's dynamic public port only when `conn_key` was the final
+    /// remaining active connection for `tunnel_id`.
+    pub fn release_tunnel_conn_if_unreferenced(
+        &self,
+        tunnel_id: [u8; 16],
+        conn_key: usize,
+    ) -> bool {
+        if self.release_tunnel_conn_checked(tunnel_id, conn_key) == Some(0) {
+            self.public_port_tcp_targets.remove(&tunnel_id);
+            self.release_public_port_for_tunnel(tunnel_id)
+        } else {
+            false
+        }
+    }
+
+    /// Increment active connection ref-count for `tunnel_id` and return the new count.
+    pub fn increment_tunnel_active_conns(&self, tunnel_id: [u8; 16]) -> usize {
+        static NEXT_SYNTHETIC_CONN: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1);
+        let key = NEXT_SYNTHETIC_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = self
+            .tunnel_active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let set = g.entry(tunnel_id).or_default();
+        set.insert(TunnelConnKey::Synthetic(key));
+        set.len()
+    }
+
+    /// Decrement active connection ref-count for `tunnel_id`.
+    /// Returns `None` when no active connection entry exists for `tunnel_id`,
+    /// or `Some(remaining)` once decremented (removing the entry when reaching 0).
+    pub fn decrement_tunnel_active_conns_checked(&self, tunnel_id: [u8; 16]) -> Option<usize> {
+        let mut g = self
+            .tunnel_active_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let set = g.get_mut(&tunnel_id)?;
+        let victim = set
+            .iter()
+            .find(|k| matches!(k, TunnelConnKey::Synthetic(_)))
+            .copied()
+            .or_else(|| set.iter().next().copied())?;
+        set.remove(&victim);
+        let remaining = set.len();
+        if remaining == 0 {
+            g.remove(&tunnel_id);
+        }
+        Some(remaining)
+    }
+
+    /// Decrement active connection ref-count for `tunnel_id` and return the remaining count.
+    pub fn decrement_tunnel_active_conns(&self, tunnel_id: [u8; 16]) -> usize {
+        self.decrement_tunnel_active_conns_checked(tunnel_id)
+            .unwrap_or(0)
+    }
+
+    /// Cancel all active dynamic public-port listeners (e.g. on edge shutdown).
+    pub fn shutdown_public_port_listeners(&self) {
+        let tokens: Vec<_> = self
+            .public_port_listeners
+            .iter()
+            .map(|e| (*e.key(), e.value().0, e.value().1.clone()))
+            .collect();
+        for (port, lid, tok) in tokens {
+            self.public_port_listeners
+                .remove_if(&port, |_, (id, _)| *id == lid);
+            tok.cancel();
+        }
+    }
+
     /// The configured dynamic public port range, if any.
     pub fn public_port_range_bounds(&self) -> Option<(u16, u16)> {
         self.public_port_range
@@ -1750,27 +1928,23 @@ impl EdgeState {
             return Err("public port pool exhausted".to_string());
         }
         let now = std::time::Instant::now();
-        // Find a free port respecting cooldown.
+        // Find a free port respecting cooldown (and prune expired cooldowns).
         let mut chosen: Option<u16> = None;
-        for port in range.0..=range.1 {
-            if self.public_port_allocations.contains_key(&port) {
-                continue;
-            }
-            let cooldown_ok = {
-                let guard = self
-                    .public_port_cooldowns
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                match guard.get(&port) {
-                    None => true,
-                    Some(last) => now.duration_since(*last) >= self.public_port_cooldown,
+        {
+            let mut guard = self
+                .public_port_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, last| now.duration_since(*last) < self.public_port_cooldown);
+            for port in range.0..=range.1 {
+                if self.public_port_allocations.contains_key(&port) {
+                    continue;
                 }
-            };
-            if !cooldown_ok {
-                continue;
+                if !guard.contains_key(&port) {
+                    chosen = Some(port);
+                    break;
+                }
             }
-            chosen = Some(port);
-            break;
         }
         let port = chosen.ok_or_else(|| "public port pool exhausted".to_string())?;
         self.public_port_allocations.insert(port, tunnel_id);
@@ -1798,72 +1972,103 @@ impl EdgeState {
 
     /// Release a dynamic public port by tunnel id.
     pub fn release_public_port_for_tunnel(&self, tunnel_id: [u8; 16]) -> bool {
-        let _guard = self
-            .public_port_alloc_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((_, port)) = self.public_port_for_tunnel.remove(&tunnel_id) {
-            self.public_port_allocations.remove(&port);
-            // Determine owner deterministically from allocation record, falling
-            // back to connection_tenants for legacy entries.
-            let owner = self
-                .public_port_owner_for_tunnel
-                .remove(&tunnel_id)
-                .map(|(_, t)| t)
-                .or_else(|| {
-                    self.connection_tenants
-                        .get(&tunnel_id)
-                        .map(|t| t.clone())
-                });
-            if let Some(t) = owner {
-                if let Some(mut c) = self.public_port_tenant_counts.get_mut(&t) {
-                    if *c > 0 {
-                        *c -= 1;
-                    }
-                }
-            }
-            // cooldown
-            let mut guard = self
-                .public_port_cooldowns
+        let removed_listener = {
+            let _guard = self
+                .public_port_alloc_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.insert(port, std::time::Instant::now());
-            true
-        } else {
-            false
+            if let Some((_, port)) = self.public_port_for_tunnel.remove(&tunnel_id) {
+                self.public_port_allocations.remove(&port);
+                // Determine owner deterministically from allocation record, falling
+                // back to connection_tenants for legacy entries.
+                let owner = self
+                    .public_port_owner_for_tunnel
+                    .remove(&tunnel_id)
+                    .map(|(_, t)| t)
+                    .or_else(|| self.connection_tenants.get(&tunnel_id).map(|t| t.clone()));
+                if let Some(t) = owner {
+                    if let Some(mut c) = self.public_port_tenant_counts.get_mut(&t) {
+                        if *c > 0 {
+                            *c -= 1;
+                        }
+                    }
+                }
+                // cooldown
+                let mut guard = self
+                    .public_port_cooldowns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(port, std::time::Instant::now());
+                Some(
+                    self.public_port_listeners
+                        .remove(&port)
+                        .map(|(_, (_, tok))| tok),
+                )
+            } else {
+                None
+            }
+        };
+        match removed_listener {
+            Some(Some(tok)) => {
+                tok.cancel();
+                true
+            }
+            Some(None) => true,
+            None => false,
         }
     }
 
     /// Release by port number.
     pub fn release_public_port(&self, port: u16) -> bool {
-        let _guard = self
-            .public_port_alloc_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((_, tunnel_id)) = self.public_port_allocations.remove(&port) {
-            self.public_port_for_tunnel.remove(&tunnel_id);
-            let owner = self
-                .public_port_owner_for_tunnel
-                .remove(&tunnel_id)
-                .map(|(_, t)| t)
-                .or_else(|| {
-                    self.connection_tenants
-                        .get(&tunnel_id)
-                        .map(|t| t.clone())
-                });
-            if let Some(t) = owner {
-                if let Some(mut c) = self.public_port_tenant_counts.get_mut(&t) {
-                    if *c > 0 {
-                        *c -= 1;
-                    }
-                }
-            }
-            let mut guard = self
-                .public_port_cooldowns
+        let removed_listener = {
+            let _guard = self
+                .public_port_alloc_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.insert(port, std::time::Instant::now());
-            true
+            if let Some((_, tunnel_id)) = self.public_port_allocations.remove(&port) {
+                self.public_port_for_tunnel.remove(&tunnel_id);
+                let owner = self
+                    .public_port_owner_for_tunnel
+                    .remove(&tunnel_id)
+                    .map(|(_, t)| t)
+                    .or_else(|| self.connection_tenants.get(&tunnel_id).map(|t| t.clone()));
+                if let Some(t) = owner {
+                    if let Some(mut c) = self.public_port_tenant_counts.get_mut(&t) {
+                        if *c > 0 {
+                            *c -= 1;
+                        }
+                    }
+                }
+                let mut guard = self
+                    .public_port_cooldowns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(port, std::time::Instant::now());
+                Some(
+                    self.public_port_listeners
+                        .remove(&port)
+                        .map(|(_, (_, tok))| tok),
+                )
+            } else {
+                None
+            }
+        };
+        match removed_listener {
+            Some(Some(tok)) => {
+                tok.cancel();
+                true
+            }
+            Some(None) => true,
+            None => false,
+        }
+    }
+
+    /// Decrement active tunnel connection count and release its dynamic public
+    /// port only once the final tracked connection for `tunnel_id` has closed.
+    pub fn release_public_port_if_unreferenced(&self, tunnel_id: [u8; 16]) -> bool {
+        if self.decrement_tunnel_active_conns_checked(tunnel_id) == Some(0) {
+            self.public_port_tcp_targets.remove(&tunnel_id);
+            self.release_public_port_for_tunnel(tunnel_id)
         } else {
             false
         }
@@ -2014,6 +2219,8 @@ impl EdgeState {
         struct LocalRule {
             #[serde(default)]
             hostname: String,
+            #[serde(default, alias = "service_url", alias = "target")]
+            service: String,
         }
         #[derive(serde::Deserialize)]
         struct LocalConfigPayload {
@@ -2038,7 +2245,13 @@ impl EdgeState {
         } else {
             tenant.trim()
         };
+        let mut claimed_any = false;
         for r in rules {
+            if let Some(target) = parse_local_service_host_port(&r.service) {
+                self.public_port_tcp_targets
+                    .entry(tunnel_id)
+                    .or_insert(target);
+            }
             let host = r.hostname.trim().to_ascii_lowercase();
             if host.is_empty() || host == "*" {
                 continue;
@@ -2055,6 +2268,14 @@ impl EdgeState {
                 );
                 continue;
             }
+            claimed_any = true;
+        }
+        if claimed_any && self.active_conn_count(tunnel_id) <= 1 {
+            // Single-connection tunnels with explicit hostnames route over the
+            // HTTP/HTTPS eyeball plane instead of holding a dynamic public port.
+            // Multi-connection HA/shared tunnels retain any shared port until
+            // disconnect refcounting releases the final connection.
+            self.release_public_port_for_tunnel(tunnel_id);
         }
     }
 
@@ -2065,6 +2286,44 @@ impl EdgeState {
     ) -> Result<(), opentun_core::ControlSyncError> {
         self.apply_control_snapshot(incoming, key)
     }
+}
+
+fn parse_local_service_host_port(service: &str) -> Option<(String, u16)> {
+    let s = service.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (default_port, rest) = if let Some(r) = s.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = s.strip_prefix("wss://") {
+        (443u16, r)
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = s.strip_prefix("ws://") {
+        (80u16, r)
+    } else if let Some(r) = s.strip_prefix("tcp://") {
+        (0u16, r)
+    } else {
+        (0u16, s)
+    };
+    let authority = rest.split('/').next().unwrap_or(rest).trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (host, rest) = after_bracket.split_once(']')?;
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return (!host.is_empty() && port > 0).then(|| (host.to_string(), port));
+    }
+    if let Some((host, p)) = authority.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (!host.is_empty() && port > 0).then(|| (host.to_string(), port));
+        }
+    }
+    (default_port > 0).then(|| (authority.to_string(), default_port))
 }
 
 #[cfg(test)]
@@ -2390,5 +2649,66 @@ mod edge_state_and_registry_tests {
                 .map(|r| *r.value()),
             Some(origin_tid)
         );
+    }
+
+    #[test]
+    fn public_port_refcount_guards_against_untracked_and_ha_releases() {
+        let cfg = opentun_core::config::EdgeConfig {
+            public_port_range: Some("22200-22210".to_string()),
+            ..Default::default()
+        };
+        let state = EdgeState::from_config(&cfg);
+        let tid = [0x77u8; 16];
+
+        let port = state.allocate_public_port(tid, "acme").unwrap();
+        assert_eq!(state.public_port_for_tunnel_id(tid), Some(port));
+
+        // Calling release_public_port_if_unreferenced without any tracked connection
+        // must be a safe no-op and keep the allocated port intact.
+        assert!(!state.release_public_port_if_unreferenced(tid));
+        assert_eq!(state.public_port_for_tunnel_id(tid), Some(port));
+
+        // Two HA connections share the same tunnel_id.
+        assert_eq!(state.increment_tunnel_active_conns(tid), 1);
+        assert_eq!(state.increment_tunnel_active_conns(tid), 2);
+
+        // First disconnect drops count to 1; port stays allocated.
+        assert!(!state.release_public_port_if_unreferenced(tid));
+        assert_eq!(state.public_port_for_tunnel_id(tid), Some(port));
+
+        // Final disconnect drops count to 0 and releases the port.
+        assert!(state.release_public_port_if_unreferenced(tid));
+        assert_eq!(state.public_port_for_tunnel_id(tid), None);
+
+        // Duplicate cleanup after 0 must remain a no-op.
+        assert!(!state.release_public_port_if_unreferenced(tid));
+
+        // Connection-keyed registration & release must be idempotent per connection key.
+        let p2 = state.allocate_public_port(tid, "acme").unwrap();
+        assert_eq!(state.register_tunnel_conn(tid, 1001), 1);
+        // Re-registering the same connection key must not inflate the count.
+        assert_eq!(state.register_tunnel_conn(tid, 1001), 1);
+        assert_eq!(state.register_tunnel_conn(tid, 1002), 2);
+        // Unknown connection key must be a safe no-op.
+        assert!(!state.release_tunnel_conn_if_unreferenced(tid, 9999));
+        assert_eq!(state.public_port_for_tunnel_id(tid), Some(p2));
+        // Claiming a hostname via SendLocalConfiguration while >1 connections are active
+        // must keep the shared dynamic port intact for the active sibling.
+        let slc_host = opentun_proto::SendLocalConfiguration {
+            config_hash: 1,
+            routes: serde_json::to_vec(&serde_json::json!({
+                "rules": [{ "hostname": "ha-host.example.com", "service": "http://127.0.0.1:8080" }]
+            }))
+            .unwrap(),
+        };
+        state.apply_local_configuration_routes(tid, "acme", &slc_host);
+        assert_eq!(state.public_port_for_tunnel_id(tid), Some(p2));
+        // Duplicate release of conn 1001 leaves conn 1002 untouched.
+        assert!(!state.release_tunnel_conn_if_unreferenced(tid, 1001));
+        assert!(!state.release_tunnel_conn_if_unreferenced(tid, 1001));
+        assert_eq!(state.public_port_for_tunnel_id(tid), Some(p2));
+        // Final release of conn 1002 releases the dynamic port.
+        assert!(state.release_tunnel_conn_if_unreferenced(tid, 1002));
+        assert_eq!(state.public_port_for_tunnel_id(tid), None);
     }
 }

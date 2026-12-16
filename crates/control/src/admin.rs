@@ -1257,6 +1257,22 @@ async fn ui_hostname_mapping_action(
             }
             if ok {
                 es.hostname_to_tunnel.insert(host.clone(), out);
+                // Remove any stale tenant association for this host before reassigning.
+                for entry in es.tenant_hostname_to_tunnel.iter() {
+                    entry.value().remove(&host);
+                }
+                let tenant = es
+                    .connection_tenants
+                    .get(&out)
+                    .map(|v| v.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                es.hostname_tenants.insert(host.clone(), tenant.clone());
+                let tenant_map = es
+                    .tenant_hostname_to_tunnel
+                    .entry(tenant)
+                    .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+                    .clone();
+                tenant_map.insert(host.clone(), out);
                 applied = 1;
             }
         }
@@ -1564,7 +1580,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
         if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(host) = item.as_str() {
-                    let host = host.trim();
+                    let host = host.trim().to_ascii_lowercase();
                     if !host.is_empty() {
                         removals.push(host.to_string());
                     }
@@ -1574,7 +1590,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                         .or(obj.get("hostname"))
                         .and_then(|v| v.as_str())
                     {
-                        let host = host.trim();
+                        let host = host.trim().to_ascii_lowercase();
                         if !host.is_empty() {
                             removals.push(host.to_string());
                         }
@@ -1622,7 +1638,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                         .or(obj.get("domain"))
                         .and_then(|v| v.as_str());
                     if let Some(host) = host {
-                        let host = host.trim();
+                        let host = host.trim().to_ascii_lowercase();
                         if !host.is_empty() {
                             let tid_val = obj
                                 .get("tunnel_id")
@@ -1649,7 +1665,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
     ] {
         if let Some(obj) = body.get(key).and_then(|v| v.as_object()) {
             for (host, v) in obj {
-                let host = host.trim();
+                let host = host.trim().to_ascii_lowercase();
                 if !host.is_empty() {
                     if let Some(parsed) = parse_upsert_tid(Some(v)) {
                         upserts.push((host.to_string(), parsed));
@@ -1660,7 +1676,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
     }
 
     if let Some(host) = body.get("host").and_then(|v| v.as_str()) {
-        let host = host.trim();
+        let host = host.trim().to_ascii_lowercase();
         if !host.is_empty() {
             let tid_val = body
                 .get("tunnel_id")
@@ -1727,7 +1743,24 @@ fn apply_hostname_mapping_updates(es: &ControlState, updates: &HostnameMappingUp
         match tid {
             Some(id) => {
                 if norm != "*" && opentun_proto::validation::validate_hostname(&norm).is_ok() {
-                    es.hostname_to_tunnel.insert(norm, *id);
+                    es.hostname_to_tunnel.insert(norm.clone(), *id);
+                    // Remove any stale tenant association for this host before reassigning.
+                    for entry in es.tenant_hostname_to_tunnel.iter() {
+                        entry.value().remove(&norm);
+                    }
+                    // Keep tenant maps synchronized.
+                    let tenant = es
+                        .connection_tenants
+                        .get(id)
+                        .map(|v| v.clone())
+                        .unwrap_or_else(|| "default".to_string());
+                    es.hostname_tenants.insert(norm.clone(), tenant.clone());
+                    let tenant_map = es
+                        .tenant_hostname_to_tunnel
+                        .entry(tenant)
+                        .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+                        .clone();
+                    tenant_map.insert(norm.clone(), *id);
                     applied += 1;
                 }
             }

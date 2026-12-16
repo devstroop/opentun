@@ -343,13 +343,31 @@ pub async fn run_with_shutdown(
         .clone()
         .or_else(|| cfg.as_ref().and_then(|c| c.certs_dir.clone()));
 
-    let resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
+    // Eyeball HTTPS uses its own resolver so customer wildcard cert reloads
+    // never alter Origin-to-Edge TLS identity/trust.
+    let eyeball_resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
+    // Origin Tunnel TLS keeps a separate, non-hot-reloaded resolver.
+    let origin_resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
     let mut loaded = false;
+    let mut origin_loaded = false;
     if let Some(dir) = &certs_dir {
-        match resolver.load_dir(std::path::Path::new(dir)) {
+        match eyeball_resolver.load_dir(std::path::Path::new(dir)) {
             Ok(n) if n > 0 => {
                 loaded = true;
-                let r = resolver.clone();
+                // Load the same initial cert into the origin resolver once
+                // (no hot-reload) so Origin TLS has a stable identity.
+                match origin_resolver.load_dir(std::path::Path::new(dir)) {
+                    Ok(m) if m > 0 => {
+                        origin_loaded = true;
+                    }
+                    Ok(_) => {
+                        tracing::warn!(dir = %dir, "no certificates loaded into origin resolver");
+                    }
+                    Err(e) => {
+                        tracing::error!(%e, dir = %dir, "failed to load certs dir into origin resolver");
+                    }
+                }
+                let r = eyeball_resolver.clone();
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -366,10 +384,22 @@ pub async fn run_with_shutdown(
         }
     }
     if let (Some(c), Some(k)) = (&cert_path, &key_path) {
-        let names = vec!["localhost".to_string()];
-        match resolver.load_cert(std::path::Path::new(c), std::path::Path::new(k), &names) {
+        // Extract SANs from the certificate instead of hardcoding localhost.
+        match eyeball_resolver.load_cert(std::path::Path::new(c), std::path::Path::new(k), &[]) {
             Ok(()) => {
                 loaded = true;
+                match origin_resolver.load_cert(
+                    std::path::Path::new(c),
+                    std::path::Path::new(k),
+                    &[],
+                ) {
+                    Ok(()) => {
+                        origin_loaded = true;
+                    }
+                    Err(e) => {
+                        tracing::error!(%e, cert = %c, key = %k, "failed to load cert/key into origin resolver");
+                    }
+                }
             }
             Err(e) => {
                 tracing::error!(%e, cert = %c, key = %k, "failed to load cert/key");
@@ -389,8 +419,10 @@ pub async fn run_with_shutdown(
                 .as_ref()
                 .and_then(|c| c.acme.clone())
                 .unwrap_or_default();
-            let provisioner =
-                opentun_core::acme::AcmeProvisioner::from_core_config(&acme_cfg, resolver.clone());
+            let provisioner = opentun_core::acme::AcmeProvisioner::from_core_config(
+                &acme_cfg,
+                eyeball_resolver.clone(),
+            );
 
             // Wire DNS-01 provider from configuration (if any).
             #[cfg(feature = "acme")]
@@ -498,8 +530,33 @@ pub async fn run_with_shutdown(
         }
     }
 
-    let tls_server_config = if loaded {
-        opentun_core::tls::server_config_with_resolver(resolver.clone(), tls_min_version.as_deref())
+    let eyeball_tls_server_config = if loaded {
+        opentun_core::tls::server_config_with_resolver(
+            eyeball_resolver.clone(),
+            tls_min_version.as_deref(),
+        )
+    } else {
+        #[cfg(feature = "dev-tls")]
+        {
+            dev_server_config()
+        }
+        #[cfg(not(feature = "dev-tls"))]
+        {
+            anyhow::bail!("no TLS certificate configured and dev-tls feature is disabled");
+        }
+    };
+    // If origin cert loading failed, fall back to the eyeball resolver so
+    // startup is not aborted and Origin TLS keeps serving.
+    let origin_resolver_for_config = if origin_loaded {
+        origin_resolver.clone()
+    } else {
+        eyeball_resolver.clone()
+    };
+    let origin_tls_server_config = if loaded {
+        opentun_core::tls::server_config_with_resolver(
+            origin_resolver_for_config.clone(),
+            tls_min_version.as_deref(),
+        )
     } else {
         #[cfg(feature = "dev-tls")]
         {
@@ -511,7 +568,7 @@ pub async fn run_with_shutdown(
         }
     };
 
-    let server_config = tls_server_config.clone();
+    let server_config = origin_tls_server_config.clone();
     let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone())?;
     let server_config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
     let endpoint = quinn::Endpoint::server(server_config, addr)?;
@@ -548,7 +605,7 @@ pub async fn run_with_shutdown(
         let bound_eye = eye_listener.local_addr().unwrap_or(eye_addr);
         tracing::info!(addr = %bound_eye, "edge eyeball listening (HTTPS)");
         let eye_state = state.clone();
-        let eye_tls = tls_server_config.clone();
+        let eye_tls = eyeball_tls_server_config.clone();
         eyeball_https_handle = Some(tokio::spawn(crate::eyeball::run_eyeball_listener_with_tls(
             eye_listener,
             eye_state,
@@ -689,7 +746,7 @@ pub async fn run_with_shutdown(
 
     // Spawn TCP accept loop (yamux fallback path).
     let tcp_conn_semaphore = conn_semaphore.clone();
-    let tcp_tls_cfg = tls_server_config.clone();
+    let tcp_tls_cfg = origin_tls_server_config.clone();
     let tcp_admin_registry = admin_registry.clone();
     let tcp_state = state.clone();
     let tcp_expected = expected.clone();

@@ -255,7 +255,17 @@ impl SniCertResolver {
         names: &[String],
     ) -> anyhow::Result<()> {
         let key = load_certified_key(cert_path, key_path)?;
-        self.insert(names, key);
+        let mut all_names: Vec<String> = names.to_vec();
+        for n in extract_cert_dns_names_from_path(cert_path) {
+            if !all_names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                all_names.push(n);
+            }
+        }
+        if all_names.is_empty() {
+            // Fall back to a sane default so the resolver still has an entry.
+            all_names.push("localhost".to_string());
+        }
+        self.insert(&all_names, key);
         Ok(())
     }
 
@@ -281,8 +291,20 @@ impl SniCertResolver {
                     .ok_or_else(|| anyhow::anyhow!("no crypto provider"))?
             }
         };
-        let certified = rustls::sign::CertifiedKey::from_der(certs, key, &provider)?;
-        self.insert(names, Arc::new(certified));
+        let certified = rustls::sign::CertifiedKey::from_der(certs.clone(), key, &provider)?;
+        let mut all_names: Vec<String> = names.to_vec();
+        for cert in &certs {
+            for n in extract_cert_dns_names(cert.as_ref()) {
+                if !all_names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                    all_names.push(n);
+                }
+            }
+        }
+        if all_names.is_empty() {
+            tracing::warn!("no SAN dNSNames extracted from certificate; falling back to localhost");
+            all_names.push("localhost".to_string());
+        }
+        self.insert(&all_names, Arc::new(certified));
         Ok(())
     }
 
@@ -352,8 +374,14 @@ impl SniCertResolver {
                     Some(k) => k,
                     None => continue,
                 };
-                // derive names from filename (host) unless wildcard? Use stem as hostname.
-                let names = if stem.contains('.') || stem.starts_with('*') {
+                // Prefer X.509 SAN dNSName entries extracted directly from the
+                // certificate so multi-SAN wildcard certs register all names
+                // regardless of filename. Fall back to filename stem, then
+                // localhost.
+                let extracted = extract_cert_dns_names_from_path(&cf);
+                let names = if !extracted.is_empty() {
+                    extracted
+                } else if stem.contains('.') || stem.starts_with('*') {
                     vec![stem.clone()]
                 } else {
                     vec!["localhost".to_string()]
@@ -445,21 +473,32 @@ impl ResolvesServerCert for SniCertResolver {
         if let Some(k) = g.hosts.get(&host) {
             return Some(k.clone());
         }
-        // wildcard
+        // wildcard: registered pattern "*.suffix" matches a single leftmost
+        // label only (RFC 6125). `*.example.com` matches `app.example.com`
+        // but NOT `a.b.example.com`.
         if let Some(pos) = host.find('.') {
             let wildcard = format!("*.{}", &host[pos + 1..]);
             if let Some(k) = g.hosts.get(&wildcard) {
                 return Some(k.clone());
             }
         }
-        // try any wildcard entry
+        // try any registered wildcard entry
         for (kname, k) in &g.hosts {
             if let Some(suffix) = kname.strip_prefix("*.") {
-                if host.ends_with(suffix)
-                    && host.len() > suffix.len() + 1
+                if suffix.is_empty() {
+                    continue;
+                }
+                if host.len() > suffix.len() + 1
+                    && host.ends_with(suffix)
                     && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
                 {
-                    return Some(k.clone());
+                    // single-label leftmost: the portion before the matching
+                    // suffix+dot must contain no further dots.
+                    let label_end = host.len() - suffix.len() - 1;
+                    let label = &host[..label_end];
+                    if !label.is_empty() && !label.contains('.') {
+                        return Some(k.clone());
+                    }
                 }
             }
         }
@@ -478,10 +517,8 @@ pub fn load_certified_key(
         rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?;
     let key_file = std::fs::File::open(key_path)?;
     let mut reader = std::io::BufReader::new(key_file);
-    let mut keys = rustls_pemfile::pkcs8_private_keys(&mut reader);
-    let key = keys
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no pkcs8 key found"))??;
+    let key = rustls_pemfile::private_key(&mut reader)?
+        .ok_or_else(|| anyhow::anyhow!("no private key found"))?;
     let key_der = key;
     // Reuse the provider installed by install_crypto() above so that key
     // parsing cannot diverge from the active crypto provider. If, for some
@@ -497,7 +534,7 @@ pub fn load_certified_key(
                 .ok_or_else(|| anyhow::anyhow!("no crypto provider could be installed"))?
         }
     };
-    let certified = rustls::sign::CertifiedKey::from_der(certs, key_der.into(), &provider)?;
+    let certified = rustls::sign::CertifiedKey::from_der(certs, key_der, &provider)?;
     Ok(Arc::new(certified))
 }
 
@@ -521,7 +558,11 @@ pub fn prod_server_config(
 ) -> anyhow::Result<Arc<ServerConfig>> {
     let resolver = Arc::new(SniCertResolver::new());
     let key = load_certified_key(cert_path, key_path)?;
-    let names = vec!["localhost".to_string()];
+    let mut names = extract_cert_dns_names_from_path(cert_path);
+    if names.is_empty() {
+        tracing::warn!(cert = %cert_path.display(), "no SAN dNSNames extracted from certificate; falling back to localhost");
+        names = vec!["localhost".to_string()];
+    }
     resolver.insert(&names, key);
     Ok(server_config_with_resolver(resolver, min_version))
 }
@@ -1397,4 +1438,209 @@ mod comprehensive_tls_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ---------------------------------------------------------------------------
+// X.509 SAN (dNSName) extraction helpers
+// ---------------------------------------------------------------------------
+
+/// Extract dNSName entries from a DER-encoded X.509 certificate.
+pub fn extract_cert_dns_names(cert_der: &[u8]) -> Vec<String> {
+    extract_san_dns_names(cert_der)
+}
+
+/// Alias.
+pub fn extract_san_dns_names(cert_der: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Parse outer certificate SEQUENCE.
+    let Some((tag, cert_content, _)) = read_der_tlv(cert_der) else {
+        return out;
+    };
+    if tag != 0x30 {
+        return out;
+    }
+    // First element: TBSCertificate SEQUENCE.
+    let Some((tbs_tag, tbs_content, _)) = read_der_tlv(cert_content) else {
+        return out;
+    };
+    if tbs_tag != 0x30 {
+        return out;
+    }
+
+    let mut pos = 0usize;
+    // Skip fields until extensions [3] (0xa3) is found.
+    while pos < tbs_content.len() {
+        let Some((tag, content, total)) = read_der_tlv(&tbs_content[pos..]) else {
+            break;
+        };
+        if tag == 0xa3 {
+            // content wraps an Extensions SEQUENCE.
+            let inner = if content.is_empty() {
+                content
+            } else {
+                // unwrap explicit tagging: content may be the SEQUENCE directly
+                // or wrapped; try direct first.
+                content
+            };
+            // Try to find a SEQUENCE inside.
+            let exts_content = if let Some((st, sc, _)) = read_der_tlv(inner) {
+                if st == 0x30 {
+                    sc
+                } else {
+                    inner
+                }
+            } else {
+                inner
+            };
+            // Iterate extensions.
+            let mut epos = 0usize;
+            while epos < exts_content.len() {
+                let Some((ext_tag, ext_content, ext_total)) = read_der_tlv(&exts_content[epos..])
+                else {
+                    break;
+                };
+                epos += ext_total;
+                if ext_tag != 0x30 {
+                    continue;
+                }
+                // Extension: OID, optional critical, extnValue OCTET STRING.
+                let mut fpos = 0usize;
+                let Some((oid_tag, oid_content, oid_total)) = read_der_tlv(&ext_content[fpos..])
+                else {
+                    continue;
+                };
+                fpos += oid_total;
+                if oid_tag != 0x06 || oid_content != [0x55, 0x1d, 0x11] {
+                    continue;
+                }
+                // optional critical boolean
+                if fpos < ext_content.len() && ext_content[fpos] == 0x01 {
+                    if let Some((_, _, t)) = read_der_tlv(&ext_content[fpos..]) {
+                        fpos += t;
+                    }
+                }
+                let Some((oct_tag, oct_content, _)) = read_der_tlv(&ext_content[fpos..]) else {
+                    continue;
+                };
+                if oct_tag != 0x04 {
+                    continue;
+                }
+                // oct_content contains SubjectAltName SEQUENCE.
+                let san_seq_content = if let Some((st, sc, _)) = read_der_tlv(oct_content) {
+                    if st == 0x30 {
+                        sc
+                    } else {
+                        oct_content
+                    }
+                } else {
+                    oct_content
+                };
+                let mut gpos = 0usize;
+                while gpos < san_seq_content.len() {
+                    let Some((gt, gc, gt_total)) = read_der_tlv(&san_seq_content[gpos..]) else {
+                        break;
+                    };
+                    gpos += gt_total;
+                    // dNSName is context-specific [2] => tag 0x82
+                    if gt == 0x82 {
+                        if let Ok(s) = std::str::from_utf8(gc) {
+                            let s = s.to_string();
+                            if !out.iter().any(|x| x == &s) {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        } else {
+            pos += total;
+        }
+    }
+    out
+}
+
+/// Read a DER TLV. Returns (tag, content slice, total consumed bytes).
+fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], usize)> {
+    if data.is_empty() {
+        return None;
+    }
+    let tag = data[0];
+    let (len, header_len) = parse_der_length(&data[1..])?;
+    let content_start = 1 + header_len;
+    let end = content_start + len;
+    if end > data.len() {
+        return None;
+    }
+    Some((tag, &data[content_start..end], end))
+}
+
+fn parse_der_length(bytes: &[u8]) -> Option<(usize, usize)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] & 0x80 == 0 {
+        Some((bytes[0] as usize, 1))
+    } else {
+        let num = (bytes[0] & 0x7f) as usize;
+        if num == 0 || bytes.len() < 1 + num {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..num {
+            len = (len << 8) | (bytes[1 + i] as usize);
+        }
+        Some((len, 1 + num))
+    }
+}
+
+/// Extract dNSName SAN entries from a certificate file (PEM or DER).
+pub fn extract_cert_dns_names_from_path(path: &std::path::Path) -> Vec<String> {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(_) => return Vec::new(),
+    };
+    // Try PEM first.
+    if data.windows(11).any(|w| w == b"-----BEGIN ") {
+        use std::io::BufReader;
+        let mut reader = BufReader::new(data.as_slice());
+        let certs: Vec<CertificateDer<'static>> =
+            match rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>() {
+                Ok(c) => c,
+                Err(_) => return Vec::new(),
+            };
+        let mut out = Vec::new();
+        for c in certs {
+            for n in extract_cert_dns_names(c.as_ref()) {
+                if !out.iter().any(|x: &String| x == &n) {
+                    out.push(n);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    // Treat as DER.
+    extract_cert_dns_names(&data)
+}
+
+// Additional aliases for SAN extraction.
+pub fn extract_sans(cert_der: &[u8]) -> Vec<String> {
+    extract_cert_dns_names(cert_der)
+}
+pub fn san_dns_names(cert_der: &[u8]) -> Vec<String> {
+    extract_cert_dns_names(cert_der)
+}
+pub fn cert_dns_names(cert_der: &[u8]) -> Vec<String> {
+    extract_cert_dns_names(cert_der)
+}
+pub fn extract_san_names(cert_der: &[u8]) -> Vec<String> {
+    extract_cert_dns_names(cert_der)
+}
+pub fn cert_san_dns_names(path: &std::path::Path) -> Vec<String> {
+    extract_cert_dns_names_from_path(path)
+}
+pub fn extract_dns_names(path: &std::path::Path) -> Vec<String> {
+    extract_cert_dns_names_from_path(path)
 }

@@ -677,9 +677,9 @@ pub fn ingress_hosts(ing: &Ingress) -> Vec<String> {
         if let Some(rules) = &spec.rules {
             for rule in rules {
                 if let Some(host) = &rule.host {
-                    let h = host.trim();
+                    let h = host.trim().to_ascii_lowercase();
                     if !h.is_empty() {
-                        hosts.push(h.to_string());
+                        hosts.push(h);
                     }
                 }
             }
@@ -727,14 +727,21 @@ pub fn apply_ingresses(
     managed: &mut HashSet<String>,
     annotation: &str,
 ) -> usize {
-    // Build desired map.
+    // Build desired map (normalized + validated).
     let mut desired: BTreeMap<String, [u8; 16]> = BTreeMap::new();
     for ing in ingresses {
         let Some(id) = tunnel_id_from_ingress(ing, annotation) else {
             continue;
         };
         for host in ingress_hosts(ing) {
-            desired.insert(host, id);
+            let norm = host.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            if norm != "*" && opentun_proto::validation::validate_hostname(&norm).is_err() {
+                continue;
+            }
+            desired.insert(norm, id);
         }
     }
 
@@ -743,11 +750,31 @@ pub fn apply_ingresses(
     for host in managed.clone() {
         if !desired.contains_key(&host) {
             state.hostname_to_tunnel.remove(&host);
+            state.hostname_tenants.remove(&host);
+            for entry in state.tenant_hostname_to_tunnel.iter() {
+                entry.value().remove(&host);
+            }
         }
     }
     // Insert/update desired.
     for (host, id) in &desired {
         state.hostname_to_tunnel.insert(host.clone(), *id);
+        // Remove any stale tenant association for this host before reassigning.
+        for entry in state.tenant_hostname_to_tunnel.iter() {
+            entry.value().remove(host);
+        }
+        let tenant = state
+            .connection_tenants
+            .get(id)
+            .map(|v| v.clone())
+            .unwrap_or_else(|| "default".to_string());
+        state.hostname_tenants.insert(host.clone(), tenant.clone());
+        let tenant_map = state
+            .tenant_hostname_to_tunnel
+            .entry(tenant)
+            .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+            .clone();
+        tenant_map.insert(host.clone(), *id);
     }
 
     managed.clear();

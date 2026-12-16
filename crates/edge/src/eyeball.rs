@@ -18,13 +18,27 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
 
-#[cfg(feature = "dev-tls")]
-#[allow(unreachable_code)]
-pub async fn run_eyeball_listener(
+async fn serve_eyeball_stream<S>(stream: S, state: Arc<EdgeState>, proto: &'static str)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let svc = service_fn(move |req| {
+        let state = state.clone();
+        async move { handle_request_with_proto(state, req, proto).await }
+    });
+    let _ = AutoBuilder::new(hyper_util::rt::TokioExecutor::new())
+        .serve_connection_with_upgrades(io, svc)
+        .await;
+}
+
+/// Serve HTTPS eyeball traffic using the supplied `tls_config`.
+pub async fn run_eyeball_listener_with_tls(
     listener: TcpListener,
     state: Arc<EdgeState>,
+    tls_config: Arc<rustls::ServerConfig>,
 ) -> anyhow::Result<()> {
-    let acceptor = TlsAcceptor::from(dev_server_config());
+    let acceptor = TlsAcceptor::from(tls_config);
     loop {
         let (tcp, _) = match listener.accept().await {
             Ok(x) => x,
@@ -37,17 +51,34 @@ pub async fn run_eyeball_listener(
                 Ok(t) => t,
                 Err(_) => return,
             };
-            let io = TokioIo::new(tls);
-            let svc = service_fn(move |req| {
-                let state = state.clone();
-                async move { handle_request(state, req).await }
-            });
-            let _ = AutoBuilder::new(hyper_util::rt::TokioExecutor::new())
-                .serve_connection_with_upgrades(io, svc)
-                .await;
+            serve_eyeball_stream(tls, state, "https").await;
         });
     }
-    Ok(())
+}
+
+/// Serve plain HTTP eyeball traffic (e.g. `:80` / `:8080`).
+pub async fn run_eyeball_http_listener(
+    listener: TcpListener,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<()> {
+    loop {
+        let (tcp, _) = match listener.accept().await {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            serve_eyeball_stream(tcp, state, "http").await;
+        });
+    }
+}
+
+#[cfg(feature = "dev-tls")]
+pub async fn run_eyeball_listener(
+    listener: TcpListener,
+    state: Arc<EdgeState>,
+) -> anyhow::Result<()> {
+    run_eyeball_listener_with_tls(listener, state, dev_server_config()).await
 }
 
 #[cfg(not(feature = "dev-tls"))]
@@ -57,17 +88,18 @@ pub async fn run_eyeball_listener(
 ) -> anyhow::Result<()> {
     let _ = state;
     Err(anyhow::anyhow!(
-        "dev-tls feature is required for run_eyeball_listener without configured certificates"
+        "dev-tls feature is required for run_eyeball_listener without configured certificates; use run_eyeball_listener_with_tls"
     ))
 }
 
-async fn handle_request(
+async fn handle_request_with_proto(
     state: Arc<EdgeState>,
     req: Request<hyper::body::Incoming>,
+    forwarded_proto: &'static str,
 ) -> Result<Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let start = std::time::Instant::now();
     let _guard = opentun_core::metrics::http_requests_active_guard();
-    let res = handle_request_inner(state, req).await;
+    let res = handle_request_inner(state, req, forwarded_proto).await;
     opentun_core::metrics::request_duration_seconds(start.elapsed().as_secs_f64());
     res
 }
@@ -75,6 +107,7 @@ async fn handle_request(
 async fn handle_request_inner(
     state: Arc<EdgeState>,
     mut req: Request<hyper::body::Incoming>,
+    forwarded_proto: &'static str,
 ) -> Result<Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let req_headers = req.headers().clone();
     let host_header = req_headers
@@ -629,16 +662,20 @@ async fn handle_request_inner(
     };
     let mut framed = Framed::new(stream, FrameCodec::new());
 
-    // Sanitize and inject downstream identity headers.
+    // Sanitize and inject downstream identity / proxy headers.
     let mut headers: Vec<(String, Vec<u8>)> = parts
         .headers
         .iter()
         .filter(|(k, _)| {
             let name = k.as_str().to_ascii_lowercase();
-            !name.starts_with("x-opentun-")
+            !name.starts_with("x-opentun-") && name != "x-forwarded-proto"
         })
         .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
         .collect();
+    headers.push((
+        "X-Forwarded-Proto".into(),
+        forwarded_proto.as_bytes().to_vec(),
+    ));
     // Strip malformed Content-Length entries in all cases so invalid framing
     // is never forwarded.
     headers.retain(|(k, v)| {

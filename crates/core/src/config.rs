@@ -543,6 +543,15 @@ pub struct AcmeConfig {
 pub struct EdgeConfig {
     #[serde(default)]
     pub listen: String,
+    #[serde(default, alias = "eyeball-listen", alias = "https_listen")]
+    pub eyeball_listen: Option<String>,
+    #[serde(
+        default,
+        alias = "eyeball-http-listen",
+        alias = "http_listen",
+        alias = "http-listen"
+    )]
+    pub eyeball_http_listen: Option<String>,
     #[serde(default)]
     pub domain: String,
     #[serde(default)]

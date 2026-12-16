@@ -55,6 +55,8 @@ pub struct Args {
     target: String,
     #[arg(long)]
     url: Option<String>,
+    #[arg(long, aliases = ["host"])]
+    hostname: Vec<String>,
     #[arg(short, long, default_value = "default")]
     account: String,
     #[arg(long)]
@@ -337,6 +339,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     if !client_access_mode {
         // Multi-HA / config-managed mode (preserves prior features).
         let (cfg, watch_path) = build_origin_config_from_args(&args);
+        mgmt_ingress.store(Arc::new(IngressTable::from_config(&cfg)));
         let server_name = edge_server_name(&args.edge)?;
 
         let store = shared_config(cfg);
@@ -381,8 +384,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     // Client-access bridge mode.
     use rand::RngCore;
     let setup = prepare_client_access_config(&args).await?;
-    let mut tunnel_id = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut tunnel_id);
+    let tunnel_id = match setup.tunnel_id {
+        Some(tid) => tid,
+        None => {
+            let mut tid = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut tid);
+            tid
+        }
+    };
+    if let Some(ref ing) = setup.ingress {
+        mgmt_ingress.store(ing.load_full());
+    }
+    let session_ingress = setup.ingress.as_ref().map(|_| mgmt_ingress.clone());
     let bind_addr: SocketAddr = if setup.addr.is_ipv6() {
         "[::]:0".parse()?
     } else {
@@ -397,10 +410,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         &endpoint,
         setup.addr,
         &setup.server_name,
-        &args.account,
+        &setup.account,
         &setup.service_token,
         tunnel_id,
         &setup.target,
+        session_ingress,
         &shutdown,
         backoff,
     )
@@ -413,13 +427,37 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 struct ClientAccessSetup {
     addr: SocketAddr,
     server_name: String,
+    account: String,
     service_token: String,
     target: String,
+    tunnel_id: Option<[u8; 16]>,
+    ingress: Option<SharedIngress>,
     client_config: quinn::ClientConfig,
 }
 
+fn is_http_like_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+}
+
 async fn prepare_client_access_config(args: &Args) -> anyhow::Result<ClientAccessSetup> {
-    let service_token = args.service_token.clone().unwrap_or_default();
+    let file_cfg = args
+        .config
+        .as_ref()
+        .and_then(|path| load_toml::<OriginConfig>(path).ok());
+    let service_token = args
+        .service_token
+        .clone()
+        .or_else(|| {
+            file_cfg
+                .as_ref()
+                .map(|c| c.tunnel_secret.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
     if service_token.is_empty() && !args.dev_mode {
         anyhow::bail!(
             "no service token configured; refusing to connect without authentication. \
@@ -439,13 +477,62 @@ async fn prepare_client_access_config(args: &Args) -> anyhow::Result<ClientAcces
     } else {
         args.target.clone()
     };
-    let (file_ca, file_pinned, file_tls_min) = if let Some(path) = &args.config {
-        match load_toml::<OriginConfig>(path) {
-            Ok(c) => (c.ca_path, c.pinned_cert, c.tls_min_version),
-            Err(_) => (None, None, None),
-        }
+    let account = if args.account != "default" {
+        args.account.clone()
+    } else if let Some(tag) = file_cfg
+        .as_ref()
+        .map(|c| c.account_tag.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        tag
     } else {
-        (None, None, None)
+        args.account.clone()
+    };
+    let tunnel_id = args
+        .tunnel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            file_cfg
+                .as_ref()
+                .map(|c| c.tunnel_id.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .map(|tid| crate::connection::resolve_tunnel_id(tid, 0));
+
+    let mut rules = file_cfg
+        .as_ref()
+        .map(IngressTable::from_config)
+        .map(|t| t.rules)
+        .unwrap_or_default();
+    let service_url = match args.url.as_deref() {
+        Some(url) if url.contains("://") => url.to_string(),
+        _ => format!("http://{target}"),
+    };
+    let mut added_host = false;
+    for host in &args.hostname {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            rules.push(crate::ingress::IngressRule::new(trimmed, "*", &service_url));
+            added_host = true;
+        }
+    }
+    if !added_host && args.url.as_deref().is_some_and(is_http_like_url) {
+        rules.push(crate::ingress::IngressRule::new("*", "*", &service_url));
+    }
+    let ingress = if rules.is_empty() {
+        None
+    } else {
+        Some(Arc::new(ArcSwap::from_pointee(IngressTable {
+            rules,
+            ..Default::default()
+        })))
+    };
+
+    let (file_ca, file_pinned, file_tls_min) = match file_cfg {
+        Some(c) => (c.ca_path, c.pinned_cert, c.tls_min_version),
+        None => (None, None, None),
     };
     let ca_path = args
         .ca_path
@@ -467,8 +554,11 @@ async fn prepare_client_access_config(args: &Args) -> anyhow::Result<ClientAcces
     Ok(ClientAccessSetup {
         addr,
         server_name,
+        account,
         service_token,
         target,
+        tunnel_id,
+        ingress,
         client_config,
     })
 }
@@ -482,6 +572,7 @@ async fn run_client_access_loop(
     service_token: &str,
     tunnel_id: [u8; 16],
     target: &str,
+    ingress: Option<SharedIngress>,
     shutdown: &opentun_core::CancellationToken,
     mut backoff: opentun_core::reconnect::Backoff,
 ) -> anyhow::Result<()> {
@@ -497,6 +588,7 @@ async fn run_client_access_loop(
             service_token,
             tunnel_id,
             target,
+            ingress.clone(),
             shutdown,
             &mut backoff,
         )
@@ -523,6 +615,180 @@ async fn run_client_access_loop(
     }
 }
 
+struct PrefixedStream<S> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix: std::io::Cursor::new(prefix),
+            inner,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let pos = self.prefix.position() as usize;
+        let data = self.prefix.get_ref();
+        if pos < data.len() {
+            let n = (data.len() - pos).min(buf.remaining());
+            buf.put_slice(&data[pos..pos + n]);
+            self.prefix.set_position((pos + n) as u64);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn bridge_raw_tcp_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    target: &str,
+    shutdown: &opentun_core::CancellationToken,
+) {
+    match TcpStream::connect(target).await {
+        Ok(mut tcp) => {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    let _ = stream.shutdown().await;
+                }
+                r = tokio::io::copy_bidirectional(&mut tcp, &mut stream) => {
+                    tracing::info!(?r, "origin bridge ended");
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(%e, "origin failed to connect target");
+            let _ = stream.shutdown().await;
+        }
+    }
+}
+
+async fn dispatch_client_access_stream(
+    mut qs: QuinnBiStream,
+    target: &str,
+    ingress: Option<SharedIngress>,
+    shutdown: &opentun_core::CancellationToken,
+) {
+    let Some(ing) = ingress else {
+        bridge_raw_tcp_stream(qs, target, shutdown).await;
+        return;
+    };
+
+    let mut hdr = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        match qs.recv.read(&mut hdr[filled..]).await {
+            Ok(Some(0)) | Ok(None) => {
+                if filled == 0 {
+                    let _ = qs.send.finish();
+                } else {
+                    bridge_raw_tcp_stream(
+                        PrefixedStream::new(hdr[..filled].to_vec(), qs),
+                        target,
+                        shutdown,
+                    )
+                    .await;
+                }
+                return;
+            }
+            Ok(Some(n)) => filled += n,
+            Err(_) => {
+                let _ = qs.send.finish();
+                return;
+            }
+        }
+    }
+
+    let len = u32::from_be_bytes(hdr) as usize;
+    if len == 0 || len > opentun_proto::MAX_FRAME_SIZE {
+        bridge_raw_tcp_stream(PrefixedStream::new(hdr.to_vec(), qs), target, shutdown).await;
+        return;
+    }
+
+    let mut payload = vec![0u8; len];
+    let mut read = 0usize;
+    while read < len {
+        match qs.recv.read(&mut payload[read..]).await {
+            Ok(Some(0)) | Ok(None) => {
+                let mut prefix = Vec::with_capacity(4 + read);
+                prefix.extend_from_slice(&hdr);
+                prefix.extend_from_slice(&payload[..read]);
+                bridge_raw_tcp_stream(PrefixedStream::new(prefix, qs), target, shutdown).await;
+                return;
+            }
+            Ok(Some(n)) => read += n,
+            Err(_) => {
+                let _ = qs.send.finish();
+                return;
+            }
+        }
+    }
+
+    if let Ok(env) = opentun_proto::decode::<Envelope>(&payload) {
+        match env.kind {
+            MessageKind::HttpRequestHead => {
+                if let Ok(head) =
+                    opentun_proto::decode::<opentun_proto::HttpRequestHead>(&env.payload)
+                {
+                    let stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin> =
+                        Box::new(qs);
+                    crate::proxy::handle_predecoded_http_request(head, stream, ing, false).await;
+                } else {
+                    let _ = qs.send.finish();
+                }
+            }
+            MessageKind::TcpOpen => {
+                bridge_raw_tcp_stream(qs, target, shutdown).await;
+            }
+            MessageKind::Heartbeat => {
+                let pong = Envelope::new(MessageKind::Heartbeat, env.payload);
+                let _ = crate::connection::write_frame(&mut qs.send, &pong).await;
+                let _ = qs.send.finish();
+            }
+            _ => {
+                let _ = qs.send.finish();
+            }
+        }
+        return;
+    }
+
+    let mut prefix = Vec::with_capacity(4 + payload.len());
+    prefix.extend_from_slice(&hdr);
+    prefix.extend_from_slice(&payload);
+    bridge_raw_tcp_stream(PrefixedStream::new(prefix, qs), target, shutdown).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_client_access_session(
     endpoint: &quinn::Endpoint,
@@ -532,9 +798,28 @@ async fn run_client_access_session(
     service_token: &str,
     tunnel_id: [u8; 16],
     target: &str,
+    ingress: Option<SharedIngress>,
     shutdown: &opentun_core::CancellationToken,
     backoff: &mut opentun_core::reconnect::Backoff,
 ) -> Result<(), SessionOutcomeErr> {
+    let local_routes = ingress
+        .as_ref()
+        .map(|ing| {
+            let table = ing.load();
+            crate::encode_local_configuration_routes(&table.rules, None)
+        })
+        .unwrap_or_default();
+    let config_hash = if local_routes.is_empty() {
+        0
+    } else {
+        crate::local_config_hash(&local_routes)
+    };
+    let capabilities = if ingress.is_some() {
+        opentun_proto::ORIGIN_CAPABILITIES
+    } else {
+        0
+    };
+
     let connecting = endpoint
         .connect(addr, server_name)
         .map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
@@ -551,7 +836,7 @@ async fn run_client_access_session(
         },
         tunnel_id,
         conn_index: 0,
-        config_hash: 0,
+        config_hash,
         options: ConnectionOptions {
             client_version: "0.1.0".into(),
             os_arch: std::env::consts::ARCH.into(),
@@ -559,7 +844,7 @@ async fn run_client_access_session(
             compression_quality: 0,
             num_previous_attempts: 0,
         },
-        capabilities: 0,
+        capabilities,
         min_protocol_version: opentun_proto::PROTOCOL_VERSION,
     };
     let reg_bytes = opentun_proto::encode(&reg).map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
@@ -613,6 +898,14 @@ async fn run_client_access_session(
         drop(send);
         drop(recv);
 
+        if resp.sync_config && !local_routes.is_empty() {
+            if let Err(e) =
+                crate::send_local_configuration(&conn, config_hash, local_routes.clone()).await
+            {
+                tracing::warn!(%e, "client-access SendLocalConfiguration failed");
+            }
+        }
+
         loop {
             while streams.try_join_next().is_some() {}
             tokio::select! {
@@ -627,26 +920,17 @@ async fn run_client_access_session(
                                 continue;
                             };
                             let target = target.to_string();
+                            let stream_ingress = ingress.clone();
                             let stream_shutdown = shutdown.clone();
                             streams.spawn(async move {
                                 let _permit = permit;
-                                let mut qs = QuinnBiStream { send, recv };
-                                match TcpStream::connect(&target).await {
-                                    Ok(mut tcp) => {
-                                        tokio::select! {
-                                            _ = stream_shutdown.cancelled() => {
-                                                let _ = qs.send.finish();
-                                            }
-                                            r = tokio::io::copy_bidirectional(&mut tcp, &mut qs) => {
-                                                tracing::info!(?r, "origin bridge ended");
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(%e, "origin failed to connect target");
-                                        let _ = qs.send.finish();
-                                    }
-                                }
+                                dispatch_client_access_stream(
+                                    QuinnBiStream { send, recv },
+                                    &target,
+                                    stream_ingress,
+                                    &stream_shutdown,
+                                )
+                                .await;
                             });
                         }
                         Err(e) => {
@@ -1215,6 +1499,7 @@ mod edge_server_name_tests {
             "sec",
             [1u8; 16],
             "127.0.0.1:5500",
+            None,
             &shutdown,
             &mut backoff,
         )
@@ -1229,6 +1514,7 @@ mod edge_server_name_tests {
             "wrong",
             [1u8; 16],
             "127.0.0.1:5500",
+            None,
             &shutdown,
             &mut backoff,
         )
@@ -1402,6 +1688,7 @@ mod edge_server_name_tests {
             "sec",
             [2u8; 16],
             &echo_addr.to_string(),
+            None,
             &shutdown,
             backoff,
         )
@@ -1421,6 +1708,7 @@ mod edge_server_name_tests {
             "sec",
             [2u8; 16],
             &echo_addr.to_string(),
+            None,
             &cancelled,
             opentun_core::reconnect::Backoff::new(
                 std::time::Duration::from_millis(5),
@@ -1578,6 +1866,7 @@ mod edge_server_name_tests {
                 "sec",
                 [3u8; 16],
                 &closed_target,
+                None,
                 &shutdown,
                 &mut backoff,
             )
@@ -1602,12 +1891,276 @@ mod edge_server_name_tests {
             "sec",
             [3u8; 16],
             &closed_target,
+            None,
             &shutdown,
             &mut backoff,
         )
         .await;
         assert!(res5.is_ok());
         let _ = srv_task.await;
+    }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn client_access_session_sends_local_config_and_handles_http_and_tcp() {
+        use clap::Parser;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // Start a local HTTP upstream server.
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                let (reader, mut writer) = stream.split();
+                let mut br = BufReader::new(reader);
+                let mut first_line = String::new();
+                let _ = br.read_line(&mut first_line).await;
+                if first_line.starts_with("RAW ") {
+                    let _ = writer.write_all(b"raw-ok").await;
+                    let _ = writer.flush().await;
+                } else {
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nhello\r\n";
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                    let _ = writer.flush().await;
+                }
+            }
+        });
+
+        let args = super::Args::try_parse_from([
+            "opentun-origin",
+            "--edge",
+            "127.0.0.1:4433",
+            "--dev-mode",
+            "--tunnel-id",
+            "0102030405060708090a0b0c0d0e0f10",
+            "--url",
+            &format!("http://{upstream_addr}"),
+            "--hostname",
+            "app.example.com",
+        ])
+        .unwrap();
+        let setup = super::prepare_client_access_config(&args).await.unwrap();
+        assert_eq!(
+            setup.tunnel_id,
+            Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        );
+        let ingress = setup.ingress.expect("http --url should configure ingress");
+        assert_eq!(ingress.load().rules.len(), 1);
+        assert_eq!(ingress.load().rules[0].hostname, "app.example.com");
+
+        let endpoint = test_quic_client_endpoint();
+        let srv_ep = test_quic_server_endpoint();
+        let srv_addr = srv_ep.local_addr().unwrap();
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            let conn = srv_ep.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut lb = [0u8; 4];
+            recv.read_exact(&mut lb).await.unwrap();
+            let mut pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+            recv.read_exact(&mut pl).await.unwrap();
+            let reg_env: opentun_proto::Envelope = opentun_proto::decode(&pl).unwrap();
+            let reg: opentun_proto::RegisterConnection =
+                opentun_proto::decode(&reg_env.payload).unwrap();
+            assert_eq!(reg.capabilities, opentun_proto::ORIGIN_CAPABILITIES);
+            assert_ne!(reg.config_hash, 0);
+
+            let ok = opentun_proto::RegisterConnectionResponse {
+                conn_uuid: reg.tunnel_id,
+                location: "local".into(),
+                remotely_managed: false,
+                sync_config: true,
+                capabilities: opentun_proto::ORIGIN_CAPABILITIES,
+                min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+            };
+            let env = opentun_proto::Envelope::new(
+                opentun_proto::MessageKind::RegisterConnectionResponse,
+                opentun_proto::encode(&ok).unwrap(),
+            );
+            let b = opentun_proto::encode(&env).unwrap();
+            send.write_all(&(b.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            send.write_all(&b).await.unwrap();
+            send.flush().await.unwrap();
+
+            // Expect SendLocalConfiguration containing app.example.com.
+            let (_s_cfg, mut r_cfg) = conn.accept_bi().await.unwrap();
+            r_cfg.read_exact(&mut lb).await.unwrap();
+            let mut cfg_pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+            r_cfg.read_exact(&mut cfg_pl).await.unwrap();
+            let cfg_env: opentun_proto::Envelope = opentun_proto::decode(&cfg_pl).unwrap();
+            assert_eq!(
+                cfg_env.kind,
+                opentun_proto::MessageKind::SendLocalConfiguration
+            );
+            let slc: opentun_proto::SendLocalConfiguration =
+                opentun_proto::decode(&cfg_env.payload).unwrap();
+            let slc_json: serde_json::Value = serde_json::from_slice(&slc.routes).unwrap();
+            assert_eq!(slc_json["rules"][0]["hostname"], "app.example.com");
+
+            // 1) Open an eyeball HttpRequestHead stream.
+            let (mut hs, mut hr) = conn.open_bi().await.unwrap();
+            let head = opentun_proto::HttpRequestHead {
+                method: "GET".into(),
+                uri: "/hi".into(),
+                headers: vec![("Host".into(), "app.example.com".into())],
+                content_length: None,
+                has_body: false,
+            };
+            let henv = opentun_proto::Envelope::new(
+                opentun_proto::MessageKind::HttpRequestHead,
+                opentun_proto::encode(&head).unwrap(),
+            );
+            let hb = opentun_proto::encode(&henv).unwrap();
+            hs.write_all(&(hb.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            hs.write_all(&hb).await.unwrap();
+            hs.flush().await.unwrap();
+            let _ = hs.finish();
+
+            hr.read_exact(&mut lb).await.unwrap();
+            let mut rhead_pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+            hr.read_exact(&mut rhead_pl).await.unwrap();
+            let rhead_env: opentun_proto::Envelope = opentun_proto::decode(&rhead_pl).unwrap();
+            assert_eq!(rhead_env.kind, opentun_proto::MessageKind::HttpResponseHead);
+            let rhead: opentun_proto::HttpResponseHead =
+                opentun_proto::decode(&rhead_env.payload).unwrap();
+            assert_eq!(rhead.status, 200);
+            let mut body_out = Vec::new();
+            loop {
+                hr.read_exact(&mut lb).await.unwrap();
+                let mut fpl = vec![0u8; u32::from_be_bytes(lb) as usize];
+                hr.read_exact(&mut fpl).await.unwrap();
+                let fenv: opentun_proto::Envelope = opentun_proto::decode(&fpl).unwrap();
+                match fenv.kind {
+                    opentun_proto::MessageKind::BodyChunk => {
+                        let chunk: opentun_proto::BodyChunk =
+                            opentun_proto::decode(&fenv.payload).unwrap();
+                        body_out.extend_from_slice(&chunk.bytes);
+                    }
+                    opentun_proto::MessageKind::BodyEnd => break,
+                    other => panic!("unexpected frame kind: {other:?}"),
+                }
+            }
+            assert_eq!(&body_out, b"hello\r\n");
+
+            // 2) Open a raw TCP stream fallback (non-envelope bytes "RAW ping\n").
+            let (mut ts, mut tr) = conn.open_bi().await.unwrap();
+            ts.write_all(b"RAW ping\n").await.unwrap();
+            ts.flush().await.unwrap();
+            let _ = ts.finish();
+            let mut raw_resp = vec![0u8; 6];
+            tr.read_exact(&mut raw_resp).await.unwrap();
+            assert_eq!(&raw_resp, b"raw-ok");
+
+            // 3) Heartbeat + TcpOpen + empty/short/invalid-envelope streams.
+            let (mut hbs, mut hbr) = conn.open_bi().await.unwrap();
+            let hbb = opentun_proto::encode(&opentun_proto::Envelope::new(
+                opentun_proto::MessageKind::Heartbeat,
+                b"ping".to_vec(),
+            ))
+            .unwrap();
+            hbs.write_all(&(hbb.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            hbs.write_all(&hbb).await.unwrap();
+            hbs.flush().await.unwrap();
+            let _ = hbs.finish();
+            hbr.read_exact(&mut lb).await.unwrap();
+            let mut hbr_pl = vec![0u8; u32::from_be_bytes(lb) as usize];
+            hbr.read_exact(&mut hbr_pl).await.unwrap();
+            assert_eq!(
+                opentun_proto::decode::<opentun_proto::Envelope>(&hbr_pl)
+                    .unwrap()
+                    .kind,
+                opentun_proto::MessageKind::Heartbeat
+            );
+
+            let (mut empty_s, _empty_r) = conn.open_bi().await.unwrap();
+            let _ = empty_s.finish();
+
+            let (mut short_s, _short_r) = conn.open_bi().await.unwrap();
+            short_s.write_all(b"GE").await.unwrap();
+            let _ = short_s.finish();
+
+            let _ = done_tx.send(());
+        });
+
+        let shutdown = opentun_core::CancellationToken::new();
+        let shut_clone = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = done_rx.await;
+            shut_clone.cancel();
+        });
+        let mut backoff = opentun_core::reconnect::Backoff::new(
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(50),
+        );
+        let res = super::run_client_access_session(
+            &endpoint,
+            srv_addr,
+            "localhost",
+            "dev",
+            "",
+            setup.tunnel_id.unwrap(),
+            &setup.target,
+            Some(ingress),
+            &shutdown,
+            &mut backoff,
+        )
+        .await;
+        assert!(res.is_ok());
+        srv_task.await.unwrap();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn prepare_client_access_config_loads_toml_and_schemeless_hostname_rules() {
+        use clap::Parser;
+        let cfg_path =
+            std::env::temp_dir().join(format!("opentun-origin-toml-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &cfg_path,
+            r#"
+tunnel_id = "0a0b0c0d0e0f10111213141516171819"
+account_tag = "team-a"
+tunnel_secret = "toml-secret"
+"#,
+        )
+        .unwrap();
+        let args = super::Args::try_parse_from([
+            "opentun-origin",
+            "--edge",
+            "127.0.0.1:4433",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--url",
+            "127.0.0.1:5555",
+            "--hostname",
+            "toml.example.com",
+        ])
+        .unwrap();
+        let setup = super::prepare_client_access_config(&args).await.unwrap();
+        let _ = std::fs::remove_file(&cfg_path);
+        assert_eq!(setup.account, "team-a");
+        assert_eq!(setup.service_token, "toml-secret");
+        assert!(setup.tunnel_id.is_some());
+        let ing = setup.ingress.unwrap();
+        assert_eq!(ing.load().rules[0].hostname, "toml.example.com");
+        assert_eq!(ing.load().rules[0].service_url, "http://127.0.0.1:5555");
     }
 }
 

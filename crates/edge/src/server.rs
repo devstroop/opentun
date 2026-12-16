@@ -23,9 +23,9 @@ impl EdgeServer {
     pub async fn run(&self) -> anyhow::Result<()> {
         #[cfg(not(feature = "dev-tls"))]
         {
-            return Err(anyhow::anyhow!(
+            Err(anyhow::anyhow!(
                 "dev-tls feature is required for EdgeServer::run without configured certificates"
-            ));
+            ))
         }
         #[cfg(feature = "dev-tls")]
         {
@@ -318,6 +318,43 @@ fn resolve_edge_secrets(config: &EdgeConfig, state: &Arc<EdgeState>) -> anyhow::
     Ok(())
 }
 
+async fn bind_edge_listeners_with_tls(
+    config: EdgeConfig,
+    state: Arc<EdgeState>,
+    tls_config: Arc<rustls::ServerConfig>,
+) -> anyhow::Result<(
+    SocketAddr,
+    SocketAddr,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+)> {
+    let quic_server_config = QuicServerConfig::try_from(tls_config.as_ref().clone())
+        .map_err(|e| anyhow::anyhow!("build quic server config: {e}"))?;
+    let server_config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
+    let quic_endpoint = quinn::Endpoint::server(server_config, config.quic_listen)
+        .map_err(|e| anyhow::anyhow!("bind quic endpoint: {e}"))?;
+    let quic_addr = quic_endpoint
+        .local_addr()
+        .map_err(|e| anyhow::anyhow!("quic local addr: {e}"))?;
+
+    let eyeball_listener = tokio::net::TcpListener::bind(config.eyeball_listen)
+        .await
+        .map_err(|e| anyhow::anyhow!("bind eyeball listener: {e}"))?;
+    let eyeball_addr = eyeball_listener
+        .local_addr()
+        .map_err(|e| anyhow::anyhow!("eyeball local addr: {e}"))?;
+
+    let state_quic = state.clone();
+    let quic_handle = tokio::spawn(run_quic_listener(quic_endpoint, state_quic));
+    let state_eye = state.clone();
+    let eyeball_handle = tokio::spawn(crate::eyeball::run_eyeball_listener_with_tls(
+        eyeball_listener,
+        state_eye,
+        tls_config,
+    ));
+    Ok((quic_addr, eyeball_addr, quic_handle, eyeball_handle))
+}
+
 async fn bind_edge_listeners(
     config: EdgeConfig,
     state: Arc<EdgeState>,
@@ -330,36 +367,13 @@ async fn bind_edge_listeners(
     #[cfg(not(feature = "dev-tls"))]
     {
         let _ = (config, state);
-        return Err(anyhow::anyhow!("dev-tls feature is required for run_edge"));
+        Err(anyhow::anyhow!(
+            "dev-tls feature is required for run_edge without configured certificates; use run_edge_with_tls"
+        ))
     }
     #[cfg(feature = "dev-tls")]
     {
-        let server_config = opentun_core::tls::dev_server_config();
-        let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone())
-            .map_err(|e| anyhow::anyhow!("build quic server config: {e}"))?;
-        let server_config =
-            quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
-        let quic_endpoint = quinn::Endpoint::server(server_config, config.quic_listen)
-            .map_err(|e| anyhow::anyhow!("bind quic endpoint: {e}"))?;
-        let quic_addr = quic_endpoint
-            .local_addr()
-            .map_err(|e| anyhow::anyhow!("quic local addr: {e}"))?;
-
-        let eyeball_listener = tokio::net::TcpListener::bind(config.eyeball_listen)
-            .await
-            .map_err(|e| anyhow::anyhow!("bind eyeball listener: {e}"))?;
-        let eyeball_addr = eyeball_listener
-            .local_addr()
-            .map_err(|e| anyhow::anyhow!("eyeball local addr: {e}"))?;
-
-        let state_quic = state.clone();
-        let quic_handle = tokio::spawn(run_quic_listener(quic_endpoint, state_quic));
-        let state_eye = state.clone();
-        let eyeball_handle = tokio::spawn(crate::eyeball::run_eyeball_listener(
-            eyeball_listener,
-            state_eye,
-        ));
-        Ok((quic_addr, eyeball_addr, quic_handle, eyeball_handle))
+        bind_edge_listeners_with_tls(config, state, opentun_core::tls::dev_server_config()).await
     }
 }
 
@@ -375,7 +389,30 @@ pub async fn run_edge(
 
     let (quic_addr, eyeball_addr, quic_handle, eyeball_handle) =
         bind_edge_listeners(config, state).await?;
+    spawn_edge_monitors(quic_handle, eyeball_handle);
+    Ok((quic_addr, eyeball_addr))
+}
 
+pub async fn run_edge_with_tls(
+    config: EdgeConfig,
+    state: Arc<EdgeState>,
+    tls_config: Arc<rustls::ServerConfig>,
+) -> anyhow::Result<(SocketAddr, SocketAddr)> {
+    resolve_edge_secrets(&config, &state)?;
+    tracing::info!(
+        allowlist_size = state.hostname_to_tunnel.len(),
+        "edge starting (configured TLS)"
+    );
+    let (quic_addr, eyeball_addr, quic_handle, eyeball_handle) =
+        bind_edge_listeners_with_tls(config, state, tls_config).await?;
+    spawn_edge_monitors(quic_handle, eyeball_handle);
+    Ok((quic_addr, eyeball_addr))
+}
+
+fn spawn_edge_monitors(
+    quic_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+    eyeball_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let quic_abort = quic_handle.abort_handle();
     let eyeball_abort = eyeball_handle.abort_handle();
 
@@ -402,8 +439,6 @@ pub async fn run_edge(
             }
         }
     });
-
-    Ok((quic_addr, eyeball_addr))
 }
 
 pub async fn run_edge_with_k8s(
@@ -460,7 +495,7 @@ pub async fn run_edge_with_k8s(
     Ok(())
 }
 
-#[cfg(feature = "dev-tls")]
+#[cfg_attr(not(feature = "dev-tls"), allow(dead_code))]
 async fn run_quic_listener(endpoint: quinn::Endpoint, state: Arc<EdgeState>) -> anyhow::Result<()> {
     loop {
         match endpoint.accept().await {
@@ -761,37 +796,93 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
     let _ = framed.flush().await;
 
     // Keep the connection alive; handle follow-up control messages on the
-    // registration stream until it closes.
-    while let Some(Ok(bytes)) = framed.next().await {
-        if let Ok(env) = opentun_proto::decode::<Envelope>(&bytes) {
-            match env.kind {
-                MessageKind::SendLocalConfiguration => {
-                    if let Ok(slc) = opentun_proto::decode::<SendLocalConfiguration>(&env.payload) {
-                        // Key by tunnel id via the admin registry so per-tunnel data
-                        // is retained; the single-slot EdgeRegistry is not used to
-                        // avoid clobbering across origins/tunnels.
-                        state
-                            .admin_registry
-                            .store_local_configuration(reg.tunnel_id, slc);
+    // registration stream and any newly opened control bi-streams until the
+    // QUIC connection closes or UnregisterConnection arrives.
+    let handle_ctrl = |env: &Envelope,
+                       tunnel_id: [u8; 16],
+                       tenant: &str,
+                       state: &Arc<EdgeState>|
+     -> Option<bytes::Bytes> {
+        match env.kind {
+            MessageKind::SendLocalConfiguration => {
+                if let Ok(slc) = opentun_proto::decode::<SendLocalConfiguration>(&env.payload) {
+                    state.apply_local_configuration_routes(tunnel_id, tenant, &slc);
+                    // Key by tunnel id via the admin registry so per-tunnel data
+                    // is retained; the single-slot EdgeRegistry is not used to
+                    // avoid clobbering across origins/tunnels.
+                    state
+                        .admin_registry
+                        .store_local_configuration(tunnel_id, slc);
+                }
+                None
+            }
+            MessageKind::Heartbeat => {
+                let ack = Envelope::new(MessageKind::HeartbeatAck, vec![]);
+                opentun_proto::encode(&ack).ok().map(bytes::Bytes::from)
+            }
+            MessageKind::UnregisterConnection => {
+                if let Ok(u) = opentun_proto::decode::<UnregisterConnection>(&env.payload) {
+                    state.unregister_connection_tenant(u.conn_uuid);
+                }
+                Some(bytes::Bytes::new())
+            }
+            _ => None,
+        }
+    };
+
+    let mut reg_stream_open = true;
+    let mut extra_streams = tokio::task::JoinSet::new();
+    loop {
+        while extra_streams.try_join_next().is_some() {}
+        tokio::select! {
+            _ = conn.closed() => break,
+            res = framed.next(), if reg_stream_open => {
+                match res {
+                    Some(Ok(bytes)) => {
+                        if let Ok(env) = opentun_proto::decode::<Envelope>(&bytes) {
+                            if let Some(reply) = handle_ctrl(&env, reg.tunnel_id, &tenant, &state) {
+                                if reply.is_empty() {
+                                    break;
+                                }
+                                let _ = framed.send(reply).await;
+                                let _ = framed.flush().await;
+                            }
+                        }
+                    }
+                    _ => {
+                        reg_stream_open = false;
                     }
                 }
-                MessageKind::Heartbeat => {
-                    let ack = Envelope::new(MessageKind::HeartbeatAck, vec![]);
-                    if let Ok(b) = opentun_proto::encode(&ack) {
-                        let _ = framed.send(bytes::Bytes::from(b)).await;
-                        let _ = framed.flush().await;
+            }
+            accepted = transport.accept_bi() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let st = state.clone();
+                        let tid = reg.tunnel_id;
+                        let ten = tenant.clone();
+                        let c = conn.clone();
+                        extra_streams.spawn(async move {
+                            let mut sub = Framed::new(stream, FrameCodec::new());
+                            while let Some(Ok(bytes)) = sub.next().await {
+                                if let Ok(env) = opentun_proto::decode::<Envelope>(&bytes) {
+                                    if let Some(reply) = handle_ctrl(&env, tid, &ten, &st) {
+                                        if reply.is_empty() {
+                                            c.close(0u32.into(), b"unregistered");
+                                            break;
+                                        }
+                                        let _ = sub.send(reply).await;
+                                        let _ = sub.flush().await;
+                                    }
+                                }
+                            }
+                        });
                     }
+                    Err(_) => break,
                 }
-                MessageKind::UnregisterConnection => {
-                    if let Ok(u) = opentun_proto::decode::<UnregisterConnection>(&env.payload) {
-                        state.unregister_connection_tenant(u.conn_uuid);
-                    }
-                    break;
-                }
-                _ => {}
             }
         }
     }
+    extra_streams.abort_all();
     drop(cleanup_guard);
 }
 

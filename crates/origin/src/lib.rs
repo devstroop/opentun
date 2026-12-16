@@ -525,6 +525,35 @@ pub use management as mgmt;
 pub use management as management_server;
 pub use management::*;
 
+/// Serialize origin ingress rules and optional catch-all route for
+/// `SendLocalConfiguration`.
+pub fn encode_local_configuration_routes(rules: &[IngressRule], route: Option<&str>) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct RulePayload<'a> {
+        hostname: &'a str,
+        path: &'a str,
+        service_url: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct LocalConfigPayload<'a> {
+        rules: Vec<RulePayload<'a>>,
+        route: Option<&'a str>,
+    }
+    let mapped = rules
+        .iter()
+        .map(|r| RulePayload {
+            hostname: &r.hostname,
+            path: &r.path,
+            service_url: &r.service_url,
+        })
+        .collect();
+    serde_json::to_vec(&LocalConfigPayload {
+        rules: mapped,
+        route,
+    })
+    .unwrap_or_default()
+}
+
 /// Compute a non-zero-ish hash for local configuration bytes.
 pub fn local_config_hash(bytes: &[u8]) -> u64 {
     // FNV-1a 64-bit; offset basis is non-zero even for empty input.

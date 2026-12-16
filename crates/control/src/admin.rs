@@ -1241,6 +1241,7 @@ async fn ui_hostname_mapping_action(
     let mut applied = 0usize;
     if let Some(es) = &state.edge_state {
         if !host.is_empty()
+            && host != "*"
             && opentun_proto::validation::validate_hostname(&host).is_ok()
             && tid_str.len() == 32
         {
@@ -1585,12 +1586,12 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
 
     let mut upserts: Vec<(String, Option<[u8; 16]>)> = Vec::new();
 
-    fn parse_tid(v: &serde_json::Value) -> Option<[u8; 16]> {
-        let s = match v {
-            serde_json::Value::String(s) => s.clone(),
-            _ => return None,
-        };
-        let s = s.trim();
+    fn parse_upsert_tid(v: Option<&serde_json::Value>) -> Option<Option<[u8; 16]>> {
+        let v = v?;
+        if v.is_null() {
+            return Some(None);
+        }
+        let s = v.as_str()?.trim();
         if s.len() != 32 {
             return None;
         }
@@ -1598,7 +1599,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
         for i in 0..16 {
             out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
         }
-        Some(out)
+        Some(Some(out))
     }
 
     let mut arrays_to_process: Vec<&serde_json::Value> = Vec::new();
@@ -1628,10 +1629,10 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                                 .or(obj.get("tunnel"))
                                 .or(obj.get("tunnelId"))
                                 .or(obj.get("id"))
-                                .or(obj.get("value"))
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null);
-                            upserts.push((host.to_string(), parse_tid(&tid_val)));
+                                .or(obj.get("value"));
+                            if let Some(parsed) = parse_upsert_tid(tid_val) {
+                                upserts.push((host.to_string(), parsed));
+                            }
                         }
                     }
                 }
@@ -1650,7 +1651,9 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
             for (host, v) in obj {
                 let host = host.trim();
                 if !host.is_empty() {
-                    upserts.push((host.to_string(), parse_tid(v)));
+                    if let Some(parsed) = parse_upsert_tid(Some(v)) {
+                        upserts.push((host.to_string(), parsed));
+                    }
                 }
             }
         }
@@ -1663,10 +1666,10 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                 .get("tunnel_id")
                 .or(body.get("tunnel"))
                 .or(body.get("tunnelId"))
-                .or(body.get("id"))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            upserts.push((host.to_string(), parse_tid(&tid_val)));
+                .or(body.get("id"));
+            if let Some(parsed) = parse_upsert_tid(tid_val) {
+                upserts.push((host.to_string(), parsed));
+            }
         }
     }
 
@@ -1681,13 +1684,10 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                 if let Some(host) = host {
                     let host = host.trim();
                     if !host.is_empty() {
-                        let tid_val = obj
-                            .get("tunnel_id")
-                            .or(obj.get("tunnel"))
-                            .or(obj.get("id"))
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null);
-                        upserts.push((host.to_string(), parse_tid(&tid_val)));
+                        let tid_val = obj.get("tunnel_id").or(obj.get("tunnel")).or(obj.get("id"));
+                        if let Some(parsed) = parse_upsert_tid(tid_val) {
+                            upserts.push((host.to_string(), parsed));
+                        }
                     }
                 }
             }
@@ -1726,12 +1726,15 @@ fn apply_hostname_mapping_updates(es: &ControlState, updates: &HostnameMappingUp
         }
         match tid {
             Some(id) => {
-                if opentun_proto::validation::validate_hostname(&norm).is_ok() {
+                if norm != "*" && opentun_proto::validation::validate_hostname(&norm).is_ok() {
                     es.hostname_to_tunnel.insert(norm, *id);
                     applied += 1;
                 }
             }
-            None => clear_host_mapping(es, &norm),
+            None => {
+                clear_host_mapping(es, &norm);
+                applied += 1;
+            }
         }
     }
     for host in &updates.removals {
@@ -2648,6 +2651,32 @@ mod tests {
         .await;
         assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
         assert!(edge_state.hostname_to_tunnel.get("a.local").is_none());
+
+        // Missing or malformed tunnel_id must not delete an existing mapping, and bare "*" is ignored.
+        let bad_upsert = serde_json::json!({
+            "mappings": [
+                { "host": "b.local" },
+                { "host": "b.local", "tunnel_id": "not-hex" },
+                { "host": "*", "tunnel_id": tid_hex }
+            ]
+        })
+        .to_string();
+        let resp = send_http(
+            addr,
+            &format!(
+                "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_upsert.len(),
+                bad_upsert
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+        assert!(resp.contains("\"applied\":0"), "resp={resp}");
+        assert_eq!(
+            edge_state.hostname_to_tunnel.get("b.local").map(|v| *v),
+            Some(tid)
+        );
+        assert!(edge_state.hostname_to_tunnel.get("*").is_none());
 
         registry.set_cordoned(true);
         let resp = send_http(

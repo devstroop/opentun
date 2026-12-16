@@ -47,7 +47,6 @@ flowchart LR
   - [04 — L3 Mesh, Split-DNS & Quick Tunnels](docs/explanation/architecture/04-l3-mesh-and-split-dns.md)
   - [05 — Multi-PoP Mesh & Kubernetes](docs/explanation/architecture/05-multipop-and-k8s.md)
   - [06 — Security, Resilience & Observability](docs/explanation/architecture/06-security-resilience-observability.md)
-  - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/explanation/architecture/07-ecosystem-comparison.md)
 - [Quickstart](docs/tutorials/quickstart.md)
 - [Configuration reference](docs/reference/configuration.md)
 - [Kubernetes deployment](docs/how-to/deploy-kubernetes.md)

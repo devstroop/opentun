@@ -8,6 +8,7 @@ pub mod control_sync;
 pub use arc_swap::ArcSwap;
 pub use control_sync::*;
 pub mod dns;
+pub mod encoding;
 pub mod jwt;
 pub use dns::*;
 pub mod edgediscovery;

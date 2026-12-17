@@ -98,22 +98,30 @@ async fn read_framed_body(
     Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
 )> {
     const MAX_BODY_BYTES: usize = opentun_proto::MAX_FRAME_SIZE;
+    const BODY_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+    const BODY_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     let mut req_body: Vec<u8> = Vec::new();
     let mut body_too_large = false;
     if head.has_body {
+        let body_deadline = tokio::time::Instant::now() + BODY_TOTAL_TIMEOUT;
         let mut body_timed_out = false;
         let mut body_complete = false;
         let mut body_failed = false;
         loop {
-            let frame =
-                match tokio::time::timeout(std::time::Duration::from_secs(30), framed.next()).await
-                {
-                    Ok(v) => v,
-                    Err(_) => {
-                        body_timed_out = true;
-                        break;
-                    }
-                };
+            let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                body_timed_out = true;
+                break;
+            }
+            let frame = match tokio::time::timeout(remaining.min(BODY_FRAME_TIMEOUT), framed.next())
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    body_timed_out = true;
+                    break;
+                }
+            };
             match frame {
                 Some(Ok(b)) => {
                     let env: Envelope = match opentun_proto::decode(&b) {
@@ -326,10 +334,16 @@ async fn dispatch_http_request_with_table(
     mut framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
     table: Arc<crate::ingress::IngressTable>,
 ) {
-    // determine host
+    // Reject multiple Host headers per RFC 9112 section 3.2.
     let mut host = String::new();
+    let mut host_count = 0usize;
     for (k, v) in &head.headers {
-        if k.eq_ignore_ascii_case("host") && host.is_empty() {
+        if k.eq_ignore_ascii_case("host") {
+            host_count += 1;
+            if host_count > 1 {
+                send_simple_error(&mut framed, 400, b"multiple Host headers").await;
+                return;
+            }
             host = String::from_utf8_lossy(v).to_string();
         }
     }
@@ -598,11 +612,15 @@ async fn dispatch_http_request_with_table(
         .method(head.method.as_str())
         .uri(&url);
     for (k, v) in &upstream_headers {
-        if let Ok(name) = hyper::header::HeaderName::from_bytes(k.as_bytes()) {
-            if let Ok(val) = hyper::header::HeaderValue::from_bytes(v) {
-                builder = builder.header(name, val);
-            }
-        }
+        let Ok(name) = hyper::header::HeaderName::from_bytes(k.as_bytes()) else {
+            tracing::warn!(header = %k, "dropping invalid upstream header name");
+            continue;
+        };
+        let Ok(val) = hyper::header::HeaderValue::from_bytes(v) else {
+            tracing::warn!(header = %k, "dropping invalid upstream header value");
+            continue;
+        };
+        builder = builder.header(name, val);
     }
     let req = match builder.body(Full::new(Bytes::from(req_body))) {
         Ok(r) => r,

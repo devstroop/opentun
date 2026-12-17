@@ -584,6 +584,7 @@ async fn dispatch_http_request_with_table(
     if service_url.starts_with("ws://") || service_url.starts_with("wss://") {
         forward_ws(
             framed,
+            &rule,
             &service_url,
             &head.method,
             &full_path,

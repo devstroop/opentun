@@ -218,6 +218,7 @@ pub(super) async fn forward_unix(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn forward_ws(
     mut framed: Framed<Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>, FrameCodec>,
+    rule: &crate::ingress::IngressRule,
     service_url: &str,
     method: &str,
     full_path: &str,

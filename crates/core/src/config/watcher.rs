@@ -289,7 +289,7 @@ mod tests {
         );
 
         let store: SharedConfig<SimpleCfg> = load_shared_config(&path).unwrap();
-        assert_eq!((**store.load()).name, "alpha");
+        assert_eq!(store.load().name, "alpha");
 
         assert!(load_toml::<SimpleCfg>(&dir.path().join("missing.toml")).is_err());
 
@@ -351,7 +351,7 @@ mod tests {
 
         std::fs::write(&path, "name = \"updated\"\n").unwrap();
         watcher.reload().unwrap();
-        assert_eq!((**store.load()).name, "updated");
+        assert_eq!(store.load().name, "updated");
 
         token.cancel();
         watcher.run().await;
@@ -392,8 +392,8 @@ mod tests {
         task.await.expect("watcher task should exit cleanly");
 
         assert!(notified, "expected watcher to notify on config change");
-        assert_eq!((**store.load()).name, "after");
-        assert_eq!((**store.load()).count, 9);
+        assert_eq!(store.load().name, "after");
+        assert_eq!(store.load().count, 9);
     }
 
     #[tokio::test]
@@ -429,8 +429,8 @@ mod tests {
         task.await.expect("watcher task should exit cleanly");
 
         assert!(notified, "expected watcher to notify on atomic rename");
-        assert_eq!((**store.load()).name, "renamed");
-        assert_eq!((**store.load()).count, 12);
+        assert_eq!(store.load().name, "renamed");
+        assert_eq!(store.load().count, 12);
     }
 
     #[tokio::test]

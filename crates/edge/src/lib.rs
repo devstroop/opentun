@@ -9,26 +9,27 @@ compile_error!(
     "production builds must not enable dev-tls; build with --no-default-features --features production"
 );
 
-pub mod anycast;
+pub use mesh as anycast;
 pub mod control_sync;
-pub mod cross_pop;
+pub use mesh as cross_pop;
 pub mod error;
 pub mod eyeball;
-pub mod gossip;
+pub use mesh as gossip;
 pub mod health;
 pub mod mesh;
-pub mod multi_pop;
-pub mod multi_pop_mesh;
-pub mod peer;
-pub mod peer_selection;
-pub mod peers;
-pub mod pop;
+pub use mesh as multi_pop;
+pub use mesh as multi_pop_mesh;
+pub use mesh as peer;
+pub use mesh as peer_selection;
+pub use mesh as peers;
+pub use mesh as pop;
 pub mod registry;
 pub mod router;
 mod runtime;
 pub mod server;
 pub mod tcp_edge;
 pub mod ui;
+pub(crate) mod wire;
 pub use runtime::run_binary as run_edge_binary;
 pub use runtime::Args as EdgeArgs;
 
@@ -80,7 +81,6 @@ use quinn::Connection;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
@@ -1140,26 +1140,11 @@ fn ip_bytes(ip: IpAddr) -> Vec<u8> {
 const MAX_FRAME_SIZE_EDGE: usize = 64 * 1024;
 
 async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Vec<u8>> {
-    let mut lenbuf = [0u8; 4];
-    recv.read_exact(&mut lenbuf).await?;
-    let len = u32::from_be_bytes(lenbuf) as usize;
-    if len > MAX_FRAME_SIZE_EDGE {
-        return Err(anyhow::anyhow!(
-            "frame too large: {} > {}",
-            len,
-            MAX_FRAME_SIZE_EDGE
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf).await?;
-    Ok(buf)
+    wire::read_raw_frame(recv, MAX_FRAME_SIZE_EDGE).await
 }
 
 async fn write_frame(send: &mut quinn::SendStream, bytes: &[u8]) -> anyhow::Result<()> {
-    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    send.write_all(bytes).await?;
-    send.flush().await?;
-    Ok(())
+    wire::write_raw_frame(send, bytes).await
 }
 
 // expose read/write? no

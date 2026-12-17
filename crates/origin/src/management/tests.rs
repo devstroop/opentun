@@ -362,6 +362,16 @@ fn log_filters_matches_level_target_and_search() {
     assert!(!f.matches(r#"{"level":"ERROR","target":"opentun::proxy","msg":"ok"}"#));
     assert!(level_at_least("warning", "warn"));
     assert!(!level_at_least("debug", "info"));
+
+    let mut dyn_f = LogFilters::default();
+    dyn_f.apply_json(r#"{"level":" warn ","target":" opentun ","search":" err "}"#);
+    assert_eq!(dyn_f.level.as_deref(), Some("warn"));
+    assert_eq!(dyn_f.target.as_deref(), Some("opentun"));
+    assert_eq!(dyn_f.search.as_deref(), Some("err"));
+    dyn_f.apply_json(r#"{"level":"","target":" ","search":""}"#);
+    assert!(dyn_f.level.is_none());
+    assert!(dyn_f.target.is_none());
+    assert!(dyn_f.search.is_none());
 }
 
 #[tokio::test]

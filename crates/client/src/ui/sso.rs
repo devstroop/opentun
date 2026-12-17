@@ -79,7 +79,12 @@ pub(super) async fn exchange_sso_code(
             .effective_sso_token_url()
             .ok_or("SSO token endpoint is not configured.")?;
         let jwt_policy = st.sso_jwt_policy.clone();
-        let dev_mode = st.dev_mode;
+        let dev_mode = st.dev_mode && cfg!(not(feature = "production"));
+        if st.dev_mode && cfg!(feature = "production") {
+            tracing::warn!(
+                "dev_mode requested in production build; ignoring unverified SSO bypass"
+            );
+        }
         if jwt_policy.is_none() && !dev_mode {
             return Err("SSO JWT verification policy is not configured (set OPENTUN_SSO_JWT_*).");
         }
@@ -152,7 +157,10 @@ pub(super) async fn exchange_sso_code(
             .map(str::to_string);
         let targets = json_string_vec(claims.extra.get("allowed_targets"));
         (user, org, edge_addr, targets)
-    } else if dev_mode {
+    } else if dev_mode && cfg!(not(feature = "production")) {
+        tracing::warn!(
+            "dev_mode enabled: accepting unverified SSO token response without JWT validation"
+        );
         let user = token_json
             .get("user")
             .or_else(|| token_json.get("email"))

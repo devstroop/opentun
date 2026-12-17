@@ -262,7 +262,13 @@ fn jwks_cache(
 const JWKS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(super) fn jwks_cache_get(key: &str) -> Option<String> {
-    let mut guard = jwks_cache().lock().ok()?;
+    let mut guard = match jwks_cache().lock() {
+        Ok(g) => g,
+        Err(_) => {
+            tracing::warn!("jwks cache lock poisoned; skipping cache lookup");
+            return None;
+        }
+    };
     let expired = guard
         .get(key)
         .map(|(_, when)| when.elapsed() >= JWKS_CACHE_TTL)
@@ -277,19 +283,26 @@ pub(super) fn jwks_cache_get(key: &str) -> Option<String> {
 }
 
 pub(super) fn jwks_cache_insert(key: &str, text: String) {
-    if let Ok(mut guard) = jwks_cache().lock() {
-        guard.retain(|_, (_, when)| when.elapsed() < JWKS_CACHE_TTL);
-        if guard.len() >= 256 {
-            if let Some(evict) = guard
-                .iter()
-                .min_by_key(|(_, (_, when))| *when)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&evict);
-            }
+    let mut guard = match jwks_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            tracing::warn!("jwks cache lock poisoned; resetting cache");
+            let mut g = poisoned.into_inner();
+            g.clear();
+            g
         }
-        guard.insert(key.to_string(), (text, std::time::Instant::now()));
+    };
+    guard.retain(|_, (_, when)| when.elapsed() < JWKS_CACHE_TTL);
+    if guard.len() >= 256 {
+        if let Some(evict) = guard
+            .iter()
+            .min_by_key(|(_, (_, when))| *when)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&evict);
+        }
     }
+    guard.insert(key.to_string(), (text, std::time::Instant::now()));
 }
 
 pub(super) fn fetch_jwks_text(input: &str) -> Option<String> {

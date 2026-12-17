@@ -84,6 +84,21 @@ mod comprehensive_tls_tests {
     }
 
     #[test]
+    fn resolver_server_configs_separate_eyeball_and_tunnel_alpn() {
+        let resolver = Arc::new(SniCertResolver::new());
+        let eyeball = server_config_with_resolver(resolver.clone(), None);
+        assert_eq!(
+            eyeball.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"opentun/1".to_vec()]
+        );
+        let tunnel = tunnel_server_config_with_resolver(resolver, Some("1.3"));
+        assert_eq!(
+            tunnel.alpn_protocols,
+            vec![b"h2".to_vec(), b"opentun/1".to_vec()]
+        );
+    }
+
+    #[test]
     fn supported_versions_parses_variants() {
         assert_eq!(supported_versions(Some("1.3")).len(), 1);
         assert_eq!(supported_versions(Some("TLS1.3")).len(), 1);

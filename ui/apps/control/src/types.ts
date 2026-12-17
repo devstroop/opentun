@@ -45,11 +45,28 @@ export interface CordonState {
   reason?: string;
 }
 
+export interface HostnameMappingRow {
+  host: string;
+  tunnel_id: string;
+  tenant?: string;
+}
+
+export interface CreatedTunnelResult {
+  tunnel_id: string;
+  origin_token?: string;
+  cli_command?: string;
+  token?: string;
+  run_command?: string;
+  name?: string;
+  tenant?: string;
+}
+
 export interface ControlSnapshot {
   version: string;
   healthy: boolean;
   tunnels: TunnelRow[];
   connections: ConnectionRow[];
+  mappings: HostnameMappingRow[];
   tenants: TenantRow[];
   audit: AuditRow[];
   cordon: CordonState;

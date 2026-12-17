@@ -4,7 +4,6 @@ import {
   Button,
   Card,
   DataTable,
-  EmptyState,
   KpiCard,
   KpiStrip,
   SidebarShell,
@@ -13,7 +12,7 @@ import {
 } from "@opentun/ui";
 import { AuthGate } from "./AuthGate";
 import { AuditTable, TunnelsTable } from "./ControlTables";
-import { shortId, type NavSection } from "./types";
+import { shortId, type CreatedTunnelResult, type NavSection } from "./types";
 import { useControlData } from "./useControlData";
 
 const TITLES: Record<NavSection, string> = {
@@ -28,6 +27,11 @@ const TITLES: Record<NavSection, string> = {
 export function App() {
   const [section, setSection] = useState<NavSection>("overview");
   const [dark, setDark] = useState(false);
+  const [tunName, setTunName] = useState("");
+  const [tunTenant, setTunTenant] = useState("");
+  const [createdTunnel, setCreatedTunnel] = useState<CreatedTunnelResult | null>(null);
+  const [mapHost, setMapHost] = useState("");
+  const [mapTid, setMapTid] = useState("");
   const {
     token,
     authRequired,
@@ -38,8 +42,12 @@ export function App() {
     refresh,
     signIn,
     signOut,
+    createTunnel,
     drainTunnel,
     toggleCordon,
+    upsertMapping,
+    removeMapping,
+    downloadDiagnostics,
   } = useControlData();
 
   useEffect(() => {
@@ -100,6 +108,13 @@ export function App() {
           </Button>
           <Button size="sm" onClick={refresh} disabled={loading}>
             {loading ? "Refreshing…" : "Refresh"}
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => void downloadDiagnostics()}
+            disabled={busyId === "diagnostics"}
+          >
+            {busyId === "diagnostics" ? "Bundling…" : "Diagnostics"}
           </Button>
           {token ? (
             <Button size="sm" onClick={signOut}>
@@ -182,6 +197,70 @@ export function App() {
 
       {section === "tunnels" ? (
         <>
+          <Card title="Provision Tunnel">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void createTunnel(tunName, tunTenant).then((res) => {
+                  if (res) {
+                    setCreatedTunnel(res);
+                    setTunName("");
+                    setTunTenant("");
+                  }
+                });
+              }}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+            >
+              <input
+                aria-label="Tunnel name"
+                className="ot-input"
+                placeholder="Tunnel name (e.g. prod-api)"
+                value={tunName}
+                onChange={(e) => setTunName(e.target.value)}
+                style={{ maxWidth: 220 }}
+              />
+              <input
+                aria-label="Tenant"
+                className="ot-input"
+                placeholder="Tenant (default)"
+                value={tunTenant}
+                onChange={(e) => setTunTenant(e.target.value)}
+                style={{ maxWidth: 180 }}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                disabled={busyId === "create-tunnel"}
+              >
+                {busyId === "create-tunnel" ? "Provisioning…" : "Create Tunnel"}
+              </Button>
+            </form>
+            {createdTunnel ? (
+              <div
+                className="ot-mono"
+                style={{
+                  marginTop: 12,
+                  padding: 12,
+                  borderRadius: 8,
+                  border: "1px solid var(--ot-border-hairline)",
+                  background: "var(--ot-surface-band)",
+                  wordBreak: "break-all",
+                }}
+              >
+                <div>Tunnel ID: {createdTunnel.tunnel_id}</div>
+                {createdTunnel.origin_token || createdTunnel.token ? (
+                  <div>Token: {createdTunnel.origin_token || createdTunnel.token}</div>
+                ) : null}
+                {createdTunnel.cli_command || createdTunnel.run_command ? (
+                  <div>
+                    Command: {createdTunnel.cli_command || createdTunnel.run_command}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </Card>
+
           <Card title="Registered Tunnels">
             <TunnelsTable
               rows={snapshot.tunnels}
@@ -227,12 +306,85 @@ export function App() {
       ) : null}
 
       {section === "routing" ? (
-        <Card title="Hostname Routing & Mappings">
-          <EmptyState
-            title="Hostname mapping management"
-            description="Changes sync to thin edges via signed EdgeSnapshot deltas over mTLS ControlSync."
-          />
-        </Card>
+        <>
+          <Card title="Add / Update Hostname Mapping">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void upsertMapping(mapHost, mapTid).then((ok) => {
+                  if (ok) {
+                    setMapHost("");
+                    setMapTid("");
+                  }
+                });
+              }}
+              style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+            >
+              <input
+                aria-label="Hostname"
+                className="ot-input ot-input--mono"
+                placeholder="app.example.com"
+                value={mapHost}
+                onChange={(e) => setMapHost(e.target.value)}
+                style={{ maxWidth: 260 }}
+              />
+              <input
+                aria-label="Tunnel ID (32-hex)"
+                className="ot-input ot-input--mono"
+                placeholder="32-hex tunnel ID"
+                value={mapTid}
+                onChange={(e) => setMapTid(e.target.value)}
+                style={{ maxWidth: 300 }}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                disabled={!mapHost.trim() || !mapTid.trim() || busyId === `map:${mapHost}`}
+              >
+                Save Mapping
+              </Button>
+            </form>
+          </Card>
+
+          <Card title="Hostname Routing & Mappings">
+            <DataTable
+              rows={snapshot.mappings}
+              emptyLabel={loading ? "Loading mappings..." : "No hostname mappings registered"}
+              columns={[
+                {
+                  key: "host",
+                  header: "Hostname",
+                  render: (r) => <span className="ot-mono">{r.host}</span>,
+                },
+                {
+                  key: "tunnel_id",
+                  header: "Tunnel ID",
+                  render: (r) => <span className="ot-mono">{shortId(r.tunnel_id)}</span>,
+                },
+                {
+                  key: "tenant",
+                  header: "Tenant",
+                  render: (r) => r.tenant || "default",
+                },
+                {
+                  key: "action",
+                  header: "Action",
+                  render: (r) => (
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busyId === `unmap:${r.host}`}
+                      onClick={() => void removeMapping(r.host)}
+                    >
+                      Remove
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+          </Card>
+        </>
       ) : null}
 
       {section === "tenants" ? (

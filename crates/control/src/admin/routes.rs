@@ -1,4 +1,4 @@
-use super::{AdminState, ConnectionInfo, ControlState, ADMIN_STARTED};
+use super::{hex_encode, AdminState, ConnectionInfo, ControlState, ADMIN_STARTED};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -468,6 +468,143 @@ pub(super) fn apply_hostname_mapping_updates(
     applied
 }
 
+pub(super) async fn ui_handler(Extension(state): Extension<Arc<AdminState>>) -> Response {
+    crate::ui::control_ui_response_for_host(&state.resolved_listen_addr())
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct CreateTunnelRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+}
+
+pub(super) async fn create_tunnel_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    body: axum::body::Bytes,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let req: CreateTunnelRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CreateTunnelRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid JSON body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("origin-tunnel")
+        .to_string();
+    let tenant = req
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dev")
+        .to_string();
+    if name.len() > 128
+        || tenant.len() > 64
+        || name.chars().any(char::is_control)
+        || tenant.chars().any(char::is_control)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid tunnel name or tenant" })),
+        )
+            .into_response();
+    }
+    let mut tid = [0u8; 16];
+    let mut token_bytes = [0u8; 24];
+    use rand::RngCore;
+    rand::rngs::OsRng.fill_bytes(&mut tid);
+    rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+    let tunnel_id = hex_encode(&tid);
+    let origin_token = format!("ot_orig_{}", hex_encode(&token_bytes));
+    state
+        .registry
+        .register_provisioned_tunnel(tid, name.clone(), tenant.clone(), &origin_token);
+    if let Some(es) = &state.edge_state {
+        es.connection_tenants.insert(tid, tenant.clone());
+    }
+    let entry = state.audit_log.record(
+        &actor,
+        "tunnel.create",
+        &tunnel_id,
+        Some(format!("name={name}, tenant={tenant}")),
+    );
+    let edge_addr = state.resolved_edge_addr();
+    let cli_command = format!(
+        "opentun-origin --edge {edge_addr} --tunnel-id {tunnel_id} --account-tag {tenant} --tunnel-secret {origin_token}"
+    );
+    Json(json!({
+        "tunnel_id": tunnel_id,
+        "name": name,
+        "tenant": tenant,
+        "origin_token": origin_token,
+        "cli_command": cli_command,
+        "audit_id": entry.id.to_string(),
+    }))
+    .into_response()
+}
+
+pub(super) async fn list_hostname_mappings(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut mappings: Vec<serde_json::Value> = Vec::new();
+    if let Some(es) = &state.edge_state {
+        for entry in es.hostname_to_tunnel.iter() {
+            let host = entry.key().clone();
+            let tid = *entry.value();
+            let tenant = es
+                .hostname_tenants
+                .get(&host)
+                .map(|t| t.clone())
+                .unwrap_or_else(|| "default".to_string());
+            mappings.push(json!({
+                "host": host,
+                "tunnel_id": hex_encode(&tid),
+                "tenant": tenant,
+            }));
+        }
+    }
+    mappings.sort_by(|a, b| {
+        a.get("host")
+            .and_then(|v| v.as_str())
+            .cmp(&b.get("host").and_then(|v| v.as_str()))
+    });
+    Json(json!({ "mappings": mappings })).into_response()
+}
+
 pub(super) async fn update_hostname_mappings(
     Extension(state): Extension<Arc<AdminState>>,
     headers: HeaderMap,
@@ -506,25 +643,47 @@ pub(super) async fn admin_ws(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.on_upgrade(handle_admin_socket)
+    ws.on_upgrade(move |socket| handle_admin_socket(socket, state))
 }
 
-async fn handle_admin_socket(mut socket: WebSocket) {
+fn admin_ws_snapshot_payload(state: &AdminState) -> String {
+    json!({
+        "type": "snapshot",
+        "cordoned": state.registry.is_cordoned(),
+        "tunnels": state.registry.snapshot().len(),
+        "connections": state.registry.connection_count(),
+        "audit_count": state.audit_log.list(None).len(),
+    })
+    .to_string()
+}
+
+async fn handle_admin_socket(mut socket: WebSocket, state: Arc<AdminState>) {
     let _ = socket
-        .send(Message::Text(
-            json!({"type":"admin","message":"connected"})
-                .to_string()
-                .into(),
-        ))
+        .send(Message::Text(admin_ws_snapshot_payload(&state).into()))
         .await;
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.tick().await;
     loop {
         tokio::select! {
+            _ = tick.tick() => {
+                if socket
+                    .send(Message::Text(admin_ws_snapshot_payload(&state).into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
                     Some(Ok(Message::Text(t))) => {
-                        let _ = socket.send(Message::Text(format!("echo: {}", t).into())).await;
+                        if t.trim().eq_ignore_ascii_case("ping") {
+                            let _ = socket.send(Message::Text(json!({"type":"pong"}).to_string().into())).await;
+                        } else if t.trim().eq_ignore_ascii_case("refresh") {
+                            let _ = socket.send(Message::Text(admin_ws_snapshot_payload(&state).into())).await;
+                        }
                     }
                     _ => {}
                 }

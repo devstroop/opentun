@@ -439,7 +439,11 @@ pub async fn activate_service_listener(
             st.runtime.shutdown.child_token(),
         )
     };
-    if !acl_allowed || protocol != ServiceProtocol::Tcp {
+    if !acl_allowed {
+        return None;
+    }
+    if protocol != ServiceProtocol::Tcp {
+        tracing::warn!(%conn_id, ?protocol, "skipping service listener activation for non-TCP protocol");
         return None;
     }
     let conn = edge_conn?;

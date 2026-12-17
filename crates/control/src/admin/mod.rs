@@ -192,7 +192,8 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/bundle", get(diagnostic_bundle_handler))
         .route(
             "/admin/hostname-mappings",
-            post(update_hostname_mappings)
+            get(list_hostname_mappings)
+                .post(update_hostname_mappings)
                 .put(update_hostname_mappings)
                 .patch(update_hostname_mappings)
                 .delete(update_hostname_mappings),

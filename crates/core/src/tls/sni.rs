@@ -325,17 +325,40 @@ pub fn load_certified_key(
     Ok(Arc::new(certified))
 }
 
-pub fn server_config_with_resolver(
+pub fn server_config_with_resolver_and_alpn(
     resolver: Arc<SniCertResolver>,
     min_version: Option<&str>,
+    alpn_protocols: Vec<Vec<u8>>,
 ) -> Arc<ServerConfig> {
     install_crypto();
     let versions = supported_versions(min_version);
     let mut cfg = ServerConfig::builder_with_protocol_versions(&versions)
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"opentun/1".to_vec()];
+    cfg.alpn_protocols = alpn_protocols;
     Arc::new(cfg)
+}
+
+pub fn server_config_with_resolver(
+    resolver: Arc<SniCertResolver>,
+    min_version: Option<&str>,
+) -> Arc<ServerConfig> {
+    server_config_with_resolver_and_alpn(
+        resolver,
+        min_version,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"opentun/1".to_vec()],
+    )
+}
+
+pub fn tunnel_server_config_with_resolver(
+    resolver: Arc<SniCertResolver>,
+    min_version: Option<&str>,
+) -> Arc<ServerConfig> {
+    server_config_with_resolver_and_alpn(
+        resolver,
+        min_version,
+        vec![b"h2".to_vec(), b"opentun/1".to_vec()],
+    )
 }
 
 pub fn prod_server_config(

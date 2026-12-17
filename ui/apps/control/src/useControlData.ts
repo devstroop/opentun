@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchJson } from "@opentun/ui";
 import {
   asArray,
@@ -16,7 +16,10 @@ export function useControlData() {
     () => sessionStorage.getItem(TOKEN_KEY) ?? "",
   );
   const [signedOut, setSignedOut] = useState(false);
+  const [authNonce, setAuthNonce] = useState(0);
   const [authRequired, setAuthRequired] = useState(false);
+  const requestSeqRef = useRef(0);
+  const signedOutRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -31,12 +34,16 @@ export function useControlData() {
   });
 
   const loadData = useCallback(async (activeToken: string) => {
+    const reqSeq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     const opts = activeToken ? { token: activeToken } : {};
 
     try {
       const tunnelsRaw = await fetchJson<unknown>("/admin/tunnels", {}, opts);
+      if (reqSeq !== requestSeqRef.current || signedOutRef.current) {
+        return;
+      }
       setAuthRequired(false);
 
       const [connsRes, tenantsRes, auditRes, cordonRes, versionRes, healthRes] =
@@ -48,6 +55,10 @@ export function useControlData() {
           fetchJson<unknown>("/version", {}, opts),
           fetchJson<unknown>("/healthz", {}, opts),
         ]);
+
+      if (reqSeq !== requestSeqRef.current || signedOutRef.current) {
+        return;
+      }
 
       const versionVal =
         versionRes.status === "fulfilled" &&
@@ -86,6 +97,9 @@ export function useControlData() {
         },
       });
     } catch (err) {
+      if (reqSeq !== requestSeqRef.current || signedOutRef.current) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (
         msg.includes("401") ||
@@ -98,7 +112,9 @@ export function useControlData() {
         setError(msg || "Unable to reach opentun-control admin API.");
       }
     } finally {
-      setLoading(false);
+      if (reqSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -106,20 +122,24 @@ export function useControlData() {
     if (!signedOut) {
       void loadData(token);
     }
-  }, [loadData, token, signedOut]);
+  }, [loadData, token, signedOut, authNonce]);
 
   const signIn = (rawToken: string) => {
     const cleaned = rawToken.trim();
     sessionStorage.setItem(TOKEN_KEY, cleaned);
+    signedOutRef.current = false;
     setSignedOut(false);
-    setAuthRequired(false);
     setToken(cleaned);
+    setAuthNonce((n) => n + 1);
   };
 
   const signOut = () => {
     sessionStorage.removeItem(TOKEN_KEY);
+    signedOutRef.current = true;
+    requestSeqRef.current += 1;
     setSignedOut(true);
     setToken("");
+    setLoading(false);
     setAuthRequired(true);
   };
 

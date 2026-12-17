@@ -22,6 +22,7 @@ export function useOriginData() {
   const [token, setToken] = useState<string>(
     () => sessionStorage.getItem(ORIGIN_TOKEN_KEY) ?? "",
   );
+  const [authNonce, setAuthNonce] = useState(0);
   const [authRequired, setAuthRequired] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -107,7 +108,7 @@ export function useOriginData() {
 
   useEffect(() => {
     void loadSnapshot(token);
-  }, [loadSnapshot, token]);
+  }, [loadSnapshot, token, authNonce]);
 
   const signIn = (rawToken: string) => {
     const cleaned = rawToken.trim();
@@ -117,6 +118,7 @@ export function useOriginData() {
       sessionStorage.removeItem(ORIGIN_TOKEN_KEY);
     }
     setToken(cleaned);
+    setAuthNonce((n) => n + 1);
   };
 
   return {

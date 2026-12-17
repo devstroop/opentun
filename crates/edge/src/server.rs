@@ -590,24 +590,12 @@ fn is_origin_registration_authorized(
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    match &expected_str {
-        Some(expected) => {
-            opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, expected.as_str())
-                || state.admin_registry.verify_provisioned_token(
-                    reg.tunnel_id,
-                    &reg.auth.account_tag,
-                    &reg.auth.tunnel_secret,
-                )
-        }
-        None => {
-            dev_mode
-                || state.admin_registry.verify_provisioned_token(
-                    reg.tunnel_id,
-                    &reg.auth.account_tag,
-                    &reg.auth.tunnel_secret,
-                )
-        }
-    }
+    crate::runtime::registration::is_origin_authorized(
+        expected_str.as_deref(),
+        dev_mode,
+        &state.admin_registry,
+        reg,
+    )
 }
 
 fn check_server_registration(

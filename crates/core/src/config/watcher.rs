@@ -247,10 +247,8 @@ mod tests {
     impl TempDir {
         fn new(prefix: &str) -> Self {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "opentun-{prefix}-{}-{id}",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("opentun-{prefix}-{}-{id}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -317,19 +315,25 @@ mod tests {
 
         std::fs::write(&path, "broken = [").unwrap();
         assert!(try_reload(&store, &path).is_err());
-        assert_eq!((**store.load()).name, "v2");
+        assert_eq!(store.load().name, "v2");
     }
 
     #[test]
     fn try_reload_preserves_origin_remote_state() {
         let dir = TempDir::new("watcher-origin");
         let path = dir.path().join("origin.toml");
-        std::fs::write(&path, "edge_url = \"https://edge.example\"\napplied_version = 1\n").unwrap();
+        std::fs::write(
+            &path,
+            "edge_url = \"https://edge.example\"\napplied_version = 1\n",
+        )
+        .unwrap();
 
-        let mut initial = OriginConfig::default();
-        initial.edge_url = "https://old.example".into();
-        initial.applied_version = 42;
-        initial.remotely_managed = true;
+        let initial = OriginConfig {
+            edge_url: "https://old.example".into(),
+            applied_version: 42,
+            remotely_managed: true,
+            ..Default::default()
+        };
         let store = shared_config(initial);
 
         try_reload(&store, &path).unwrap();
@@ -382,8 +386,7 @@ mod tests {
         ));
 
         ready_rx.await.expect("watcher should signal readiness");
-        std::fs::write(&path, "name = \"after\"\ncount = 9\n")
-            .expect("write updated config file");
+        std::fs::write(&path, "name = \"after\"\ncount = 9\n").expect("write updated config file");
 
         let notified = tokio::time::timeout(Duration::from_secs(5), notify.notified())
             .await
@@ -418,8 +421,7 @@ mod tests {
         ));
 
         ready_rx.await.expect("watcher should signal readiness");
-        std::fs::write(&tmp, "name = \"renamed\"\ncount = 12\n")
-            .expect("write temp config file");
+        std::fs::write(&tmp, "name = \"renamed\"\ncount = 12\n").expect("write temp config file");
         std::fs::rename(&tmp, &path).expect("atomically rename temp config into place");
 
         let notified = tokio::time::timeout(Duration::from_secs(5), notify.notified())

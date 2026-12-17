@@ -18,7 +18,6 @@ use tokio::sync::Mutex;
 use crate::control_sync::ControlSyncClient;
 use crate::health;
 use crate::registry::EdgeState;
-use opentun_control::admin::Registry as AdminRegistry;
 use opentun_core::config::EdgeConfig;
 #[cfg(feature = "dev-tls")]
 use opentun_core::tls::dev_server_config;
@@ -295,7 +294,6 @@ pub async fn run_with_shutdown(
     }
 
     let registry = Registry::new();
-    let admin_registry = AdminRegistry::new();
 
     // Local edge state (cordon/drain/snapshot flags) used for origin gating.
     if args.always_use_https {
@@ -303,12 +301,14 @@ pub async fn run_with_shutdown(
             c.always_use_https = true;
         }
     }
-    let mut state = if let Some(c) = cfg.as_ref() {
+    let state = if let Some(c) = cfg.as_ref() {
         EdgeState::from_config(c)
     } else {
         EdgeState::new()
     };
-    state.admin_registry = admin_registry.clone();
+    // Preserve the AdminRegistry constructed and wired inside EdgeState::new() so
+    // cordon/drain/connection views remain connected to EdgeState fields.
+    let admin_registry = state.admin_registry.clone();
     if args.always_use_https {
         state
             .always_use_https

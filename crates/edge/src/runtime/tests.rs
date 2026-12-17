@@ -3,6 +3,7 @@ mod origin_auth_tests {
     use super::super::registration::*;
     use super::super::streams::handle_stream;
     use super::super::*;
+    use opentun_control::admin::Registry as AdminRegistry;
     use opentun_core::TunnelTransport;
     use opentun_proto::{Envelope, MessageKind, RegisterConnection, SendLocalConfiguration};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

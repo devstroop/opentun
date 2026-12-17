@@ -275,6 +275,43 @@ impl ClientUiState {
         self.pending_sso_states.remove(state_tok)
     }
 
+    fn is_valid_edge_addr_host_port(addr: &str) -> bool {
+        if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+            return sa.port() > 0;
+        }
+        if addr.chars().any(|c| c.is_whitespace() || c.is_control())
+            || addr.contains("://")
+            || addr.contains(['/', '?', '#', '@'])
+        {
+            return false;
+        }
+        let Some((host, port_str)) = addr.rsplit_once(':') else {
+            return false;
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 || host.is_empty() || host.len() > 253 {
+            return false;
+        }
+        if let Some(ip_str) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return ip_str.parse::<std::net::IpAddr>().is_ok();
+        }
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return true;
+        }
+        // RFC 1123 hostname validation (no underscores or empty/trailing labels).
+        host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    }
+
     pub fn apply_verified_sso_identity(
         &mut self,
         user: &str,
@@ -287,7 +324,11 @@ impl ClientUiState {
             self.authenticated_user = Some(user.to_string());
         }
         if let Some(edge) = edge_addr.map(str::trim).filter(|s| !s.is_empty()) {
-            self.edge_addr = edge.to_string();
+            if Self::is_valid_edge_addr_host_port(edge) {
+                self.edge_addr = edge.to_string();
+            } else {
+                tracing::warn!(edge_addr = %edge, "ignoring malformed edge_addr claim in SSO response");
+            }
         }
         if !acl_targets.is_empty() {
             self.allowed_targets = acl_targets;

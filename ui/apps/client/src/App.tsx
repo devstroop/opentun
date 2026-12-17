@@ -135,6 +135,8 @@ export function App() {
       {error ? (
         <Card>
           <div
+            role="alert"
+            aria-live="assertive"
             style={{
               display: "flex",
               alignItems: "center",

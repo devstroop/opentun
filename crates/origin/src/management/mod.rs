@@ -496,9 +496,15 @@ async fn handle_logs_socket(mut socket: WebSocket, initial: LogFilters) {
                         // allow filter updates via JSON
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
                             let mut f = filters.lock().await;
-                            if let Some(l) = v.get("level").and_then(|x| x.as_str()) { f.level = Some(l.to_string()); }
-                            if let Some(tg) = v.get("target").and_then(|x| x.as_str()) { f.target = Some(tg.to_string()); }
-                            if let Some(q) = v.get("search").and_then(|x| x.as_str()) { f.search = Some(q.to_string()); }
+                            if let Some(l) = v.get("level").and_then(|x| x.as_str()) {
+                                f.level = (!l.trim().is_empty()).then(|| l.trim().to_string());
+                            }
+                            if let Some(tg) = v.get("target").and_then(|x| x.as_str()) {
+                                f.target = (!tg.trim().is_empty()).then(|| tg.trim().to_string());
+                            }
+                            if let Some(q) = v.get("search").and_then(|x| x.as_str()) {
+                                f.search = (!q.trim().is_empty()).then(|| q.trim().to_string());
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,

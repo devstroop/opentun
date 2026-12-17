@@ -129,20 +129,33 @@ export function App() {
         </Card>
       ) : null}
 
-      {error || diagError ? (
+      {error ? (
         <Card>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <span style={{ color: "var(--ot-err-text)", fontWeight: 500 }}>
-              {diagError || error}
+              {error}
             </span>
-            <Button
-              size="sm"
-              onClick={() =>
-                diagError ? void downloadDiagnostics() : refresh()
-              }
-            >
+            <Button size="sm" onClick={refresh}>
               Retry
             </Button>
+          </div>
+        </Card>
+      ) : null}
+
+      {diagError ? (
+        <Card>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <span style={{ color: "var(--ot-err-text)", fontWeight: 500 }}>
+              {diagError}
+            </span>
+            <div style={{ display: "flex", gap: 8 }}>
+              <Button size="sm" onClick={() => void downloadDiagnostics()}>
+                Retry Diagnostics
+              </Button>
+              <Button size="sm" onClick={() => setDiagError(null)}>
+                Dismiss
+              </Button>
+            </div>
           </div>
         </Card>
       ) : null}

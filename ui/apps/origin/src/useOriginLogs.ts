@@ -29,9 +29,9 @@ export function useOriginLogs(
     if (ws.readyState !== WebSocket.OPEN) return;
     ws.send(
       JSON.stringify({
-        level: f.level.trim() || null,
-        target: f.target.trim() || null,
-        search: f.search.trim() || null,
+        level: f.level.trim(),
+        target: f.target.trim(),
+        search: f.search.trim(),
       }),
     );
   };

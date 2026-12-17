@@ -73,22 +73,28 @@ export function useOriginData() {
           : null;
 
       let connections: ConnectionRow[] = [];
-      if (connsRes.status === "fulfilled") {
-        const arr = asArray<ConnectionRow>(connsRes.value, [
-          "connections",
-          "ha_connections",
-          "items",
-        ]);
-        if (arr.length > 0) {
-          connections = arr;
-        } else if (connsRes.value && typeof connsRes.value === "object") {
-          connections = Object.entries(
-            connsRes.value as Record<string, unknown>,
-          ).map(([idx, val]) => ({
-            index: Number(idx),
-            id: `ha-${idx}`,
-            state: typeof val === "string" ? val : JSON.stringify(val),
-          }));
+      if (connsRes.status === "fulfilled" && connsRes.value !== null) {
+        const val = connsRes.value;
+        const hasArrayWrapper =
+          Array.isArray(val) ||
+          (typeof val === "object" &&
+            ["connections", "ha_connections", "items"].some((k) =>
+              Array.isArray((val as Record<string, unknown>)[k]),
+            ));
+        if (hasArrayWrapper) {
+          connections = asArray<ConnectionRow>(val, [
+            "connections",
+            "ha_connections",
+            "items",
+          ]);
+        } else if (typeof val === "object") {
+          connections = Object.entries(val as Record<string, unknown>).map(
+            ([idx, item]) => ({
+              index: Number.isFinite(Number(idx)) ? Number(idx) : undefined,
+              id: `ha-${idx}`,
+              state: typeof item === "string" ? item : JSON.stringify(item),
+            }),
+          );
         }
       }
 

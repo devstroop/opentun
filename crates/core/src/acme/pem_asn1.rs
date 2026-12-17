@@ -243,21 +243,17 @@ pub(crate) fn write_private_file(path: &std::path::Path, data: &[u8]) -> anyhow:
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        // Tighten permissions on the open fd before writing new key material.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(data)?;
         f.flush()?;
-        // Ensure permissions are tightened even when overwriting an existing file.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
         Ok(())
     }
     #[cfg(not(unix))]

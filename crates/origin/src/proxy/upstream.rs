@@ -168,9 +168,15 @@ fn load_ca_certs_into_store(ca: &str, roots: &mut rustls::RootCertStore) {
     }
 }
 
-fn build_tls_config_for_rule(rule: &crate::ingress::IngressRule) -> rustls::ClientConfig {
+pub(super) fn build_tls_config_for_rule(
+    rule: &crate::ingress::IngressRule,
+) -> rustls::ClientConfig {
     opentun_core::tls::install_crypto();
     if rule.no_tls_verify {
+        tracing::warn!(
+            service = %rule.service_url,
+            "upstream TLS certificate verification disabled via no_tls_verify"
+        );
         return rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(NoVerifier))

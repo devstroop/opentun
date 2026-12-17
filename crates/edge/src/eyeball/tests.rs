@@ -344,3 +344,44 @@ async fn classify_public_port_handles_fragmented_http_and_rejects_binary_fast() 
     assert!(!classify_public_port_stream_is_http(&s2).await);
     assert!(start.elapsed() < std::time::Duration::from_millis(100));
 }
+
+#[tokio::test]
+async fn eyeball_http2_authority_without_host_header_is_accepted() {
+    use http_body_util::Empty;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let state = Arc::new(EdgeState::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_state = state.clone();
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let io = TokioIo::new(stream);
+        let svc = hyper::service::service_fn(move |req| {
+            let st = srv_state.clone();
+            async move { handle_request_inner(st, req, "https", None).await }
+        });
+        let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+            .serve_connection(io, svc)
+            .await;
+    });
+
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri("https://h2-only.example/cdn-cgi/trace")
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), hyper::StatusCode::OK);
+    srv.abort();
+}

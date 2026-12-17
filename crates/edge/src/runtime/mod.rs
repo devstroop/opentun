@@ -491,7 +491,7 @@ pub async fn run_with_shutdown(
         }
     };
     let origin_tls_server_config = if origin_loaded {
-        opentun_core::tls::server_config_with_resolver(
+        opentun_core::tls::tunnel_server_config_with_resolver(
             origin_resolver.clone(),
             tls_min_version.as_deref(),
         )
@@ -500,7 +500,7 @@ pub async fn run_with_shutdown(
             tracing::warn!(
                 "origin TLS resolver could not load certificates; falling back to eyeball resolver in dev mode"
             );
-            opentun_core::tls::server_config_with_resolver(
+            opentun_core::tls::tunnel_server_config_with_resolver(
                 eyeball_resolver.clone(),
                 tls_min_version.as_deref(),
             )

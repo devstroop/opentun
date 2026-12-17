@@ -1507,27 +1507,11 @@ pub fn parse_host_port(s: &str) -> Option<(String, u16)> {
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> anyhow::Result<Envelope> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > opentun_proto::MAX_FRAME_SIZE {
-        return Err(anyhow::anyhow!(opentun_proto::ProtoError::FrameTooLarge(
-            len,
-            opentun_proto::MAX_FRAME_SIZE
-        )));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    let env: Envelope = decode(&buf).map_err(|e| anyhow::anyhow!(e))?;
-    Ok(env)
+    crate::wire::read_frame_envelope(r).await
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, env: &Envelope) -> anyhow::Result<()> {
-    let bytes = encode(env).map_err(|e| anyhow::anyhow!(e))?;
-    w.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    w.write_all(&bytes).await?;
-    w.flush().await?;
-    Ok(())
+    crate::wire::write_frame_envelope(w, env).await
 }
 
 /// SNI TLS passthrough: peek the ClientHello, resolve the tunnel by SNI, and

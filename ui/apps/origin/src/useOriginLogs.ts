@@ -3,7 +3,17 @@ import { wsUrlForPath } from "@opentun/ui";
 
 const MAX_LOG_LINES = 200;
 
-export function useOriginLogs(active: boolean, token?: string) {
+export interface LogFilterState {
+  level: string;
+  target: string;
+  search: string;
+}
+
+export function useOriginLogs(
+  active: boolean,
+  token?: string,
+  filters: LogFilterState = { level: "", target: "", search: "" },
+) {
   const [logs, setLogs] = useState<string[]>([]);
   const [wsState, setWsState] = useState<"disconnected" | "connected" | "error">(
     "disconnected",
@@ -11,18 +21,36 @@ export function useOriginLogs(active: boolean, token?: string) {
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
   pausedRef.current = paused;
+  const wsRef = useRef<WebSocket | null>(null);
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+
+  const sendFilters = (ws: WebSocket, f: LogFilterState) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
+      JSON.stringify({
+        level: f.level.trim(),
+        target: f.target.trim(),
+        search: f.search.trim(),
+      }),
+    );
+  };
 
   useEffect(() => {
     if (!active) {
+      wsRef.current = null;
       setWsState("disconnected");
       return;
     }
 
     let closed = false;
     const ws = new WebSocket(wsUrlForPath("/logs", token || undefined));
+    wsRef.current = ws;
 
     ws.onopen = () => {
-      if (!closed) setWsState("connected");
+      if (closed) return;
+      setWsState("connected");
+      sendFilters(ws, filtersRef.current);
     };
     ws.onmessage = (event) => {
       if (closed || pausedRef.current) return;
@@ -36,14 +64,24 @@ export function useOriginLogs(active: boolean, token?: string) {
       if (!closed) setWsState("error");
     };
     ws.onclose = () => {
-      if (!closed) setWsState("disconnected");
+      if (!closed) {
+        wsRef.current = null;
+        setWsState("disconnected");
+      }
     };
 
     return () => {
       closed = true;
+      wsRef.current = null;
       ws.close();
     };
   }, [active, token]);
+
+  useEffect(() => {
+    if (wsRef.current) {
+      sendFilters(wsRef.current, filters);
+    }
+  }, [filters.level, filters.target, filters.search]);
 
   return {
     logs,

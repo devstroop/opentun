@@ -6,10 +6,10 @@ ARCH="$ROOT/docs/explanation/architecture"
 
 fail() { echo "docs validation: $*" >&2; exit 1; }
 
-for i in 01 02 03 04 05 06 07; do
+for i in 01 02 03 04 05 06; do
   [ -f "$ARCH/$i-"*.md ] || fail "missing architecture page $i"
 done
-for i in 01 02 03 04 05 06 07; do
+for i in 01 02 03 04 05 06; do
   [ -f "$ARCH/diagrams/$i-"*.svg ] || fail "missing diagram $i"
 done
 [ -f "$ROOT/docs/explanation/architecture.md" ] || fail "missing architecture index"

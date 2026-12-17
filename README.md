@@ -47,10 +47,15 @@ flowchart LR
   - [04 — L3 Mesh, Split-DNS & Quick Tunnels](docs/explanation/architecture/04-l3-mesh-and-split-dns.md)
   - [05 — Multi-PoP Mesh & Kubernetes](docs/explanation/architecture/05-multipop-and-k8s.md)
   - [06 — Security, Resilience & Observability](docs/explanation/architecture/06-security-resilience-observability.md)
-  - [07 — Ecosystem Comparison (`opentun` vs `cloudflared` vs `Pangolin`)](docs/explanation/architecture/07-ecosystem-comparison.md)
 - [Quickstart](docs/tutorials/quickstart.md)
+- [First deployment](docs/tutorials/first-deployment.md)
+- [System requirements](docs/reference/system-requirements.md)
 - [Configuration reference](docs/reference/configuration.md)
+- [Deploy with Docker](docs/how-to/deploy-docker.md)
+- [Deploy with systemd](docs/how-to/deploy-systemd.md)
 - [Kubernetes deployment](docs/how-to/deploy-kubernetes.md)
+- [TLS and certificates](docs/how-to/tls-and-certificates.md)
+- [Observability](docs/how-to/observability.md)
 - [Troubleshooting](docs/how-to/troubleshooting.md)
 - [Examples](examples/README.md)
 
@@ -77,7 +82,7 @@ cargo run --bin opentun-client -- --edge 127.0.0.1:4433 --target 127.0.0.1:8080
 ## Packaging
 
 - Docker: `docker/` (includes `Dockerfile.control`, `Dockerfile.edge`, `Dockerfile.origin`, `Dockerfile.client`, and `docker-compose.yml` with an optional control dependency for edge)
-- systemd: `systemd/` (includes `opentun-control.service`)
+- systemd: `systemd/` (`opentun-control.service`, `opentun-edge.service`, `opentun-origin.service`, `opentun-client.service`, `opentun-k8s.service`)
 - Install script: `scripts/install.sh`
 - Kubernetes: `k8s/`
 

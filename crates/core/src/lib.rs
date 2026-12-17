@@ -102,6 +102,31 @@ pub fn strip_port(host: &str) -> &str {
         host
     }
 }
+
+/// Extract the host (preserving bracketed IPv6 literals) from an edge address or URL.
+pub fn extract_edge_host(edge_addr: &str) -> String {
+    let trimmed = edge_addr.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    strip_port(authority).to_string()
+}
+
+/// Format `<host>:<port>`, returning `None` when `host` is empty/whitespace.
+pub fn format_host_port(host: &str, port: u16) -> Option<String> {
+    let h = host.trim();
+    if h.is_empty() {
+        None
+    } else {
+        Some(format!("{h}:{port}"))
+    }
+}
 pub use error as errors;
 
 #[cfg(test)]
@@ -119,6 +144,29 @@ mod tests {
     fn strip_port_malformed() {
         assert_eq!(strip_port("[::1"), "[::1");
         assert_eq!(strip_port("::1"), "::1");
+    }
+
+    #[test]
+    fn extract_edge_host_and_format_edge_cases() {
+        use super::{extract_edge_host, format_host_port};
+        assert_eq!(
+            extract_edge_host("quic://edge.example.com:7844/path"),
+            "edge.example.com"
+        );
+        assert_eq!(extract_edge_host("https://[::1]:8443"), "[::1]");
+        assert_eq!(extract_edge_host("[::1"), "[::1");
+        assert_eq!(extract_edge_host("::1"), "::1");
+        assert_eq!(extract_edge_host(""), "");
+        assert_eq!(
+            format_host_port("edge.example.com", 22000).as_deref(),
+            Some("edge.example.com:22000")
+        );
+        assert_eq!(
+            format_host_port("[::1]", 22000).as_deref(),
+            Some("[::1]:22000")
+        );
+        assert_eq!(format_host_port("", 22000), None);
+        assert_eq!(format_host_port("   ", 22000), None);
     }
 }
 

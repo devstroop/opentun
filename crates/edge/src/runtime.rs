@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 #[derive(Parser, Debug)]
 pub struct Args {
-    #[arg(short, long, default_value = "127.0.0.1:4433")]
+    #[arg(short, long, default_value = "127.0.0.1:7844")]
     listen: String,
     #[arg(long, aliases = ["eyeball-https-listen", "https-listen"])]
     eyeball_listen: Option<String>,
@@ -48,8 +48,11 @@ pub struct Args {
     #[arg(long, alias = "dev", alias = "dev_mode", alias = "dev-mode")]
     dev_mode: bool,
     // admin / management / observability
-    #[arg(long, default_value = "127.0.0.1:20242", aliases = ["admin-address", "admin-addr", "admin", "metrics"])]
+    #[arg(long, default_value = "127.0.0.1:17842", aliases = ["admin-address", "admin-addr", "admin", "metrics"])]
     admin_listen: String,
+    /// Redirect HTTP eyeball traffic to HTTPS with a 301 when enabled.
+    #[arg(long, default_value_t = false, aliases = ["always-use-https"])]
+    always_use_https: bool,
     #[arg(long, default_value = "", aliases = ["admin-token", "token"])]
     admin_token: String,
     // Control-sync (outbound to opentun-control)
@@ -72,6 +75,10 @@ pub struct Args {
     key_path: Option<String>,
     #[arg(long, aliases = ["certs_dir", "cert_dir"])]
     certs_dir: Option<String>,
+    #[arg(long, aliases = ["origin-cert"])]
+    origin_cert_path: Option<String>,
+    #[arg(long, aliases = ["origin-key"])]
+    origin_key_path: Option<String>,
     #[arg(long, aliases = ["ca", "ca_cert", "ca_bundle"])]
     ca_path: Option<String>,
     #[arg(long, aliases = ["tls_min", "min_tls_version"])]
@@ -85,6 +92,8 @@ pub struct Args {
     log_sample_rate: Option<f64>,
     #[arg(long)]
     otlp_endpoint: Option<String>,
+    #[arg(long, aliases = ["public-port-range", "public_port_pool", "public-port-pool"], num_args = 0..=1, default_missing_value = "22000-22999")]
+    public_port_range: Option<String>,
 }
 
 struct Registry {
@@ -149,6 +158,145 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     run_with_shutdown(args, opentun_core::shutdown::signal_token()).await
 }
 
+#[cfg(feature = "acme")]
+fn build_acme_dns_provider_from_config(
+    acme_cfg: &opentun_core::config::AcmeConfig,
+) -> Option<std::sync::Arc<dyn opentun_core::acme::DnsProvider>> {
+    let provider_type = acme_cfg
+        .dns_provider_type
+        .clone()
+        .or_else(|| {
+            acme_cfg
+                .dns01
+                .as_ref()
+                .and_then(|d| d.provider_type.clone())
+        })
+        .or(acme_cfg.dns_provider.clone())
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.provider.clone()))
+        .unwrap_or_default();
+    let token = acme_cfg.cloudflare_api_token.clone().or_else(|| {
+        acme_cfg
+            .dns01
+            .as_ref()
+            .and_then(|d| d.cloudflare_api_token.clone())
+    });
+    let zone = acme_cfg
+        .cloudflare_zone_id
+        .clone()
+        .or_else(|| acme_cfg.dns_zone.clone())
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.zone.clone()))
+        .or_else(|| {
+            acme_cfg
+                .dns01
+                .as_ref()
+                .and_then(|d| d.cloudflare_zone_id.clone())
+        });
+    let webhook_url = acme_cfg
+        .webhook_url
+        .clone()
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.webhook_url.clone()));
+    let webhook_method = acme_cfg.webhook_method.clone().or_else(|| {
+        acme_cfg
+            .dns01
+            .as_ref()
+            .and_then(|d| d.webhook_method.clone())
+    });
+    let hook_command = acme_cfg
+        .hook_command
+        .clone()
+        .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.hook_command.clone()));
+    // Top-level `acme.dns_ttl` takes precedence over `acme.dns01.dns_ttl`; both require > 0.
+    let dns_ttl = acme_cfg.dns_ttl.filter(|&t| t > 0).or_else(|| {
+        acme_cfg
+            .dns01
+            .as_ref()
+            .and_then(|d| d.dns_ttl)
+            .filter(|&t| t > 0)
+    });
+
+    if !provider_type.is_empty() {
+        return match provider_type.to_ascii_lowercase().as_str() {
+            "cloudflare" => {
+                if token.is_none() {
+                    tracing::warn!(
+                        "acme.dns_provider_type='cloudflare' but cloudflare_api_token is missing"
+                    );
+                }
+                token.map(|t| {
+                    let mut p = opentun_core::acme::CloudflareDnsProvider::new(t);
+                    if let Some(z) = zone {
+                        p = p.with_zone_id(z);
+                    }
+                    if let Some(ttl) = dns_ttl {
+                        p = p.with_ttl(ttl);
+                    }
+                    std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+                })
+            }
+            "webhook" => {
+                if webhook_url.is_none() {
+                    tracing::warn!("acme.dns_provider_type='webhook' but webhook_url is missing");
+                }
+                webhook_url.map(|u| {
+                    let mut p = opentun_core::acme::WebhookDnsProvider::new(u);
+                    if let Some(m) = webhook_method {
+                        p = p.with_method(m);
+                    }
+                    if let Some(ttl) = dns_ttl {
+                        p = p.with_ttl(ttl);
+                    }
+                    std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+                })
+            }
+            "hook" | "exec" => {
+                if hook_command.is_none() {
+                    tracing::warn!("acme.dns_provider_type='hook' but hook_command is missing");
+                }
+                hook_command.map(|c| {
+                    std::sync::Arc::new(opentun_core::acme::HookDnsProvider::new(c))
+                        as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+                })
+            }
+            "mock" => Some(
+                std::sync::Arc::new(opentun_core::acme::MockDnsProvider::new())
+                    as std::sync::Arc<dyn opentun_core::acme::DnsProvider>,
+            ),
+            other => {
+                tracing::warn!(provider = other, "unknown ACME dns_provider_type");
+                None
+            }
+        };
+    }
+
+    // When `dns_provider_type` is unset, infer a provider: Cloudflare token
+    // only when neither `webhook_url` nor `hook_command` is set; otherwise
+    // `webhook_url` takes precedence over `hook_command`.
+    if let Some(t) = token.filter(|_| webhook_url.is_none() && hook_command.is_none()) {
+        let mut p = opentun_core::acme::CloudflareDnsProvider::new(t);
+        if let Some(z) = zone {
+            p = p.with_zone_id(z);
+        }
+        if let Some(ttl) = dns_ttl {
+            p = p.with_ttl(ttl);
+        }
+        Some(std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>)
+    } else if let Some(u) = webhook_url {
+        let mut p = opentun_core::acme::WebhookDnsProvider::new(u);
+        if let Some(m) = webhook_method {
+            p = p.with_method(m);
+        }
+        if let Some(ttl) = dns_ttl {
+            p = p.with_ttl(ttl);
+        }
+        Some(std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>)
+    } else {
+        hook_command.map(|c| {
+            std::sync::Arc::new(opentun_core::acme::HookDnsProvider::new(c))
+                as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
+        })
+    }
+}
+
 pub async fn run_with_shutdown(
     args: Args,
     shutdown: opentun_core::CancellationToken,
@@ -178,6 +326,18 @@ pub async fn run_with_shutdown(
         .map(|c| c.listen.clone())
         .unwrap_or_else(|| args.listen.clone());
 
+    if let Some(r) = &args.public_port_range {
+        match &mut cfg {
+            Some(c) => c.public_port_range = Some(r.clone()),
+            None => {
+                let c = opentun_core::config::EdgeConfig {
+                    public_port_range: Some(r.clone()),
+                    ..Default::default()
+                };
+                cfg = Some(c);
+            }
+        }
+    }
     let dev_mode = args.dev_mode || cfg.as_ref().map(|c| c.dev_mode).unwrap_or(false);
     if dev_mode {
         tracing::warn!("dev mode enabled: authentication is disabled");
@@ -275,12 +435,22 @@ pub async fn run_with_shutdown(
     let admin_registry = AdminRegistry::new();
 
     // Local edge state (cordon/drain/snapshot flags) used for origin gating.
+    if args.always_use_https {
+        if let Some(c) = cfg.as_mut() {
+            c.always_use_https = true;
+        }
+    }
     let mut state = if let Some(c) = cfg.as_ref() {
         EdgeState::from_config(c)
     } else {
         EdgeState::new()
     };
     state.admin_registry = admin_registry.clone();
+    if args.always_use_https {
+        state
+            .always_use_https
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let state = std::sync::Arc::new(state);
 
     // Local health / admin surface (/healthz, /readyz, /metrics, /admin/hostname-mappings).
@@ -328,14 +498,50 @@ pub async fn run_with_shutdown(
         .certs_dir
         .clone()
         .or_else(|| cfg.as_ref().and_then(|c| c.certs_dir.clone()));
+    let origin_cert_path = args
+        .origin_cert_path
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.origin_cert_path.clone()));
+    let origin_key_path = args
+        .origin_key_path
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.origin_key_path.clone()));
 
-    let resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
+    // Eyeball HTTPS uses its own resolver so customer wildcard cert reloads
+    // never alter Origin-to-Edge TLS identity/trust.
+    let eyeball_resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
+    // Origin Tunnel TLS keeps a separate, non-hot-reloaded resolver.
+    let origin_resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
     let mut loaded = false;
+    let mut origin_loaded = false;
+    if let (Some(oc), Some(ok)) = (&origin_cert_path, &origin_key_path) {
+        origin_resolver
+            .load_cert(std::path::Path::new(oc), std::path::Path::new(ok), &[])
+            .map_err(|e| anyhow::anyhow!("failed to load origin TLS cert/key: {e}"))?;
+        origin_loaded = true;
+    } else if origin_cert_path.is_some() || origin_key_path.is_some() {
+        anyhow::bail!("both --origin-cert and --origin-key must be set together");
+    }
     if let Some(dir) = &certs_dir {
-        match resolver.load_dir(std::path::Path::new(dir)) {
+        match eyeball_resolver.load_dir(std::path::Path::new(dir)) {
             Ok(n) if n > 0 => {
                 loaded = true;
-                let r = resolver.clone();
+                if !origin_loaded {
+                    // Load the initial cert set into the origin resolver once
+                    // (no hot-reload) when no explicit origin cert was given.
+                    match origin_resolver.load_dir(std::path::Path::new(dir)) {
+                        Ok(m) if m > 0 => {
+                            origin_loaded = true;
+                        }
+                        Ok(_) => {
+                            tracing::warn!(dir = %dir, "no certificates loaded into origin resolver");
+                        }
+                        Err(e) => {
+                            tracing::error!(%e, dir = %dir, "failed to load certs dir into origin resolver");
+                        }
+                    }
+                }
+                let r = eyeball_resolver.clone();
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -352,10 +558,24 @@ pub async fn run_with_shutdown(
         }
     }
     if let (Some(c), Some(k)) = (&cert_path, &key_path) {
-        let names = vec!["localhost".to_string()];
-        match resolver.load_cert(std::path::Path::new(c), std::path::Path::new(k), &names) {
+        // Extract SANs from the certificate instead of hardcoding localhost.
+        match eyeball_resolver.load_cert(std::path::Path::new(c), std::path::Path::new(k), &[]) {
             Ok(()) => {
                 loaded = true;
+                if !origin_loaded {
+                    match origin_resolver.load_cert(
+                        std::path::Path::new(c),
+                        std::path::Path::new(k),
+                        &[],
+                    ) {
+                        Ok(()) => {
+                            origin_loaded = true;
+                        }
+                        Err(e) => {
+                            tracing::error!(%e, cert = %c, key = %k, "failed to load cert/key into origin resolver");
+                        }
+                    }
+                }
             }
             Err(e) => {
                 tracing::error!(%e, cert = %c, key = %k, "failed to load cert/key");
@@ -375,8 +595,16 @@ pub async fn run_with_shutdown(
                 .as_ref()
                 .and_then(|c| c.acme.clone())
                 .unwrap_or_default();
-            let provisioner =
-                opentun_core::acme::AcmeProvisioner::from_core_config(&acme_cfg, resolver.clone());
+            let provisioner = opentun_core::acme::AcmeProvisioner::from_core_config(
+                &acme_cfg,
+                eyeball_resolver.clone(),
+            );
+
+            // Wire DNS-01 provider from configuration (if any).
+            if let Some(p) = build_acme_dns_provider_from_config(&acme_cfg) {
+                provisioner.set_dns_provider(p);
+            }
+
             tokio::spawn(async move {
                 provisioner.run().await;
             });
@@ -384,8 +612,40 @@ pub async fn run_with_shutdown(
         }
     }
 
-    let tls_server_config = if loaded {
-        opentun_core::tls::server_config_with_resolver(resolver.clone(), tls_min_version.as_deref())
+    let eyeball_tls_server_config = if loaded {
+        opentun_core::tls::server_config_with_resolver(
+            eyeball_resolver.clone(),
+            tls_min_version.as_deref(),
+        )
+    } else {
+        #[cfg(feature = "dev-tls")]
+        {
+            dev_server_config()
+        }
+        #[cfg(not(feature = "dev-tls"))]
+        {
+            anyhow::bail!("no TLS certificate configured and dev-tls feature is disabled");
+        }
+    };
+    let origin_tls_server_config = if origin_loaded {
+        opentun_core::tls::server_config_with_resolver(
+            origin_resolver.clone(),
+            tls_min_version.as_deref(),
+        )
+    } else if loaded {
+        if dev_mode {
+            tracing::warn!(
+                "origin TLS resolver could not load certificates; falling back to eyeball resolver in dev mode"
+            );
+            opentun_core::tls::server_config_with_resolver(
+                eyeball_resolver.clone(),
+                tls_min_version.as_deref(),
+            )
+        } else {
+            anyhow::bail!(
+                "origin TLS resolver failed to load configured certificates in non-dev mode; configure --origin-cert and --origin-key or fix certificate loading"
+            );
+        }
     } else {
         #[cfg(feature = "dev-tls")]
         {
@@ -397,7 +657,7 @@ pub async fn run_with_shutdown(
         }
     };
 
-    let server_config = tls_server_config.clone();
+    let server_config = origin_tls_server_config.clone();
     let quic_server_config = QuicServerConfig::try_from(server_config.as_ref().clone())?;
     let server_config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
     let endpoint = quinn::Endpoint::server(server_config, addr)?;
@@ -407,6 +667,7 @@ pub async fn run_with_shutdown(
         tracing::error!(%addr, %e, "failed to bind TCP listener");
         e
     })?;
+    state.set_public_port_bind_ip(Some(addr.ip()));
 
     let cfg_eyeball_https = cfg.as_ref().and_then(|c| c.eyeball_listen.as_deref());
     let cfg_eyeball_http = cfg.as_ref().and_then(|c| c.eyeball_http_listen.as_deref());
@@ -432,9 +693,12 @@ pub async fn run_with_shutdown(
             e
         })?;
         let bound_eye = eye_listener.local_addr().unwrap_or(eye_addr);
+        state
+            .eyeball_https_port
+            .store(bound_eye.port(), std::sync::atomic::Ordering::SeqCst);
         tracing::info!(addr = %bound_eye, "edge eyeball listening (HTTPS)");
         let eye_state = state.clone();
-        let eye_tls = tls_server_config.clone();
+        let eye_tls = eyeball_tls_server_config.clone();
         eyeball_https_handle = Some(tokio::spawn(crate::eyeball::run_eyeball_listener_with_tls(
             eye_listener,
             eye_state,
@@ -575,7 +839,7 @@ pub async fn run_with_shutdown(
 
     // Spawn TCP accept loop (yamux fallback path).
     let tcp_conn_semaphore = conn_semaphore.clone();
-    let tcp_tls_cfg = tls_server_config.clone();
+    let tcp_tls_cfg = origin_tls_server_config.clone();
     let tcp_admin_registry = admin_registry.clone();
     let tcp_state = state.clone();
     let tcp_expected = expected.clone();
@@ -706,6 +970,7 @@ pub async fn run_with_shutdown(
         _ = shutdown.cancelled() => {}
     }
     shutdown.cancel();
+    state.shutdown_public_port_listeners();
     if let Some(h) = quic_handle {
         let _ = h.await;
     }
@@ -792,13 +1057,13 @@ fn resolve_eyeball_addr(
     Ok(Some(s.parse()?))
 }
 
-fn register_edge_origin(
+fn register_edge_origin_with_key(
     state: &EdgeState,
     reg: &RegisterConnection,
     transport: Arc<dyn TunnelTransport + Send + Sync>,
     quic_conn: Option<&quinn::Connection>,
     negotiated_caps: u64,
-) -> bool {
+) -> Option<usize> {
     let tenant = if reg.auth.account_tag.trim().is_empty() {
         "default".to_string()
     } else {
@@ -833,9 +1098,22 @@ fn register_edge_origin(
         } else {
             state.conn_capabilities.remove(&reg.tunnel_id);
         }
-        return false;
+        return None;
     }
-    true
+    let conn_key = state.next_tunnel_conn_key();
+    state.register_tunnel_conn(reg.tunnel_id, conn_key);
+    Some(conn_key)
+}
+
+#[cfg(test)]
+fn register_edge_origin(
+    state: &EdgeState,
+    reg: &RegisterConnection,
+    transport: Arc<dyn TunnelTransport + Send + Sync>,
+    quic_conn: Option<&quinn::Connection>,
+    negotiated_caps: u64,
+) -> bool {
+    register_edge_origin_with_key(state, reg, transport, quic_conn, negotiated_caps).is_some()
 }
 
 fn unregister_edge_origin(
@@ -843,7 +1121,13 @@ fn unregister_edge_origin(
     tunnel_id: [u8; 16],
     transport: &Arc<dyn TunnelTransport + Send + Sync>,
     quic_stable_id: Option<usize>,
+    conn_key: Option<usize>,
 ) {
+    // Release dynamically allocated public port once the final connection key for
+    // this tunnel disconnects (idempotent per connection key).
+    if let Some(conn_key) = conn_key {
+        state.release_tunnel_conn_if_unreferenced(tunnel_id, conn_key);
+    }
     let is_current = state
         .connections
         .get(&tunnel_id)
@@ -1032,19 +1316,19 @@ async fn handle_stream(
                 opentun_proto::EDGE_CAPABILITIES,
             );
             let edge_transport = crate::registry::transport_from_conn(conn.clone());
-            if !register_edge_origin(
+            let Some(conn_key) = register_edge_origin_with_key(
                 &state,
                 &reg,
                 edge_transport.clone(),
                 Some(&conn),
                 negotiated_caps,
-            ) {
+            ) else {
                 tracing::warn!(tenant = %reg.auth.account_tag, "origin registration rejected: tenant connection limit");
                 send_registration_error(&mut send, 429, "tenant connection limit reached", true)
                     .await;
                 let _ = send.finish();
                 return Ok(());
-            }
+            };
             tracing::info!(conn_index = reg.conn_index, account = %reg.auth.account_tag, "registered origin");
             let mut keys = vec![reg.auth.account_tag.clone()];
             // Only register a tunnel-id key when the origin provides a unique one;
@@ -1091,9 +1375,16 @@ async fn handle_stream(
                     tid,
                     &transport_for_watch,
                     Some(stable_id_for_watch),
+                    Some(conn_key),
                 );
             });
 
+            let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+                &state,
+                reg.tunnel_id,
+                &reg.auth.account_tag,
+                conn_key,
+            );
             let resp = RegisterConnectionResponse {
                 conn_uuid: [0u8; 16],
                 location: "local".into(),
@@ -1101,6 +1392,7 @@ async fn handle_stream(
                 sync_config: true,
                 capabilities: negotiated_caps,
                 min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                assigned_port,
             };
             let resp_payload = opentun_proto::encode(&resp)?;
             let resp_env = Envelope::new(MessageKind::RegisterConnectionResponse, resp_payload);
@@ -1361,7 +1653,7 @@ async fn send_ack(send: &mut quinn::SendStream, ok: bool, err: Option<&str>) -> 
 /// eyeball traffic; full routing parity for fallback is a follow-up.
 /// RAII guard ensuring fallback registrations are cleaned up even if the
 /// transport task is aborted or panics.
-type FallbackEntries = std::sync::Arc<std::sync::Mutex<Vec<([u8; 16], String)>>>;
+type FallbackEntries = std::sync::Arc<std::sync::Mutex<Vec<([u8; 16], String, usize)>>>;
 
 struct FallbackRegGuard {
     admin_registry: AdminRegistry,
@@ -1376,10 +1668,10 @@ impl Drop for FallbackRegGuard {
     fn drop(&mut self) {
         let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let entries = std::mem::take(&mut *g);
-        for (tid, cuuid) in entries {
+        for (tid, cuuid, conn_key) in entries {
             self.admin_registry.unregister_connection(tid, &cuuid);
             self.admin_registry.remove_local_configuration(tid);
-            unregister_edge_origin(&self.state, tid, &self.transport, None);
+            unregister_edge_origin(&self.state, tid, &self.transport, None, Some(conn_key));
         }
         // Remove this transport from every routing key it may have been
         // registered under (including any re-registration path), so no stale
@@ -1463,7 +1755,13 @@ async fn handle_transport(
                     reg.capabilities,
                     opentun_proto::EDGE_CAPABILITIES,
                 );
-                if !register_edge_origin(&state, &reg, transport.clone(), None, negotiated_caps) {
+                let Some(conn_key) = register_edge_origin_with_key(
+                    &state,
+                    &reg,
+                    transport.clone(),
+                    None,
+                    negotiated_caps,
+                ) else {
                     tracing::warn!(tenant = %reg.auth.account_tag, "origin registration rejected: tenant connection limit");
                     send_registration_error(
                         &mut send,
@@ -1474,7 +1772,7 @@ async fn handle_transport(
                     .await;
                     let _ = send.shutdown().await;
                     continue;
-                }
+                };
                 tracing::info!(conn_index = reg.conn_index, account = %reg.auth.account_tag, "registered origin");
 
                 // Admin registry registration (parity with QUIC path).
@@ -1492,10 +1790,11 @@ async fn handle_transport(
                         remote: peer.to_string(),
                     },
                 );
-                entries
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((reg.tunnel_id, conn_uuid_str.clone()));
+                entries.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    reg.tunnel_id,
+                    conn_uuid_str.clone(),
+                    conn_key,
+                ));
 
                 // Make fallback origins routable: register the transport under the
                 // same keys the QUIC `Registry` uses, so eyeball ClientOpen
@@ -1510,6 +1809,12 @@ async fn handle_transport(
                         v.push(transport.clone());
                     }
                 }
+                let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+                    &state,
+                    reg.tunnel_id,
+                    &reg.auth.account_tag,
+                    conn_key,
+                );
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
                     location: "local".into(),
@@ -1517,6 +1822,7 @@ async fn handle_transport(
                     sync_config: true,
                     capabilities: negotiated_caps,
                     min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+                    assigned_port,
                 };
                 let resp_payload = match opentun_proto::encode(&resp) {
                     Ok(b) => b,
@@ -1882,7 +2188,7 @@ mod origin_auth_tests {
         assert!(state.conn_capabilities.get(&t2).is_none());
         assert!(state.registry.find(t2).is_none());
 
-        unregister_edge_origin(&state, t1, &tr1, None);
+        unregister_edge_origin(&state, t1, &tr1, None, None);
         assert!(!state.connections.contains_key(&t1));
         assert!(state.conn_capabilities.get(&t1).is_none());
         assert!(state.registry.find(t1).is_none());
@@ -2137,5 +2443,51 @@ mod origin_auth_tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv_task).await;
         assert!(!state.connections.contains_key(&tid));
         assert!(!state.fallback_connections.contains_key("acme"));
+    }
+
+    #[cfg(feature = "acme")]
+    #[test]
+    fn acme_dns_provider_builder_covers_all_variants() {
+        use opentun_core::config::{AcmeConfig, Dns01Config};
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig::default()).is_none());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider_type: Some("mock".into()),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            cloudflare_api_token: Some("tok".into()),
+            cloudflare_zone_id: Some("zone".into()),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns01: Some(Dns01Config {
+                provider_type: Some("webhook".into()),
+                webhook_url: Some("http://127.0.0.1:8080/dns".into()),
+                webhook_method: Some("PUT".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider: Some("exec".into()),
+            hook_command: Some("true".into()),
+            ..Default::default()
+        })
+        .is_some());
+        // Explicit 'mock' must take precedence even if hook_command is also set.
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider_type: Some("mock".into()),
+            hook_command: Some("false".into()),
+            ..Default::default()
+        })
+        .is_some());
+        assert!(build_acme_dns_provider_from_config(&AcmeConfig {
+            dns_provider_type: Some("webhook".into()),
+            ..Default::default()
+        })
+        .is_none());
     }
 }

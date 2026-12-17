@@ -22,14 +22,229 @@ async fn serve_eyeball_stream<S>(stream: S, state: Arc<EdgeState>, proto: &'stat
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    serve_eyeball_stream_for_tunnel(stream, state, proto, None).await;
+}
+
+async fn serve_eyeball_stream_for_tunnel<S>(
+    stream: S,
+    state: Arc<EdgeState>,
+    proto: &'static str,
+    fixed_tunnel_id: Option<[u8; 16]>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req| {
         let state = state.clone();
-        async move { handle_request_with_proto(state, req, proto).await }
+        async move { handle_request_for_tunnel(state, req, proto, fixed_tunnel_id).await }
     });
     let _ = AutoBuilder::new(hyper_util::rt::TokioExecutor::new())
         .serve_connection_with_upgrades(io, svc)
         .await;
+}
+
+const HTTP_METHODS: &[&[u8]] = &[
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"PATCH ",
+    b"TRACE ",
+    b"CONNECT ",
+];
+
+fn looks_like_http_request(prefix: &[u8]) -> bool {
+    HTTP_METHODS.iter().any(|m| prefix.starts_with(m))
+}
+
+fn could_be_http_method_prefix(prefix: &[u8]) -> bool {
+    !prefix.is_empty()
+        && HTTP_METHODS
+            .iter()
+            .any(|m| m.len() > prefix.len() && m.starts_with(prefix))
+}
+
+async fn classify_public_port_stream_is_http(tcp: &tokio::net::TcpStream) -> bool {
+    const MAX_POLLS: usize = 20;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+    let mut peek_buf = [0u8; 16];
+    let mut last_len = 0usize;
+    let mut stalled_polls = 0usize;
+    for _ in 0..MAX_POLLS {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline - now;
+        match tokio::time::timeout(remaining, tcp.peek(&mut peek_buf)).await {
+            Ok(Ok(0)) | Err(_) => return false,
+            Ok(Ok(n)) => {
+                let sample = &peek_buf[..n];
+                if looks_like_http_request(sample) {
+                    return true;
+                }
+                if !could_be_http_method_prefix(sample) {
+                    return false;
+                }
+                if n > last_len {
+                    last_len = n;
+                    stalled_polls = 0;
+                } else {
+                    stalled_polls += 1;
+                    // Abort early if a client sends a partial HTTP prefix byte
+                    // and stalls instead of completing the method token.
+                    if stalled_polls >= 10 {
+                        return false;
+                    }
+                }
+                let step = std::time::Duration::from_millis(5).min(remaining);
+                tokio::time::sleep(step).await;
+            }
+            Ok(Err(_)) => return false,
+        }
+    }
+    false
+}
+
+/// Allocate an opt-in dynamic public port for a tunnel without hostnames, and
+/// when `state.public_port_bind_ip()` is configured, synchronously bind and
+/// spawn its TCP/HTTP listener before returning the assigned port.
+pub(crate) fn allocate_and_bind_public_port(
+    state: &Arc<EdgeState>,
+    tunnel_id: [u8; 16],
+    tenant: &str,
+    conn_key: usize,
+) -> Option<u16> {
+    // Enforce the refcount invariant atomically alongside allocation so every
+    // allocated dynamic port has a registered connection key for cleanup.
+    state.register_tunnel_conn(tunnel_id, conn_key);
+    if !state.public_ports_enabled() || state.tunnel_has_hostnames(tunnel_id) {
+        return None;
+    }
+    let port = state.allocate_public_port(tunnel_id, tenant).ok()?;
+    let Some(bind_ip) = state.public_port_bind_ip() else {
+        return Some(port);
+    };
+    if state.public_port_listeners.contains_key(&port) {
+        return Some(port);
+    }
+    let addr = std::net::SocketAddr::new(bind_ip, port);
+    let std_listener = match std::net::TcpListener::bind(addr) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(%addr, %e, "failed to bind dynamic public port listener");
+            state.release_public_port(port);
+            return None;
+        }
+    };
+    if let Err(e) = std_listener.set_nonblocking(true) {
+        tracing::warn!(%addr, %e, "failed to configure nonblocking public port listener");
+        state.release_public_port(port);
+        return None;
+    }
+    let listener = match TcpListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!(%addr, %e, "failed to adopt tokio public port listener");
+            state.release_public_port(port);
+            return None;
+        }
+    };
+    static NEXT_LISTENER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let listener_id = NEXT_LISTENER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cancel = opentun_core::CancellationToken::new();
+    state
+        .public_port_listeners
+        .insert(port, (listener_id, cancel.clone()));
+    let state_clone = state.clone();
+    tracing::info!(%addr, "dynamic public port listening");
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((tcp, _peer)) => {
+                            let st = state_clone.clone();
+                            tokio::spawn(serve_public_port_stream(tcp, st, tunnel_id));
+                        }
+                        Err(e) => {
+                            tracing::debug!(%e, "dynamic public port accept error");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        state_clone
+            .public_port_listeners
+            .remove_if(&port, |_, (id, _)| *id == listener_id);
+    });
+    Some(port)
+}
+
+async fn serve_public_port_stream(
+    tcp: tokio::net::TcpStream,
+    state: Arc<EdgeState>,
+    tunnel_id: [u8; 16],
+) {
+    if classify_public_port_stream_is_http(&tcp).await {
+        serve_eyeball_stream_for_tunnel(tcp, state, "http", Some(tunnel_id)).await;
+        return;
+    }
+
+    if state.is_tunnel_draining_bytes(tunnel_id) {
+        return;
+    }
+    let Some(conn) = state.connections.get(&tunnel_id).map(|c| c.value().clone()) else {
+        return;
+    };
+    let Ok((stream, _)) = conn.open_bi().await else {
+        return;
+    };
+    let (target_host, target_port) = state
+        .public_port_tcp_targets
+        .get(&tunnel_id)
+        .map(|e| e.value().clone())
+        .or_else(|| state.tcp_target.clone())
+        .unwrap_or_else(|| ("127.0.0.1".to_string(), 0));
+    let mut framed = Framed::new(stream, FrameCodec::new());
+    let open = opentun_proto::TcpOpen {
+        target_host,
+        target_port,
+    };
+    if send_proto(&mut framed, MessageKind::TcpOpen, &open)
+        .await
+        .is_err()
+        || framed.flush().await.is_err()
+    {
+        return;
+    }
+    let ack_ok = match tokio::time::timeout(std::time::Duration::from_secs(10), framed.next()).await
+    {
+        Ok(Some(Ok(bytes))) => match opentun_proto::decode::<Envelope>(&bytes) {
+            Ok(env) if env.kind == MessageKind::TcpAck => {
+                opentun_proto::decode::<opentun_proto::TcpAck>(&env.payload)
+                    .map(|a| a.ok)
+                    .unwrap_or(false)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !ack_ok {
+        return;
+    }
+    use tokio::io::AsyncWriteExt;
+    let mut tcp = tcp;
+    let buffered = framed.read_buffer().to_vec();
+    let mut tunnel_stream = framed.into_inner();
+    if !buffered.is_empty() && tcp.write_all(&buffered).await.is_err() {
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut tunnel_stream).await;
 }
 
 /// Serve HTTPS eyeball traffic using the supplied `tls_config`.
@@ -92,14 +307,15 @@ pub async fn run_eyeball_listener(
     ))
 }
 
-async fn handle_request_with_proto(
+async fn handle_request_for_tunnel(
     state: Arc<EdgeState>,
     req: Request<hyper::body::Incoming>,
     forwarded_proto: &'static str,
+    fixed_tunnel_id: Option<[u8; 16]>,
 ) -> Result<Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let start = std::time::Instant::now();
     let _guard = opentun_core::metrics::http_requests_active_guard();
-    let res = handle_request_inner(state, req, forwarded_proto).await;
+    let res = handle_request_inner(state, req, forwarded_proto, fixed_tunnel_id).await;
     opentun_core::metrics::request_duration_seconds(start.elapsed().as_secs_f64());
     res
 }
@@ -108,6 +324,7 @@ async fn handle_request_inner(
     state: Arc<EdgeState>,
     mut req: Request<hyper::body::Incoming>,
     forwarded_proto: &'static str,
+    fixed_tunnel_id: Option<[u8; 16]>,
 ) -> Result<Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let req_headers = req.headers().clone();
     let host_header = req_headers
@@ -127,7 +344,7 @@ async fn handle_request_inner(
             &host,
         ));
     }
-    if opentun_proto::validation::validate_hostname(&host).is_err() {
+    if fixed_tunnel_id.is_none() && opentun_proto::validation::validate_hostname(&host).is_err() {
         return Ok(error_response_for_req(
             &state,
             &req_headers,
@@ -138,7 +355,43 @@ async fn handle_request_inner(
 
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
-    if path == "/cdn-cgi/trace" {
+    // Optional Always-Use-HTTPS redirect on the HTTP eyeball listener (not on raw/dynamic public ports).
+    if fixed_tunnel_id.is_none()
+        && state
+            .always_use_https
+            .load(std::sync::atomic::Ordering::SeqCst)
+        && forwarded_proto == "http"
+        && !path.starts_with("/.well-known/acme-challenge/")
+    {
+        // Build the redirect target from the already-validated, port-stripped
+        // host and the configured HTTPS eyeball port (omitting default 443) so
+        // dev/custom HTTP ports (e.g. :8080) redirect to the HTTPS port instead
+        // of bouncing back to the plaintext HTTP port.
+        let https_port = state
+            .eyeball_https_port
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let safe_host = https_redirect_authority(&host, https_port);
+        let location = if query.is_empty() {
+            format!("https://{}{}", safe_host, req.uri().path())
+        } else {
+            format!("https://{}{}?{}", safe_host, req.uri().path(), query)
+        };
+        let mut resp = Response::new(
+            http_body_util::Full::new(bytes::Bytes::from(""))
+                .map_err(|never| match never {})
+                .boxed(),
+        );
+        *resp.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        if let Ok(v) = hyper::header::HeaderValue::from_str(&location) {
+            resp.headers_mut().insert(hyper::header::LOCATION, v);
+        }
+        // Preserve forwarded proto hint for downstream consumers.
+        if let Ok(v) = hyper::header::HeaderValue::from_str("https") {
+            resp.headers_mut().insert("X-Forwarded-Proto", v);
+        }
+        return Ok(resp);
+    }
+    if fixed_tunnel_id.is_none() && path == "/cdn-cgi/trace" {
         let pop = state.mesh.local_id();
         let pop_str = pop.as_deref().filter(|s| !s.is_empty()).unwrap_or("local");
         return Ok(crate::ui::status::trace_response(&host, pop_str));
@@ -612,15 +865,19 @@ async fn handle_request_inner(
         || parts.headers.contains_key(hyper::header::TRANSFER_ENCODING)
         || !collected.is_empty();
 
-    let (tunnel_id, conn_opt) = match crate::router::resolve_transport_for_host(&state, &host) {
-        Some((t, c)) => (t, c),
-        None => {
-            return Ok(error_response_for_req(
-                &state,
-                &req_headers,
-                StatusCode::NOT_FOUND,
-                &host,
-            ))
+    let (tunnel_id, conn_opt) = if let Some(tid) = fixed_tunnel_id {
+        (tid, state.connections.get(&tid).map(|c| c.value().clone()))
+    } else {
+        match crate::router::resolve_transport_for_host(&state, &host) {
+            Some((t, c)) => (t, c),
+            None => {
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::NOT_FOUND,
+                    &host,
+                ))
+            }
         }
     };
     if state.is_tunnel_draining_bytes(tunnel_id) {
@@ -1830,6 +2087,14 @@ async fn bridge_ws_edge(
     let _ = sink.flush().await;
 }
 
+fn https_redirect_authority(stripped_host: &str, https_port: u16) -> String {
+    if https_port == 0 || https_port == 443 {
+        stripped_host.to_string()
+    } else {
+        format!("{stripped_host}:{https_port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1924,5 +2189,244 @@ mod tests {
         assert_eq!(resp.status(), hyper::StatusCode::OK);
         let anon_resp = handle_app_launcher(&state, None);
         assert_eq!(anon_resp.status(), hyper::StatusCode::OK);
+    }
+
+    #[test]
+    fn always_use_https_redirects_to_configured_https_port() {
+        assert_eq!(
+            https_redirect_authority("app.example", 8443),
+            "app.example:8443"
+        );
+        assert_eq!(https_redirect_authority("app.example", 443), "app.example");
+        assert_eq!(https_redirect_authority("app.example", 0), "app.example");
+        assert_eq!(https_redirect_authority("[::1]", 8443), "[::1]:8443");
+    }
+
+    #[tokio::test]
+    async fn always_use_https_http_request_redirects_with_query() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = Arc::new(EdgeState::new());
+        state
+            .always_use_https
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .eyeball_https_port
+            .store(8443, std::sync::atomic::Ordering::SeqCst);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(serve_eyeball_stream(server, state, "http"));
+        client
+            .write_all(
+                b"GET /hello?k=v HTTP/1.1\r\nHost: app.example:8080\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 301"));
+        assert!(resp.contains("https://app.example:8443/hello?k=v"));
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_public_port_binds_and_serves_raw_tcp_and_releases_on_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cfg = opentun_core::config::EdgeConfig {
+            public_port_range: Some("22100-22110".to_string()),
+            ..Default::default()
+        };
+        let state = Arc::new(EdgeState::from_config(&cfg));
+        state.set_public_port_bind_ip(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+
+        // Bind an ephemeral listener with a custom mock transport that speaks TcpOpen/TcpAck + echoes bytes.
+        struct EchoTransport;
+        impl opentun_core::transport::TunnelTransport for EchoTransport {
+            fn open_bi<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                (
+                                    Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                                    (),
+                                ),
+                                opentun_core::transport::TransportError,
+                            >,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    let (client_side, server_side) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let boxed: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin> =
+                            Box::new(server_side);
+                        let mut framed = Framed::new(boxed, FrameCodec::new());
+                        if let Some(Ok(bytes)) = framed.next().await {
+                            if let Ok(env) = opentun_proto::decode::<Envelope>(&bytes) {
+                                if env.kind == MessageKind::TcpOpen {
+                                    let ack = opentun_proto::TcpAck {
+                                        ok: true,
+                                        error: None,
+                                    };
+                                    let _ =
+                                        send_proto(&mut framed, MessageKind::TcpAck, &ack).await;
+                                    let _ = framed.flush().await;
+                                    let mut inner = framed.into_inner();
+                                    let mut buf = [0u8; 64];
+                                    if let Ok(n) = inner.read(&mut buf).await {
+                                        let _ = inner.write_all(&buf[..n]).await;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    Ok((
+                        Box::new(client_side)
+                            as Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                        (),
+                    ))
+                })
+            }
+            fn accept_bi<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                (
+                                    Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                                    (),
+                                ),
+                                opentun_core::transport::TransportError,
+                            >,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+            }
+            fn send_datagram<'life0, 'async_trait>(
+                &'life0 self,
+                _data: bytes::Bytes,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<(), opentun_core::transport::TransportError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+            }
+            fn recv_datagram<'life0, 'async_trait>(
+                &'life0 self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<bytes::Bytes, opentun_core::transport::TransportError>,
+                        > + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+            }
+            fn close<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _reason: &'life1 str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {})
+            }
+        }
+
+        let tid = [0x42u8; 16];
+        state.connections.insert(tid, Arc::new(EchoTransport));
+        let port = allocate_and_bind_public_port(&state, tid, "dev", 1).expect("port bound");
+        assert!((22100..=22110).contains(&port));
+        assert!(state.public_port_listeners.contains_key(&port));
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect dynamic public port");
+        client.write_all(b"ping-tcp").await.unwrap();
+        let mut echo = [0u8; 8];
+        client.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping-tcp");
+
+        // Second connection on the same dynamic public port using plain HTTP
+        // exercises the HTTP eyeball dispatch branch (`serve_eyeball_stream_for_tunnel`).
+        let mut http_client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect dynamic public port for http");
+        http_client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = vec![0u8; 64];
+        let n = tokio::io::AsyncReadExt::read(&mut http_client, &mut resp_buf)
+            .await
+            .unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp_head.starts_with("HTTP/1."));
+
+        assert!(state.release_tunnel_conn_if_unreferenced(tid, 1));
+        tokio::task::yield_now().await;
+        assert!(!state.public_port_listeners.contains_key(&port));
+    }
+
+    #[tokio::test]
+    async fn classify_public_port_handles_fragmented_http_and_rejects_binary_fast() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Fragmented HTTP method ("G" then "ET / HTTP/1.1\r\n")
+        let (c1, s1) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut c1 = c1.unwrap();
+        let (s1, _) = s1.unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            c1.write_all(b"G").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            c1.write_all(b"ET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(classify_public_port_stream_is_http(&s1).await);
+
+        // 2. Non-HTTP binary/SSH banner fails fast without waiting full timeout
+        let (c2, s2) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let mut c2 = c2.unwrap();
+        let (s2, _) = s2.unwrap();
+        {
+            use tokio::io::AsyncWriteExt;
+            c2.write_all(b"SSH-2.0-OpenSSH\r\n").await.unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert!(!classify_public_port_stream_is_http(&s2).await);
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
     }
 }

@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 #[derive(Parser, Debug)]
 struct Args {
     // Admin plane
-    #[arg(long, default_value = "127.0.0.1:20242", aliases = ["admin-address", "admin-addr", "admin", "metrics", "admin-listen-address", "admin_listen_address"])]
+    #[arg(long, default_value = "127.0.0.1:17840", aliases = ["admin-address", "admin-addr", "admin", "metrics", "admin-listen-address", "admin_listen_address"])]
     admin_listen: String,
     #[arg(long, default_value = "", aliases = ["admin-token", "token", "admin_password", "password"])]
     admin_token: String,
@@ -86,6 +86,19 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(opentun_core::audit::AuditLog::default())
     };
 
+    // Derive the advertised edge address from --edge-admin-url when --edge-addr
+    // is not provided, so assigned public endpoints are not stuck on loopback.
+    let derived_edge_addr = args.edge_addr.clone().or_else(|| {
+        args.edge_admin_url.as_ref().map(|url| {
+            let host = opentun_core::extract_edge_host(url);
+            if host.trim().is_empty() {
+                "127.0.0.1:7844".to_string()
+            } else {
+                format!("{}:7844", host)
+            }
+        })
+    });
+
     let admin_cfg = AdminConfig {
         listen: admin_addr,
         admin_token: if args.admin_token.is_empty() {
@@ -93,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             Some(args.admin_token.clone())
         },
-        edge_addr: args.edge_addr.clone(),
+        edge_addr: derived_edge_addr.clone(),
         admin_public_addr: args.admin_public_addr.clone(),
     };
 
@@ -108,7 +121,7 @@ async fn main() -> anyhow::Result<()> {
         )),
         audit_log: audit_log.clone(),
         edge_state: Some(edge_state.clone()),
-        edge_addr: admin_cfg.edge_addr.clone(),
+        edge_addr: derived_edge_addr.clone(),
         listen_addr: Some(admin::resolve_advertised_admin_addr(
             admin_cfg.admin_public_addr.as_deref(),
             admin_addr,

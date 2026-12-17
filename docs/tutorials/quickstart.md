@@ -4,7 +4,7 @@ Get a local tunnel running in dev mode (loopback only, no secrets).
 
 ## Prerequisites
 
-- Rust toolchain (see `rust-toolchain` / README)
+- Rust toolchain (`1.100+`, see `Cargo.toml`)
 - Two terminals (edge + origin), optionally a client
 
 ## 1. Start the edge

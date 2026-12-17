@@ -36,6 +36,21 @@ impl EdgeServer {
                 quinn::ServerConfig::with_crypto(std::sync::Arc::new(quic_server_config));
             let endpoint = quinn::Endpoint::server(server_config, self.listen)?;
             tracing::info!(%self.listen, "edge listening (QUIC)");
+            let state = std::sync::Arc::new({
+                let cfg = std::env::var("OPENTUN_EDGE_CONFIG")
+                    .or_else(|_| std::env::var("OPENTUN_CONFIG"))
+                    .ok()
+                    .and_then(|p| {
+                        opentun_core::config::load_toml::<opentun_core::config::EdgeConfig>(
+                            std::path::Path::new(&p),
+                        )
+                        .ok()
+                    });
+                match cfg {
+                    Some(c) => crate::registry::EdgeState::from_config(&c),
+                    None => crate::registry::EdgeState::new(),
+                }
+            });
             while let Some(conn) = endpoint.accept().await {
                 let conn = match conn.await {
                     Ok(c) => c,
@@ -45,8 +60,9 @@ impl EdgeServer {
                     }
                 };
                 let registry = self.registry.clone();
+                let state = state.clone();
                 tokio::spawn(async move {
-                    handle_origin_conn(conn, registry).await;
+                    handle_origin_conn(conn, registry, state).await;
                 });
             }
             Ok(())
@@ -79,7 +95,11 @@ async fn write_frame(send: &mut quinn::SendStream, env: &Envelope) -> anyhow::Re
     Ok(())
 }
 
-async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>) {
+async fn handle_origin_conn(
+    conn: quinn::Connection,
+    registry: Arc<EdgeRegistry>,
+    state: Arc<EdgeState>,
+) {
     let (mut send, mut recv) = match conn.accept_bi().await {
         Ok(s) => s,
         Err(e) => {
@@ -133,11 +153,19 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
         return;
     }
     // preserve the full derived tunnel id; do not overwrite bytes with conn_index
+    let conn_key = state.next_tunnel_conn_key();
     let active = ActiveConn::new(uuid, reg.conn_index).with_connection(conn.clone());
     registry.register(active);
+    state.register_tunnel_conn(reg.tunnel_id, conn_key);
     tracing::info!(conn_index = reg.conn_index, "registered origin");
 
     // All origins registered with this edge are remotely managed by it.
+    let assigned_port = crate::eyeball::allocate_and_bind_public_port(
+        &state,
+        reg.tunnel_id,
+        &reg.auth.account_tag,
+        conn_key,
+    );
     let resp = RegisterConnectionResponse {
         conn_uuid: uuid,
         location: "local".into(),
@@ -148,6 +176,7 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
             opentun_proto::EDGE_CAPABILITIES,
         ),
         min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+        assigned_port,
     };
     if let Ok(bytes) = opentun_proto::encode(&resp) {
         let resp_env = Envelope::new(MessageKind::RegisterConnectionResponse, bytes);
@@ -155,6 +184,7 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
     }
 
     // keep handling streams until connection closes
+    let tunnel_id_for_release = reg.tunnel_id;
     loop {
         match conn.accept_bi().await {
             Ok((mut s, mut r)) => {
@@ -207,6 +237,7 @@ async fn handle_origin_conn(conn: quinn::Connection, registry: Arc<EdgeRegistry>
 
     registry.mark_draining(uuid);
     registry.remove_drained();
+    state.release_tunnel_conn_if_unreferenced(tunnel_id_for_release, conn_key);
 }
 
 // push config helper
@@ -556,6 +587,8 @@ impl Drop for OriginCleanupGuard {
         if removed_conn.is_some() {
             self.state.conn_capabilities.remove(&self.tunnel_id);
         }
+        self.state
+            .release_tunnel_conn_if_unreferenced(self.tunnel_id, self.conn_stable_id);
         self.state.registry.remove(self.tunnel_id);
     }
 }
@@ -758,13 +791,17 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
     }
 
     // Cleanup runs via the guard on scope exit (and promptly when dropped).
+    let conn_key = state.next_tunnel_conn_key();
+    state.register_tunnel_conn(reg.tunnel_id, conn_key);
     let cleanup_guard = OriginCleanupGuard {
         state: state.clone(),
         tunnel_id: reg.tunnel_id,
         transport: transport.clone(),
-        conn_stable_id: conn.stable_id(),
+        conn_stable_id: conn_key,
     };
 
+    let assigned_port =
+        crate::eyeball::allocate_and_bind_public_port(&state, reg.tunnel_id, &tenant, conn_key);
     let resp = RegisterConnectionResponse {
         conn_uuid: [0u8; 16],
         location: "local".into(),
@@ -772,6 +809,7 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         sync_config: true,
         capabilities: negotiated_caps,
         min_protocol_version: opentun_proto::PROTOCOL_VERSION,
+        assigned_port,
     };
     let resp_payload = match opentun_proto::encode(&resp) {
         Ok(p) => p,

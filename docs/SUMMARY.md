@@ -20,6 +20,7 @@
 
 # Reference
 
+- [System requirements](reference/system-requirements.md)
 - [Configuration](reference/configuration.md)
 - [CLI](reference/cli.md)
 - [Control plane API](reference/api-control-plane.md)
@@ -30,8 +31,13 @@
 # Explanation
 
 - [Architecture](explanation/architecture.md)
+  - [Overview & transports](explanation/architecture/01-overview-and-transports.md)
+  - [Control plane & HA](explanation/architecture/02-control-plane-and-ha.md)
+  - [Data plane & L7 ingress](explanation/architecture/03-data-plane-and-ingress.md)
+  - [L3 mesh, split-DNS & quick tunnels](explanation/architecture/04-l3-mesh-and-split-dns.md)
+  - [Multi-PoP mesh & Kubernetes](explanation/architecture/05-multipop-and-k8s.md)
+  - [Security, resilience & observability](explanation/architecture/06-security-resilience-observability.md)
 - [Security model](explanation/security-model.md)
-- [Ecosystem comparison](explanation/architecture/07-ecosystem-comparison.md)
 
 # Contributing
 

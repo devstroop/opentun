@@ -429,6 +429,8 @@ pub struct TenantQuota {
     pub max_connections: Option<usize>,
     #[serde(default, alias = "max_tunnels", alias = "max-tunnels")]
     pub max_tunnels: Option<usize>,
+    #[serde(default, alias = "max_public_ports", alias = "max-public-ports")]
+    pub max_public_ports: Option<usize>,
     #[serde(
         default,
         alias = "requests_per_minute",
@@ -500,8 +502,70 @@ pub type ProxyMode = TlsRoutingMode;
 pub type SniMode = TlsRoutingMode;
 pub type EdgeTlsMode = TlsRoutingMode;
 
+/// DNS-01 specific configuration.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Dns01Config {
+    #[serde(default, alias = "provider", alias = "dns_provider")]
+    pub provider: Option<String>,
+    #[serde(default, alias = "provider_type")]
+    pub provider_type: Option<String>,
+    #[serde(
+        default,
+        alias = "cloudflare_api_token",
+        alias = "cf_api_token",
+        alias = "api_token"
+    )]
+    pub cloudflare_api_token: Option<String>,
+    #[serde(
+        default,
+        alias = "cloudflare_zone_id",
+        alias = "cf_zone_id",
+        alias = "zone_id"
+    )]
+    pub cloudflare_zone_id: Option<String>,
+    #[serde(default, alias = "zone", alias = "dns_zone")]
+    pub zone: Option<String>,
+    #[serde(default, alias = "webhook_url")]
+    pub webhook_url: Option<String>,
+    #[serde(default, alias = "webhook_method")]
+    pub webhook_method: Option<String>,
+    #[serde(default, alias = "hook_command", alias = "exec_hook")]
+    pub hook_command: Option<String>,
+    #[serde(
+        default,
+        alias = "propagation_timeout",
+        alias = "propagation_timeout_secs"
+    )]
+    pub propagation_timeout_secs: Option<u64>,
+    #[serde(default, alias = "poll_interval", alias = "poll_interval_secs")]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default, alias = "ttl", alias = "dns_ttl")]
+    pub dns_ttl: Option<u32>,
+}
+
+impl std::fmt::Debug for Dns01Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dns01Config")
+            .field("provider", &self.provider)
+            .field("provider_type", &self.provider_type)
+            .field(
+                "cloudflare_api_token",
+                &self.cloudflare_api_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("cloudflare_zone_id", &self.cloudflare_zone_id)
+            .field("zone", &self.zone)
+            .field("webhook_url", &self.webhook_url)
+            .field("webhook_method", &self.webhook_method)
+            .field("hook_command", &self.hook_command)
+            .field("propagation_timeout_secs", &self.propagation_timeout_secs)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("dns_ttl", &self.dns_ttl)
+            .finish()
+    }
+}
+
 /// ACME provisioning configuration (optional).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AcmeConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -537,6 +601,90 @@ pub struct AcmeConfig {
     pub accept_tos: bool,
     #[serde(default, alias = "tos_accepted")]
     pub tos_accepted: bool,
+
+    // DNS-01 settings.
+    #[serde(
+        default,
+        alias = "dns_provider",
+        alias = "dns01_provider",
+        alias = "provider"
+    )]
+    pub dns_provider: Option<String>,
+    #[serde(default, alias = "dns_provider_type", alias = "provider_type")]
+    pub dns_provider_type: Option<String>,
+    #[serde(
+        default,
+        alias = "cloudflare_api_token",
+        alias = "cf_api_token",
+        alias = "api_token"
+    )]
+    pub cloudflare_api_token: Option<String>,
+    #[serde(
+        default,
+        alias = "cloudflare_zone_id",
+        alias = "cf_zone_id",
+        alias = "zone_id"
+    )]
+    pub cloudflare_zone_id: Option<String>,
+    #[serde(default, alias = "dns_zone", alias = "zone")]
+    pub dns_zone: Option<String>,
+    #[serde(default, alias = "webhook_url", alias = "dns_webhook_url")]
+    pub webhook_url: Option<String>,
+    #[serde(default, alias = "webhook_method", alias = "dns_webhook_method")]
+    pub webhook_method: Option<String>,
+    #[serde(
+        default,
+        alias = "hook_command",
+        alias = "exec_hook",
+        alias = "dns_hook"
+    )]
+    pub hook_command: Option<String>,
+    #[serde(
+        default,
+        alias = "propagation_timeout",
+        alias = "dns_propagation_timeout"
+    )]
+    pub propagation_timeout_secs: Option<u64>,
+    #[serde(default, alias = "poll_interval", alias = "dns_poll_interval")]
+    pub poll_interval_secs: Option<u64>,
+    #[serde(default, alias = "dns_ttl", alias = "ttl")]
+    pub dns_ttl: Option<u32>,
+    #[serde(default, alias = "dns01")]
+    pub dns01: Option<crate::config::Dns01Config>,
+}
+
+impl std::fmt::Debug for AcmeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcmeConfig")
+            .field("enabled", &self.enabled)
+            .field("email", &self.email)
+            .field("domains", &self.domains)
+            .field("challenge", &self.challenge)
+            .field("directory_url", &self.directory_url)
+            .field("cert_dir", &self.cert_dir)
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("renew_before_days", &self.renew_before_days)
+            .field("account_key_path", &self.account_key_path)
+            .field("accept_tos", &self.accept_tos)
+            .field("tos_accepted", &self.tos_accepted)
+            .field("dns_provider", &self.dns_provider)
+            .field("dns_provider_type", &self.dns_provider_type)
+            .field(
+                "cloudflare_api_token",
+                &self.cloudflare_api_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("cloudflare_zone_id", &self.cloudflare_zone_id)
+            .field("dns_zone", &self.dns_zone)
+            .field("webhook_url", &self.webhook_url)
+            .field("webhook_method", &self.webhook_method)
+            .field("hook_command", &self.hook_command)
+            .field("propagation_timeout_secs", &self.propagation_timeout_secs)
+            .field("poll_interval_secs", &self.poll_interval_secs)
+            .field("dns_ttl", &self.dns_ttl)
+            .field("dns01", &self.dns01)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -669,6 +817,13 @@ pub struct EdgeConfig {
         alias = "dev"
     )]
     pub dev_mode: bool,
+    #[serde(
+        default,
+        alias = "always-use-https",
+        alias = "always_use_https",
+        alias = "alwaysUseHttps"
+    )]
+    pub always_use_https: bool,
     // TLS / CA hardening
     #[serde(
         default,
@@ -722,6 +877,10 @@ pub struct EdgeConfig {
         alias = "minimum_tls_version"
     )]
     pub tls_min_version: Option<String>,
+    #[serde(default, alias = "origin_cert", alias = "origin-cert")]
+    pub origin_cert_path: Option<String>,
+    #[serde(default, alias = "origin_key", alias = "origin-key")]
+    pub origin_key_path: Option<String>,
     // ACME optional provisioning.
     #[serde(default, alias = "acme_config", alias = "acme_settings")]
     pub acme: Option<AcmeConfig>,
@@ -767,6 +926,30 @@ pub struct EdgeConfig {
     pub passthrough_hosts: Vec<String>,
     #[serde(default, alias = "tls_passthrough_hosts")]
     pub tls_passthrough_hosts: Vec<String>,
+
+    // Dynamic public port pool for no-hostname/raw-TCP tunnels.
+    #[serde(
+        default,
+        alias = "public-port-range",
+        alias = "public_port_range",
+        alias = "public_port_pool",
+        alias = "public-port-pool"
+    )]
+    pub public_port_range: Option<String>,
+    #[serde(default, alias = "max_public_ports", alias = "max-public-ports")]
+    pub max_public_ports: Option<usize>,
+    #[serde(
+        default,
+        alias = "max_public_ports_per_tenant",
+        alias = "max-public-ports-per-tenant"
+    )]
+    pub max_public_ports_per_tenant: Option<usize>,
+    #[serde(
+        default,
+        alias = "default_public_port_quota",
+        alias = "default-public-port-quota"
+    )]
+    pub default_public_port_quota: Option<usize>,
 
     // Multi-PoP mesh / anycast gossip.
     #[serde(
@@ -1068,6 +1251,32 @@ impl EdgeConfig {
     /// Alias for [`EdgeConfig::stream_limit`].
     pub fn max_streams_limit(&self) -> usize {
         self.stream_limit()
+    }
+
+    /// Parse the configured dynamic public port range (if any) into inclusive
+    /// (start, end) bounds. Returns `None` when unset/empty.
+    pub fn public_port_range_bounds(&self) -> Option<(u16, u16)> {
+        parse_public_port_range(self.public_port_range.as_deref())
+    }
+
+    /// Alias for [`EdgeConfig::public_port_range_bounds`].
+    pub fn public_port_range(&self) -> Option<(u16, u16)> {
+        self.public_port_range_bounds()
+    }
+
+    /// Alias for [`EdgeConfig::public_port_range_bounds`].
+    pub fn public_port_pool(&self) -> Option<(u16, u16)> {
+        self.public_port_range_bounds()
+    }
+
+    /// Validate the configured dynamic public port range.
+    pub fn validate_public_port_range(&self) -> Result<(), String> {
+        validate_public_port_range(self.public_port_range.as_deref())
+    }
+
+    /// Whether dynamic public port provisioning is enabled.
+    pub fn public_ports_enabled(&self) -> bool {
+        self.public_port_range_bounds().is_some()
     }
 }
 
@@ -1450,5 +1659,113 @@ mod tests_target_acl {
         assert_eq!(shared.load().edge_url, "https://edge2.local");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Parse a `"<start>-<end>"` public port range string.
+#[allow(clippy::items_after_test_module)]
+pub fn parse_public_port_range(s: Option<&str>) -> Option<(u16, u16)> {
+    let s = s?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("enabled")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("default")
+    {
+        return Some((22000, 22999));
+    }
+    let (a, b) = s.split_once('-')?;
+    let start: u16 = a.trim().parse().ok()?;
+    let end: u16 = b.trim().parse().ok()?;
+    if start == 0 || start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Validate a public port range string, returning an error message on failure.
+#[allow(clippy::items_after_test_module)]
+pub fn validate_public_port_range(s: Option<&str>) -> Result<(), String> {
+    let s = match s {
+        None => return Ok(()),
+        Some(s) => s.trim(),
+    };
+    if s.is_empty() {
+        return Ok(());
+    }
+    if s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("enabled")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("default")
+    {
+        return Ok(());
+    }
+    let (a, b) = s
+        .split_once('-')
+        .ok_or_else(|| "expected <start>-<end>".to_string())?;
+    let start: u16 = a
+        .trim()
+        .parse()
+        .map_err(|_| "invalid start port".to_string())?;
+    let end: u16 = b
+        .trim()
+        .parse()
+        .map_err(|_| "invalid end port".to_string())?;
+    if start == 0 {
+        return Err("start port must be > 0".to_string());
+    }
+    if start > end {
+        return Err("start port must be <= end port".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod public_port_and_dns01_config_tests {
+    use super::*;
+
+    #[test]
+    fn edge_config_public_port_helpers_and_dns01_debug() {
+        let dns_cfg = Dns01Config {
+            cloudflare_api_token: Some("secret-token".into()),
+            zone: Some("example.com".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{dns_cfg:?}");
+        assert!(dbg.contains("[redacted]"));
+        assert!(!dbg.contains("secret-token"));
+
+        let empty_edge = EdgeConfig::default();
+        assert_eq!(empty_edge.public_port_range_bounds(), None);
+        assert_eq!(empty_edge.public_port_range(), None);
+        assert_eq!(empty_edge.public_port_pool(), None);
+        assert!(!empty_edge.public_ports_enabled());
+        assert!(empty_edge.validate_public_port_range().is_ok());
+
+        let toml_cfg: EdgeConfig = toml::from_str(
+            r#"
+            public-port-range = "22000-22099"
+            max-public-ports = 50
+            max-public-ports-per-tenant = 5
+            default-public-port-quota = 3
+            "#,
+        )
+        .unwrap();
+        assert_eq!(toml_cfg.public_port_range_bounds(), Some((22000, 22099)));
+        assert_eq!(toml_cfg.public_port_range(), Some((22000, 22099)));
+        assert_eq!(toml_cfg.public_port_pool(), Some((22000, 22099)));
+        assert!(toml_cfg.public_ports_enabled());
+        assert!(toml_cfg.validate_public_port_range().is_ok());
+        assert_eq!(toml_cfg.max_public_ports, Some(50));
+        assert_eq!(toml_cfg.max_public_ports_per_tenant, Some(5));
+        assert_eq!(toml_cfg.default_public_port_quota, Some(3));
+
+        let bad_edge = EdgeConfig {
+            public_port_range: Some("0-10".into()),
+            ..Default::default()
+        };
+        assert!(bad_edge.validate_public_port_range().is_err());
     }
 }

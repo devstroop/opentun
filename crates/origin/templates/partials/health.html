@@ -19,6 +19,16 @@
     <p class="kpi" id="reload-ver">v{{ applied_ver }}</p>
     <p class="sub" id="reload-sub">{% if remotely_managed %}Remotely managed{% else %}Local config{% endif %} &bull; reloads: {{ reload_count }}</p>
   </div>
+  <div class="card">
+    <p class="card-title">Public Endpoint</p>
+    {% if public_endpoint.is_empty() %}
+    <p class="kpi mono" id="public-endpoint" style="font-size:14px;">Hostname-routed</p>
+    <p class="sub">No dynamic public port assigned</p>
+    {% else %}
+    <p class="kpi mono" id="public-endpoint" style="font-size:14px;word-break:break-all;">{{ public_endpoint }}</p>
+    <p class="sub">Dynamic edge public port</p>
+    {% endif %}
+  </div>
 </div>
 <div class="card" style="margin-top:20px;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">

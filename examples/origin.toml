@@ -1,5 +1,5 @@
 # Minimal origin configuration
-edge_url = "127.0.0.1:4433"      # edge address to dial
+edge_url = "127.0.0.1:7844"      # edge address to dial
 account_tag = "dev"               # account tag for registration
 tunnel_secret = "secret"          # shared secret (edge compares hashed)
 ha_connections = 1                # concurrent HA connections

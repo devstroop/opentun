@@ -12,6 +12,6 @@ RUN apt-get update \
     && useradd --system --home /var/lib/opentun --create-home --shell /usr/sbin/nologin opentun
 COPY --from=builder /src/target/release/opentun-control /usr/local/bin/opentun-control
 USER opentun
-EXPOSE 20242/tcp
+EXPOSE 17840/tcp 17841/tcp
 ENTRYPOINT ["/usr/local/bin/opentun-control"]
-CMD ["--admin-listen", "0.0.0.0:20242"]
+CMD ["--admin-listen", "0.0.0.0:17840"]

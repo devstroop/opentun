@@ -41,6 +41,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font
 .badge-err{background:var(--err-bg);color:var(--err-ink)}
 .badge-muted{background:var(--surface-2);color:var(--ink-2)}
 .mono{font-family:var(--mono);font-size:12px}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;width:100%}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th{text-align:left;padding:10px 12px;border-bottom:1px solid var(--border);color:var(--muted);font-size:12px;font-weight:600}
 td{padding:10px 12px;border-bottom:1px solid var(--border);vertical-align:middle}
@@ -107,12 +108,14 @@ input,select,textarea{border:1px solid var(--border);border-radius:6px;padding:7
           <h2 style="margin:0;font-size:15px;">Registered Tunnels</h2>
           <button class="btn" type="button" hx-get="/ui/partials/tunnels" hx-target="#tunnels-body" hx-swap="innerHTML">Refresh</button>
         </div>
+        <div class="table-wrap">
         <table>
-          <thead><tr><th>Tunnel ID</th><th>Tenant</th><th>Connections</th><th>Remote</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Tunnel ID</th><th>Tenant</th><th>Connections</th><th>Remote</th><th>Public Endpoint</th><th>Actions</th></tr></thead>
           <tbody id="tunnels-body" hx-get="/ui/partials/tunnels" hx-trigger="load, every 5s, refreshControl from:body" hx-swap="innerHTML">
-            <tr><td colspan="5" style="color:var(--muted);">Loading tunnels...</td></tr>
+            <tr><td colspan="6" style="color:var(--muted);">Loading tunnels...</td></tr>
           </tbody>
         </table>
+        </div>
       </div>
     </section>
 

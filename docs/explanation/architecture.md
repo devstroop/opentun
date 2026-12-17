@@ -2,7 +2,7 @@
 
 `opentun` is an outbound-only, zero-trust reverse tunnel, L4/L7 proxy, and L3 private routing platform written in Rust. This directory mirrors the multi-page architecture design (`board.jam`) into **text-first Markdown + Mermaid diagrams + exported SVGs** so both human contributors and text-only developer agents can understand, navigate, and extend the codebase.
 
-## Architecture Book (Pages 01–07)
+## Architecture Book (Pages 01–06)
 
 | Page | Document | SVG Diagram | Scope |
 | :--- | :--- | :--- | :--- |
@@ -12,18 +12,17 @@
 | **04** | [L3 Mesh, Split-DNS & Quick Tunnels](./architecture/04-l3-mesh-and-split-dns.md) | [04-l3-private-routing.svg](./architecture/diagrams/04-l3-private-routing.svg) | TUN (`sid=0`), CIDR routing, ICMP, `dns.rs` split-DNS, `quick_tunnel.rs` |
 | **05** | [Multi-PoP Mesh & Kubernetes](./architecture/05-multipop-and-k8s.md) | [05-multipop-k8s.svg](./architecture/diagrams/05-multipop-k8s.svg) | Centralized `opentun-control`, thin VPS PoPs, `mesh.rs`, `opentun-k8s` |
 | **06** | [Security, Resilience & Observability](./architecture/06-security-resilience-observability.md) | [06-security-resilience-ops.svg](./architecture/diagrams/06-security-resilience-ops.svg) | ML-KEM PQ TLS, mTLS, Argon2id, local JWT enforcer, Control Admin API & `AuditLog` |
-| **07** | [Ecosystem Comparison](./architecture/07-ecosystem-comparison.md) | [07-ecosystem-comparison.svg](./architecture/diagrams/07-ecosystem-comparison.svg) | `opentun` (`control` + thin `edge`) vs `cloudflared` vs `Pangolin (fosrl)` |
 
-## Workspace Crate Map (Current & Target Control/Data Split)
+## Workspace Crate Map (Control/Data Split)
 
 ```mermaid
 flowchart LR
-  k8s["opentun-k8s<br/>K8s Ingress Sync Controller"] -->|"current: syncs EdgeState<br/>target: syncs opentun-control"| control["opentun-control (Target Crate)<br/>Admin API, IdP/OIDC, RBAC, ACME, AuditLog"]
-  control -.->|"Target: mTLS ControlSync<br/>(Signed EdgeSnapshot)"| edge
+  k8s["opentun-k8s<br/>K8s Ingress Sync Controller"] -->|"syncs opentun-control"| control["opentun-control<br/>Admin API, IdP/OIDC, RBAC, ACME, AuditLog"]
+  control -->|"mTLS ControlSync<br/>(Signed EdgeSnapshot)"| edge
   edge["opentun-edge (Thin Data Plane)<br/>Eyeball, Router, TCP/SOCKS/Bastion, ArcSwap Policy Cache"] --> core
   origin["opentun-origin<br/>OriginSupervisor, Connection, IngressTable, Proxy, Mgmt"] --> core
   client["opentun-client<br/>TCP/WS/L3 TUN Client"] --> core
-  control -.-> core
+  control --> core
   core["opentun-core<br/>Transport, TLS, Auth, JWT, Audit, Mesh, L3, Metrics"] --> proto["opentun-proto<br/>Envelope, MessageKind, FrameCodec, IP/ICMP"]
 ```
 

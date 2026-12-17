@@ -42,6 +42,10 @@ pub struct ConnectionInfo {
 pub struct TunnelStatus {
     pub tunnel_id: String,
     pub connections: Vec<ConnectionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_endpoint: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -98,6 +102,10 @@ pub trait UnifiedEdgeRegistry: Send + Sync {
     fn drain_tunnel(&self, tunnel_id: &str) -> bool;
     /// Clear draining state for a tunnel in the unified registry.
     fn undrain_tunnel(&self, tunnel_id: &str) -> bool;
+    /// Look up a dynamically assigned public port for `tunnel_id`, if any.
+    fn assigned_port_for_tunnel(&self, _tunnel_id: [u8; 16]) -> Option<u16> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -284,9 +292,17 @@ impl Registry {
         if !g.is_empty() {
             let out = g
                 .iter()
-                .map(|(k, v)| TunnelStatus {
-                    tunnel_id: k.clone(),
-                    connections: v.clone(),
+                .map(|(k, v)| {
+                    let assigned_port = self.edge_registry.as_ref().and_then(|er| {
+                        crate::k8s::parse_tunnel_id(k)
+                            .and_then(|id| er.assigned_port_for_tunnel(id))
+                    });
+                    TunnelStatus {
+                        tunnel_id: k.clone(),
+                        connections: v.clone(),
+                        assigned_port,
+                        public_endpoint: None,
+                    }
                 })
                 .collect();
             drop(g);
@@ -325,9 +341,15 @@ impl Registry {
                     .map(|e| {
                         let bytes = *e.key();
                         let key = hex_encode(&bytes);
+                        let assigned_port = self
+                            .edge_registry
+                            .as_ref()
+                            .and_then(|er| er.assigned_port_for_tunnel(bytes));
                         TunnelStatus {
                             tunnel_id: key.clone(),
                             connections: vec![enrich(bytes, key)],
+                            assigned_port,
+                            public_endpoint: None,
                         }
                     })
                     .collect();
@@ -341,9 +363,15 @@ impl Registry {
                     .map(|e| {
                         let bytes = *e.key();
                         let key = hex_encode(&bytes);
+                        let assigned_port = self
+                            .edge_registry
+                            .as_ref()
+                            .and_then(|er| er.assigned_port_for_tunnel(bytes));
                         TunnelStatus {
                             tunnel_id: key.clone(),
                             connections: vec![enrich(bytes, key)],
+                            assigned_port,
+                            public_endpoint: None,
                         }
                     })
                     .collect();
@@ -667,7 +695,7 @@ impl AdminState {
         resolve_configured_addr(
             self.edge_addr.as_deref(),
             "OPENTUN_EDGE_ADDR",
-            "127.0.0.1:4433",
+            "127.0.0.1:7844",
         )
     }
 
@@ -675,9 +703,19 @@ impl AdminState {
         resolve_configured_addr(
             self.listen_addr.as_deref(),
             "OPENTUN_ADMIN_PUBLIC_ADDR",
-            "127.0.0.1:20242",
+            "127.0.0.1:17840",
         )
     }
+
+    pub fn public_endpoint_for_port(&self, port: u16) -> Option<String> {
+        let host = edge_host_from_addr(&self.resolved_edge_addr());
+        opentun_core::format_host_port(&host, port)
+    }
+}
+
+/// Extract the host (preserving bracketed IPv6 literals) from an edge address string.
+pub fn edge_host_from_addr(edge_addr: &str) -> String {
+    opentun_core::extract_edge_host(edge_addr)
 }
 
 static ADMIN_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1257,6 +1295,22 @@ async fn ui_hostname_mapping_action(
             }
             if ok {
                 es.hostname_to_tunnel.insert(host.clone(), out);
+                // Remove any stale tenant association for this host before reassigning.
+                for entry in es.tenant_hostname_to_tunnel.iter() {
+                    entry.value().remove(&host);
+                }
+                let tenant = es
+                    .connection_tenants
+                    .get(&out)
+                    .map(|v| v.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                es.hostname_tenants.insert(host.clone(), tenant.clone());
+                let tenant_map = es
+                    .tenant_hostname_to_tunnel
+                    .entry(tenant)
+                    .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+                    .clone();
+                tenant_map.insert(host.clone(), out);
                 applied = 1;
             }
         }
@@ -1454,7 +1508,15 @@ async fn list_tunnels(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(state.registry.snapshot()).into_response()
+    let mut tunnels = state.registry.snapshot();
+    for t in &mut tunnels {
+        if t.public_endpoint.is_none() {
+            if let Some(port) = t.assigned_port {
+                t.public_endpoint = state.public_endpoint_for_port(port);
+            }
+        }
+    }
+    Json(tunnels).into_response()
 }
 
 async fn list_connections(
@@ -1564,7 +1626,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
         if let Some(arr) = body.get(key).and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(host) = item.as_str() {
-                    let host = host.trim();
+                    let host = host.trim().to_ascii_lowercase();
                     if !host.is_empty() {
                         removals.push(host.to_string());
                     }
@@ -1574,7 +1636,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                         .or(obj.get("hostname"))
                         .and_then(|v| v.as_str())
                     {
-                        let host = host.trim();
+                        let host = host.trim().to_ascii_lowercase();
                         if !host.is_empty() {
                             removals.push(host.to_string());
                         }
@@ -1622,7 +1684,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
                         .or(obj.get("domain"))
                         .and_then(|v| v.as_str());
                     if let Some(host) = host {
-                        let host = host.trim();
+                        let host = host.trim().to_ascii_lowercase();
                         if !host.is_empty() {
                             let tid_val = obj
                                 .get("tunnel_id")
@@ -1649,7 +1711,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
     ] {
         if let Some(obj) = body.get(key).and_then(|v| v.as_object()) {
             for (host, v) in obj {
-                let host = host.trim();
+                let host = host.trim().to_ascii_lowercase();
                 if !host.is_empty() {
                     if let Some(parsed) = parse_upsert_tid(Some(v)) {
                         upserts.push((host.to_string(), parsed));
@@ -1660,7 +1722,7 @@ pub fn parse_hostname_mapping_updates(body: &serde_json::Value) -> HostnameMappi
     }
 
     if let Some(host) = body.get("host").and_then(|v| v.as_str()) {
-        let host = host.trim();
+        let host = host.trim().to_ascii_lowercase();
         if !host.is_empty() {
             let tid_val = body
                 .get("tunnel_id")
@@ -1727,7 +1789,24 @@ fn apply_hostname_mapping_updates(es: &ControlState, updates: &HostnameMappingUp
         match tid {
             Some(id) => {
                 if norm != "*" && opentun_proto::validation::validate_hostname(&norm).is_ok() {
-                    es.hostname_to_tunnel.insert(norm, *id);
+                    es.hostname_to_tunnel.insert(norm.clone(), *id);
+                    // Remove any stale tenant association for this host before reassigning.
+                    for entry in es.tenant_hostname_to_tunnel.iter() {
+                        entry.value().remove(&norm);
+                    }
+                    // Keep tenant maps synchronized.
+                    let tenant = es
+                        .connection_tenants
+                        .get(id)
+                        .map(|v| v.clone())
+                        .unwrap_or_else(|| "default".to_string());
+                    es.hostname_tenants.insert(norm.clone(), tenant.clone());
+                    let tenant_map = es
+                        .tenant_hostname_to_tunnel
+                        .entry(tenant)
+                        .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
+                        .clone();
+                    tenant_map.insert(norm.clone(), *id);
                     applied += 1;
                 }
             }
@@ -2192,20 +2271,7 @@ mod tests {
             },
         );
 
-        let state = Arc::new(AdminState {
-            admin_token: Some("secret-tok".into()),
-            registry: registry.clone(),
-            metrics_handle: None,
-            loopback: true,
-            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
-                1000,
-                std::time::Duration::from_secs(60),
-            )),
-            audit_log: Arc::new(AuditLog::default()),
-            edge_state: None,
-            edge_addr: None,
-            listen_addr: None,
-        });
+        let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2272,20 +2338,7 @@ mod tests {
     #[tokio::test]
     async fn admin_unauthenticated_endpoints_require_token() {
         let registry = Registry::default();
-        let state = Arc::new(AdminState {
-            admin_token: Some("secret-tok".into()),
-            registry: registry.clone(),
-            metrics_handle: None,
-            loopback: true,
-            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
-                1000,
-                std::time::Duration::from_secs(60),
-            )),
-            audit_log: Arc::new(AuditLog::default()),
-            edge_state: None,
-            edge_addr: None,
-            listen_addr: None,
-        });
+        let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = build_admin_router(state.clone());
@@ -2326,20 +2379,7 @@ mod tests {
     #[tokio::test]
     async fn admin_read_endpoints_ok() {
         let registry = Registry::default();
-        let state = Arc::new(AdminState {
-            admin_token: Some("secret-tok".into()),
-            registry: registry.clone(),
-            metrics_handle: None,
-            loopback: true,
-            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
-                1000,
-                std::time::Duration::from_secs(60),
-            )),
-            audit_log: Arc::new(AuditLog::default()),
-            edge_state: None,
-            edge_addr: None,
-            listen_addr: None,
-        });
+        let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = build_admin_router(state.clone());
@@ -2499,6 +2539,47 @@ mod tests {
                 .unwrap()
                 .remove(&tunnel_id.to_ascii_lowercase())
         }
+        fn assigned_port_for_tunnel(&self, _tunnel_id: [u8; 16]) -> Option<u16> {
+            Some(22007)
+        }
+    }
+
+    fn make_test_state_with_port(registry: &Registry, edge_addr: Option<&str>) -> Arc<AdminState> {
+        let tid_p = [0x55; 16];
+        let tid_p_hex = hex_encode(&tid_p);
+        let mut reg_p = registry.clone();
+        let mock_p = Arc::new(MockUnifiedRegistry {
+            tunnels: std::sync::Mutex::new([tid_p_hex.clone()].into_iter().collect()),
+            drained: std::sync::Mutex::new(HashSet::new()),
+        });
+        reg_p.edge_registry = Some(mock_p);
+        reg_p.register(
+            tid_p,
+            ConnectionInfo {
+                conn_uuid: "c-port".into(),
+                tunnel_id: tid_p_hex,
+                account_tag: "dev".into(),
+                tenant_id: "dev".into(),
+                tenant: "dev".into(),
+                account_id: "dev".into(),
+                account: "dev".into(),
+                remote: "127.0.0.1:9000".into(),
+            },
+        );
+        Arc::new(AdminState {
+            admin_token: Some("secret-tok".into()),
+            registry: reg_p,
+            metrics_handle: None,
+            loopback: true,
+            rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+                1000,
+                std::time::Duration::from_secs(60),
+            )),
+            audit_log: Arc::new(AuditLog::default()),
+            edge_state: None,
+            edge_addr: edge_addr.map(str::to_string),
+            listen_addr: None,
+        })
     }
 
     #[test]
@@ -2507,6 +2588,10 @@ mod tests {
         let tid_hex = hex_encode(&tid);
         let mut reg = Registry::new();
 
+        assert_eq!(
+            edge_host_from_addr("quic://edge.example.com:7844"),
+            "edge.example.com"
+        );
         let conn = ConnectionInfo {
             conn_uuid: "c1".into(),
             tunnel_id: tid_hex.clone(),
@@ -2520,7 +2605,7 @@ mod tests {
         reg.register_connection(tid, conn.clone());
         reg.add_connection(tid, conn.clone());
         reg.add(tid, conn.clone());
-        reg.insert(tid, conn);
+        reg.insert(tid, conn.clone());
         assert_eq!(reg.connection_count(), 4);
         assert_eq!(reg.tenants(), vec!["t-fallback"]);
         assert_eq!(reg.list_tenants().len(), 1);
@@ -2547,7 +2632,11 @@ mod tests {
             tunnels: std::sync::Mutex::new(set),
             drained: std::sync::Mutex::new(HashSet::new()),
         });
+        assert_eq!(mock.assigned_port_for_tunnel(tid), Some(22007));
         reg.edge_registry = Some(mock);
+        reg.register(tid, conn);
+        assert_eq!(reg.snapshot()[0].assigned_port, Some(22007));
+        reg.unregister_connection(tid, "c1");
         assert_eq!(reg.connection_count(), 1);
         assert!(reg.drain_tunnel(&tid_hex));
         assert!(reg.is_tunnel_draining(&tid_hex));
@@ -2850,7 +2939,7 @@ mod tests {
             edge_addr: Some("  ".into()),
             listen_addr: Some("10.0.0.10:20242".into()),
         });
-        assert_eq!(state.resolved_edge_addr(), "127.0.0.1:4433");
+        assert_eq!(state.resolved_edge_addr(), "127.0.0.1:7844");
         assert_eq!(
             advertised_bind_addr("0.0.0.0:20242".parse().unwrap()),
             "127.0.0.1:20242"

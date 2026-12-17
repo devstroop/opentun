@@ -9,12 +9,12 @@ license.workspace = true
 default = ["std", "webpki-roots"]
 std = []
 # Optional ACME provisioning (off by default).
-acme = []
+acme = ["dep:reqwest", "dep:rcgen", "dep:aws-lc-rs"]
 sni-passthrough = []
 passthrough = []
 tls-passthrough = []
 acme-client = ["acme"]
-dev-tls = []
+dev-tls = ["dep:rcgen"]
 # OTLP distributed tracing (optional). Aliases for compatibility.
 otlp = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 otel = ["otlp"]
@@ -39,7 +39,8 @@ tracing-subscriber.workspace = true
 rustls.workspace = true
 tokio-rustls = "0.26"
 rustls-pemfile.workspace = true
-rcgen.workspace = true
+rcgen = { workspace = true, optional = true }
+aws-lc-rs = { version = "1", optional = true }
 toml.workspace = true
 notify.workspace = true
 arc-swap.workspace = true
@@ -52,6 +53,7 @@ metrics-exporter-prometheus.workspace = true
 quinn.workspace = true
 sha2 = "0.11"
 hmac = "0.13"
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls"] }
 argon2 = { version = "0.6", features = ["default"] }
 jsonwebtoken.workspace = true
 webpki-roots = { version = "1", optional = true }
@@ -62,6 +64,9 @@ tracing-opentelemetry = { version = "0.34", optional = true }
 libc = "0.2"
 subtle = "2"
 rand = "0.8"
+
+[dev-dependencies]
+rcgen = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wintun = "0.5"

@@ -24,11 +24,42 @@ pub enum ConnState {
 #[derive(Debug, Clone, Default)]
 pub struct ConnTracker {
     inner: Arc<Mutex<BTreeMap<u8, ConnState>>>,
+    assigned_endpoint: Arc<Mutex<Option<(String, u16)>>>,
+}
+
+/// Extract the host (preserving bracketed IPv6 literals) from an edge address string.
+pub fn extract_edge_host(edge_addr: &str) -> String {
+    opentun_core::extract_edge_host(edge_addr)
 }
 
 impl ConnTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_assigned_endpoint(&self, edge_addr: &str, port: Option<u16>) {
+        let mut g = self
+            .assigned_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = port.map(|p| (opentun_core::extract_edge_host(edge_addr), p));
+    }
+
+    pub fn assigned_port(&self) -> Option<u16> {
+        let g = self
+            .assigned_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|(_, p)| *p)
+    }
+
+    pub fn public_endpoint(&self) -> Option<String> {
+        let g = self
+            .assigned_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.as_ref()
+            .and_then(|(h, p)| opentun_core::format_host_port(h, *p))
     }
 
     pub fn set_state(&self, conn_index: u8, state: ConnState) {

@@ -5,7 +5,6 @@ use opentun_proto::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 
 pub struct EdgeServer {
     pub listen: SocketAddr,
@@ -70,29 +69,12 @@ impl EdgeServer {
     }
 }
 
-fn frame_size_ok(len: usize) -> bool {
-    len <= opentun_proto::MAX_FRAME_SIZE
-}
-
 async fn read_frame(recv: &mut quinn::RecvStream) -> anyhow::Result<Envelope> {
-    let mut buf = vec![0u8; 4];
-    recv.read_exact(&mut buf).await?;
-    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    if !frame_size_ok(len) {
-        anyhow::bail!("frame too large: {len}");
-    }
-    let mut payload = vec![0u8; len];
-    recv.read_exact(&mut payload).await?;
-    let env: Envelope = opentun_proto::decode(&payload)?;
-    Ok(env)
+    crate::wire::read_frame_envelope(recv).await
 }
 
 async fn write_frame(send: &mut quinn::SendStream, env: &Envelope) -> anyhow::Result<()> {
-    let bytes = opentun_proto::encode(env)?;
-    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
-    send.write_all(&bytes).await?;
-    send.flush().await?;
-    Ok(())
+    crate::wire::write_frame_envelope(send, env).await
 }
 
 async fn handle_origin_conn(
@@ -608,24 +590,12 @@ fn is_origin_registration_authorized(
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    match &expected_str {
-        Some(expected) => {
-            opentun_core::auth::verify_secret_auto(&reg.auth.tunnel_secret, expected.as_str())
-                || state.admin_registry.verify_provisioned_token(
-                    reg.tunnel_id,
-                    &reg.auth.account_tag,
-                    &reg.auth.tunnel_secret,
-                )
-        }
-        None => {
-            dev_mode
-                || state.admin_registry.verify_provisioned_token(
-                    reg.tunnel_id,
-                    &reg.auth.account_tag,
-                    &reg.auth.tunnel_secret,
-                )
-        }
-    }
+    crate::runtime::registration::is_origin_authorized(
+        expected_str.as_deref(),
+        dev_mode,
+        &state.admin_registry,
+        reg,
+    )
 }
 
 fn check_server_registration(
@@ -926,17 +896,27 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
 
 #[cfg(test)]
 mod frame_size_tests {
-    use super::frame_size_ok;
-
-    #[test]
-    fn frame_size_ok_accepts_limit() {
-        assert!(frame_size_ok(0));
-        assert!(frame_size_ok(opentun_proto::MAX_FRAME_SIZE));
+    #[tokio::test]
+    async fn frame_size_ok_accepts_limit() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&0u32.to_be_bytes()).await.unwrap();
+        let bytes = crate::wire::read_raw_frame(&mut reader, opentun_proto::MAX_FRAME_SIZE)
+            .await
+            .unwrap();
+        assert!(bytes.is_empty());
     }
 
-    #[test]
-    fn frame_size_ok_rejects_oversized() {
-        assert!(!frame_size_ok(opentun_proto::MAX_FRAME_SIZE + 1));
+    #[tokio::test]
+    async fn frame_size_ok_rejects_oversized() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let too_big = (opentun_proto::MAX_FRAME_SIZE + 1) as u32;
+        writer.write_all(&too_big.to_be_bytes()).await.unwrap();
+        let err = crate::wire::read_raw_frame(&mut reader, opentun_proto::MAX_FRAME_SIZE)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("frame too large"));
     }
 
     #[test]

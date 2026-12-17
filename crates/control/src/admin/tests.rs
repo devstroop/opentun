@@ -1,0 +1,903 @@
+use super::*;
+use std::collections::HashSet;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn send_http(addr: SocketAddr, req: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
+fn audit_log_caps_entries_and_returns_newest_first() {
+    let log = AuditLog::new(2);
+    log.record("a", "act1", "t1", None);
+    log.record("b", "act2", "t2", Some("d2".into()));
+    log.record("c", "act3", "t3", None);
+    let items = log.list(None);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].action, "act3");
+    assert_eq!(items[1].action, "act2");
+}
+
+#[tokio::test]
+async fn mutating_control_api_drain_cordon_and_audit() {
+    let registry = Registry::new();
+    let tid = [0xab; 16];
+    let tid_hex = hex_encode(&tid);
+    registry.register(
+        tid,
+        ConnectionInfo {
+            conn_uuid: "conn-1".into(),
+            tunnel_id: tid_hex.clone(),
+            account_tag: "acct-1".into(),
+            tenant_id: "acct-1".into(),
+            tenant: "acct-1".into(),
+            account_id: "acct-1".into(),
+            account: "acct-1".into(),
+            remote: "127.0.0.1:9000".into(),
+        },
+    );
+
+    let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Unauthorized without token
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /admin/tunnels/{}/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            tid_hex
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 401"), "resp={resp}");
+
+    // Authorized drain
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /admin/tunnels/{}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            tid_hex
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert!(registry.is_tunnel_draining(&tid_hex));
+
+    // Cordon edge
+    let body = r#"{"cordoned":true,"reason":"maintenance"}"#;
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /admin/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert!(registry.is_cordoned());
+
+    // Audit log contains both actions
+    let resp = send_http(
+        addr,
+        "GET /admin/audit?limit=10 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert!(resp.contains("edge.cordon"), "resp={resp}");
+    assert!(resp.contains("tunnel.drain"), "resp={resp}");
+    assert!(resp.contains("token:bearer@"), "resp={resp}");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn admin_unauthenticated_endpoints_require_token() {
+    let registry = Registry::default();
+    let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    for path in [
+        "/admin/tunnels",
+        "/admin/connections",
+        "/admin/registry",
+        "/admin/tenants",
+        "/admin/usage",
+        "/admin/audit",
+        "/admin/cordon",
+    ] {
+        let resp = send_http(
+            addr,
+            &format!(
+                "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                path
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "path={} resp={}",
+            path,
+            resp
+        );
+    }
+    srv.abort();
+}
+
+#[tokio::test]
+async fn admin_read_endpoints_ok() {
+    let registry = Registry::default();
+    let state = make_test_state_with_port(&registry, Some("quic://edge.example.com:7844"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    for path in ["/ping", "/health", "/healthz", "/ready", "/version"] {
+        let resp = send_http(addr, &format!("GET {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n", path)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "path={} resp={}",
+            path,
+            resp
+        );
+    }
+    // authorized admin endpoints
+    for path in [
+        "/admin/tunnels",
+        "/admin/connections",
+        "/admin/registry",
+        "/admin/tenants",
+        "/admin/usage",
+        "/admin/audit?limit=5",
+        "/admin/cordon",
+    ] {
+        let resp = send_http(addr, &format!("GET {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n", path)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "path={} resp={}",
+            path,
+            resp
+        );
+    }
+    // diagnostic bundle
+    let resp = send_http(addr, "GET /diagnostic/bundle HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n").await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    srv.abort();
+}
+
+/// Test that unauthenticated access is allowed ONLY when:
+/// 1. No admin_token is configured (admin_token is None or empty)
+/// 2. The server is bound to loopback (loopback=true)
+///
+/// This is a deliberate development convenience: it allows local admin access
+/// without a token when binding to 127.0.0.1. It MUST NOT be reachable via
+/// a proxied/forwarded request because the loopback check is based on the
+/// server's bind address, not the client's source IP.
+#[tokio::test]
+async fn admin_loopback_no_token_allowed() {
+    let registry = Registry::default();
+    let state = Arc::new(AdminState {
+        admin_token: None,
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: None,
+        edge_addr: None,
+        listen_addr: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let resp = send_http(
+        addr,
+        "GET /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    srv.abort();
+}
+
+/// Verify that non-loopback binding rejects unauthenticated requests even
+/// when no admin_token is configured. This ensures the loopback allowance
+/// cannot be bypassed by binding to 0.0.0.0 or a non-loopback interface.
+#[tokio::test]
+async fn admin_non_loopback_requires_token() {
+    let registry = Registry::default();
+    let state = Arc::new(AdminState {
+        admin_token: None,
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: false, // Non-loopback bind
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: None,
+        edge_addr: None,
+        listen_addr: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let resp = send_http(
+        addr,
+        "GET /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 401") || resp.starts_with("HTTP/1.1 403"),
+        "resp={resp}"
+    );
+    srv.abort();
+}
+
+struct MockUnifiedRegistry {
+    tunnels: std::sync::Mutex<HashSet<String>>,
+    drained: std::sync::Mutex<HashSet<String>>,
+}
+
+impl UnifiedEdgeRegistry for MockUnifiedRegistry {
+    fn lookup_connection(&self, _tunnel_id: [u8; 16]) -> Option<(String, String, String)> {
+        Some(("acct-u".into(), "tenant-u".into(), "10.0.0.5:443".into()))
+    }
+    fn len(&self) -> usize {
+        self.tunnels.lock().unwrap().len()
+    }
+    fn contains_tunnel(&self, tunnel_id_hex: &str) -> bool {
+        self.tunnels
+            .lock()
+            .unwrap()
+            .contains(&tunnel_id_hex.to_ascii_lowercase())
+    }
+    fn drain_tunnel(&self, tunnel_id: &str) -> bool {
+        self.drained
+            .lock()
+            .unwrap()
+            .insert(tunnel_id.to_ascii_lowercase())
+    }
+    fn undrain_tunnel(&self, tunnel_id: &str) -> bool {
+        self.drained
+            .lock()
+            .unwrap()
+            .remove(&tunnel_id.to_ascii_lowercase())
+    }
+    fn assigned_port_for_tunnel(&self, _tunnel_id: [u8; 16]) -> Option<u16> {
+        Some(22007)
+    }
+}
+
+fn make_test_state_with_port(registry: &Registry, edge_addr: Option<&str>) -> Arc<AdminState> {
+    let tid_p = [0x55; 16];
+    let tid_p_hex = hex_encode(&tid_p);
+    let mut reg_p = registry.clone();
+    let mock_p = Arc::new(MockUnifiedRegistry {
+        tunnels: std::sync::Mutex::new([tid_p_hex.clone()].into_iter().collect()),
+        drained: std::sync::Mutex::new(HashSet::new()),
+    });
+    reg_p.edge_registry = Some(mock_p);
+    reg_p.register(
+        tid_p,
+        ConnectionInfo {
+            conn_uuid: "c-port".into(),
+            tunnel_id: tid_p_hex,
+            account_tag: "dev".into(),
+            tenant_id: "dev".into(),
+            tenant: "dev".into(),
+            account_id: "dev".into(),
+            account: "dev".into(),
+            remote: "127.0.0.1:9000".into(),
+        },
+    );
+    Arc::new(AdminState {
+        admin_token: Some("secret-tok".into()),
+        registry: reg_p,
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: None,
+        edge_addr: edge_addr.map(str::to_string),
+        listen_addr: None,
+    })
+}
+
+#[test]
+fn registry_lifecycle_tenants_local_configs_and_unified_fallback() {
+    let tid = [0x12; 16];
+    let tid_hex = hex_encode(&tid);
+    let mut reg = Registry::new();
+
+    assert_eq!(
+        edge_host_from_addr("quic://edge.example.com:7844"),
+        "edge.example.com"
+    );
+    let conn = ConnectionInfo {
+        conn_uuid: "c1".into(),
+        tunnel_id: tid_hex.clone(),
+        account_tag: "acct-tag".into(),
+        tenant_id: String::new(),
+        tenant: "t-fallback".into(),
+        account_id: String::new(),
+        account: String::new(),
+        remote: "127.0.0.1:5000".into(),
+    };
+    reg.register_connection(tid, conn.clone());
+    reg.add_connection(tid, conn.clone());
+    reg.add(tid, conn.clone());
+    reg.insert(tid, conn.clone());
+    assert_eq!(reg.connection_count(), 4);
+    assert_eq!(reg.tenants(), vec!["t-fallback"]);
+    assert_eq!(reg.list_tenants().len(), 1);
+    assert_eq!(reg.usage_by_tenant().len(), 1);
+    assert_eq!(reg.tenant_connection_count("t-fallback"), 4);
+
+    reg.unregister_connection(tid, "c1");
+    assert_eq!(reg.connection_count(), 0);
+    reg.unregister_tunnel(tid);
+
+    let lcfg = opentun_proto::SendLocalConfiguration {
+        config_hash: 1,
+        routes: b"{}".to_vec(),
+    };
+    reg.store_local_configuration(tid, lcfg);
+    assert!(reg.local_configuration(tid).is_some());
+    assert_eq!(reg.local_configurations().len(), 1);
+    reg.remove_local_configuration(tid);
+    assert!(reg.local_configuration(tid).is_none());
+
+    let mut set = HashSet::new();
+    set.insert(tid_hex.clone());
+    let mock = Arc::new(MockUnifiedRegistry {
+        tunnels: std::sync::Mutex::new(set),
+        drained: std::sync::Mutex::new(HashSet::new()),
+    });
+    assert_eq!(mock.assigned_port_for_tunnel(tid), Some(22007));
+    reg.edge_registry = Some(mock);
+    reg.register(tid, conn);
+    assert_eq!(reg.snapshot()[0].assigned_port, Some(22007));
+    reg.unregister_connection(tid, "c1");
+    assert_eq!(reg.connection_count(), 1);
+    assert!(reg.drain_tunnel(&tid_hex));
+    assert!(reg.is_tunnel_draining(&tid_hex));
+    assert_eq!(reg.draining_tunnels(), vec![tid_hex.clone()]);
+    assert!(reg.undrain_tunnel(&tid_hex));
+    assert!(!reg.is_tunnel_draining(&tid_hex));
+    assert!(!reg.drain_tunnel("00000000000000000000000000000000"));
+}
+
+#[tokio::test]
+async fn admin_hostname_mappings_ready_503_local_cfg_and_bundle_aliases() {
+    let registry = Registry::new();
+    let tid = [0xcd; 16];
+    let tid_hex = hex_encode(&tid);
+    registry.store_local_configuration(
+        tid,
+        opentun_proto::SendLocalConfiguration {
+            config_hash: 2,
+            routes: b"{\"ok\":true}".to_vec(),
+        },
+    );
+    let edge_state = Arc::new(ControlState::default());
+    let state = Arc::new(AdminState {
+        admin_token: Some("secret-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: None,
+        listen_addr: None,
+    });
+
+    assert!(diagnostic_bundle_build(&state).get("status").is_some());
+    assert!(generate_diagnostic_bundle(&state).get("status").is_some());
+    assert!(make_diagnostic_bundle(&state).get("status").is_some());
+    assert!(create_diagnostic_bundle(&state).get("status").is_some());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state);
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let resp = send_http(
+        addr,
+        "GET /admin/local-configuration?token=secret-tok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert!(resp.contains(&tid_hex), "resp={resp}");
+
+    let resp = send_http(
+        addr,
+        "POST /admin/tunnels/00000000000000000000000000000000/drain HTTP/1.1\r\nHost: localhost\r\nx-admin-token: secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 404"), "resp={resp}");
+
+    let body = format!(
+        r#"{{"replace":true,"mappings":[{{"host":"  A.Local  ","tunnel_id":"{tid_hex}"}},{{"host":"bad host!","tunnel_id":"{tid_hex}"}}],"hosts":{{"B.LOCAL":"{tid_hex}"}}}}"#
+    );
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert_eq!(
+        edge_state.hostname_to_tunnel.get("a.local").map(|v| *v),
+        Some(tid)
+    );
+    assert_eq!(
+        edge_state.hostname_to_tunnel.get("b.local").map(|v| *v),
+        Some(tid)
+    );
+    assert!(edge_state.hostname_to_tunnel.get("bad host!").is_none());
+
+    let rm_body = r#"{"remove":["  A.LOCAL  "]}"#;
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            rm_body.len(),
+            rm_body
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert!(edge_state.hostname_to_tunnel.get("a.local").is_none());
+
+    // Missing or malformed tunnel_id must not delete an existing mapping, and bare "*" is ignored.
+    let bad_upsert = serde_json::json!({
+        "mappings": [
+            { "host": "b.local" },
+            { "host": "b.local", "tunnel_id": "not-hex" },
+            { "host": "*", "tunnel_id": tid_hex }
+        ]
+    })
+    .to_string();
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad_upsert.len(),
+            bad_upsert
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert!(resp.contains("\"applied\":0"), "resp={resp}");
+    assert_eq!(
+        edge_state.hostname_to_tunnel.get("b.local").map(|v| *v),
+        Some(tid)
+    );
+    assert!(edge_state.hostname_to_tunnel.get("*").is_none());
+
+    registry.set_cordoned(true);
+    let resp = send_http(
+        addr,
+        "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 503"), "resp={resp}");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn serve_admin_with_shutdown_starts_and_exits_cleanly() {
+    let token = tokio_util::sync::CancellationToken::new();
+    let cfg = AdminConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        admin_token: Some("tok".into()),
+        edge_addr: None,
+        admin_public_addr: None,
+    };
+    let t2 = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        t2.cancel();
+    });
+    let res = serve_admin_with_shutdown(cfg, Registry::new(), token).await;
+    assert!(res.is_ok());
+}
+
+#[tokio::test]
+async fn create_tunnel_handler_handles_empty_body_and_persists_to_registry() {
+    let registry = Registry::default();
+    let edge_state = Arc::new(ControlState::default());
+    let state = Arc::new(AdminState {
+        admin_token: Some("secret-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: Some("edge.example.com:4433".into()),
+        listen_addr: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Empty body should fall back to defaults and register in Registry
+    let resp = send_http(
+        addr,
+        "POST /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+    assert!(resp.contains("ot_orig_"), "resp={resp}");
+    assert!(resp.contains("--edge edge.example.com:4433"), "resp={resp}");
+    assert!(resp.contains("--tunnel-id "), "resp={resp}");
+    let provisioned = registry.provisioned_tunnels();
+    assert_eq!(provisioned.len(), 1);
+    assert_eq!(provisioned[0].name, "origin-tunnel");
+    assert_eq!(provisioned[0].tenant, "dev");
+    assert!(!provisioned[0].token_sha256.is_empty());
+    assert_eq!(edge_state.connection_tenants.len(), 1);
+    assert!(resp.contains(&format!("--tunnel-id {}", provisioned[0].tunnel_id)));
+    let tid_bytes: [u8; 16] = (0..16)
+        .map(|i| u8::from_str_radix(&provisioned[0].tunnel_id[i * 2..i * 2 + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let token_start = resp.find("ot_orig_").unwrap();
+    let token_end = resp[token_start..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|rel| token_start + rel)
+        .unwrap_or(resp.len());
+    let raw_token = &resp[token_start..token_end];
+    assert!(registry.has_provisioned_tunnel(tid_bytes));
+    assert!(!registry.has_provisioned_tunnel([0xabu8; 16]));
+    assert!(!registry.verify_provisioned_token([0xabu8; 16], "dev", raw_token.as_bytes()));
+    assert!(registry.verify_provisioned_token(tid_bytes, "dev", raw_token.as_bytes()));
+    assert!(!registry.verify_provisioned_token(tid_bytes, "", raw_token.as_bytes()));
+    assert!(!registry.verify_provisioned_token(tid_bytes, "other-tenant", raw_token.as_bytes()));
+    assert!(!registry.verify_provisioned_token(tid_bytes, "dev", b"wrong-secret"));
+    registry.replace_provisioned_tunnels(vec![
+        ProvisionedTunnel {
+            tunnel_id: format!("  {}  ", provisioned[0].tunnel_id.to_ascii_uppercase()),
+            name: "replaced".into(),
+            tenant: "dev".into(),
+            token_sha256: provisioned[0].token_sha256.clone(),
+            created_at_epoch_secs: 10,
+        },
+        ProvisionedTunnel {
+            tunnel_id: "ffffffffffffffffffffffffffffffff".into(),
+            name: "bad-hex".into(),
+            tenant: "dev".into(),
+            token_sha256: "not-valid-hex".into(),
+            created_at_epoch_secs: 11,
+        },
+    ]);
+    assert!(registry.verify_provisioned_token(tid_bytes, "dev", raw_token.as_bytes()));
+    assert!(!registry.verify_provisioned_token([0xffu8; 16], "dev", b"anything"));
+    assert!(crate::ui::render_tunnels_rows(&state).contains(&provisioned[0].tunnel_id));
+
+    // Draining a provisioned-but-pending tunnel via UI action succeeds and records audit
+    let drain_resp = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/tunnels/{}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            provisioned[0].tunnel_id
+        ),
+    )
+    .await;
+    assert!(
+        drain_resp.starts_with("HTTP/1.1 200"),
+        "drain_resp={drain_resp}"
+    );
+    assert!(registry.is_tunnel_draining(&provisioned[0].tunnel_id));
+    assert!(state
+        .audit_log
+        .list(Some(10))
+        .iter()
+        .any(|e| e.action == "tunnel.drain" && e.target == provisioned[0].tunnel_id));
+    assert!(crate::ui::render_tunnels_rows(&state).contains("Draining"));
+
+    // Invalid non-empty JSON returns 400
+    let bad = "{not-json";
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            bad.len(),
+            bad
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "resp={resp}");
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
+    let registry = Registry::default();
+    let edge_state = Arc::new(ControlState::default());
+    let state = Arc::new(AdminState {
+        admin_token: Some("secret-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: Some("  ".into()),
+        listen_addr: Some("10.0.0.10:20242".into()),
+    });
+    assert_eq!(state.resolved_edge_addr(), "127.0.0.1:7844");
+    assert_eq!(
+        advertised_bind_addr("0.0.0.0:20242".parse().unwrap()),
+        "127.0.0.1:20242"
+    );
+    assert_eq!(
+        advertised_bind_addr("[::]:8443".parse().unwrap()),
+        "[::1]:8443"
+    );
+    assert_eq!(
+        advertised_bind_addr("10.0.1.5:20242".parse().unwrap()),
+        "10.0.1.5:20242"
+    );
+    assert_eq!(
+        resolve_advertised_admin_addr(
+            Some("control.acme.internal:8443"),
+            "0.0.0.0:20242".parse().unwrap(),
+        ),
+        "control.acme.internal:8443"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state.clone());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // UI shell routes render configured listen_addr and ignore spoofed Host headers
+    for path in ["/", "/ui"] {
+        let resp = send_http(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
+        assert!(resp.contains("Opentun Control"));
+        assert!(resp.contains("10.0.0.10:20242"), "{resp}");
+        assert!(!resp.contains("evil.example"), "{resp}");
+    }
+
+    // UI partials require auth and succeed with bearer token
+    for path in [
+        "/ui/partials/overview",
+        "/ui/partials/tunnels",
+        "/ui/partials/tenants",
+        "/ui/partials/audit",
+        "/ui/partials/diagnostics",
+    ] {
+        let unauth = send_http(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(unauth.starts_with("HTTP/1.1 401"), "{path}: {unauth}");
+
+        let auth = send_http(
+            addr,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(auth.starts_with("HTTP/1.1 200"), "{path}: {auth}");
+    }
+
+    // UI cordon action (unauth -> 401, cordon -> 200, uncordon -> 200)
+    let unauth_cordon = send_http(
+        addr,
+        "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\nConnection: close\r\n\r\ncordoned=true",
+    )
+    .await;
+    assert!(unauth_cordon.starts_with("HTTP/1.1 401"), "{unauth_cordon}");
+
+    let cordon_body = "cordoned=true&reason=maintenance";
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cordon_body}",
+            cordon_body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(registry.is_cordoned());
+
+    let uncordon_body = "cordoned=false";
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{uncordon_body}",
+            uncordon_body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(!registry.is_cordoned());
+
+    // UI create tunnel action (unauth -> 401, auth -> 200)
+    let unauth_tun = send_http(
+        addr,
+        "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\nConnection: close\r\n\r\nname=web",
+    )
+    .await;
+    assert!(unauth_tun.starts_with("HTTP/1.1 401"), "{unauth_tun}");
+
+    let tun_body = "name=web&tenant=acme";
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tun_body}",
+            tun_body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains("ot_orig_"), "{resp}");
+    let tid_hex = registry.provisioned_tunnels()[0].tunnel_id.clone();
+
+    // UI drain action (unauth -> 401, missing -> 404, valid -> 200)
+    let unauth_drain = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(unauth_drain.starts_with("HTTP/1.1 401"), "{unauth_drain}");
+
+    let missing_drain = send_http(
+        addr,
+        "POST /ui/actions/tunnels/00000000000000000000000000000000/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(missing_drain.starts_with("HTTP/1.1 404"), "{missing_drain}");
+
+    let valid_drain = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(valid_drain.starts_with("HTTP/1.1 200"), "{valid_drain}");
+    assert!(valid_drain.contains("Draining tunnel"), "{valid_drain}");
+    assert!(registry.is_tunnel_draining(&tid_hex));
+    assert!(state
+        .audit_log
+        .list(Some(10))
+        .iter()
+        .any(|e| e.action == "tunnel.drain" && e.target == tid_hex));
+
+    // UI hostname mapping action (unauth -> 401, valid -> 200 + applied=1, invalid hex -> 200 + applied=0)
+    let map_body = format!("host=app.acme.internal&tunnel_id={tid_hex}");
+    let unauth_map = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+            map_body.len()
+        ),
+    )
+    .await;
+    assert!(unauth_map.starts_with("HTTP/1.1 401"), "{unauth_map}");
+
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+            map_body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains("1 applied"), "{resp}");
+    assert!(edge_state
+        .hostname_to_tunnel
+        .contains_key("app.acme.internal"));
+
+    let bad_map = "host=bad.acme.internal&tunnel_id=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_map}",
+            bad_map.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains("0 applied"), "{resp}");
+
+    srv.abort();
+}

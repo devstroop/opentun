@@ -5,7 +5,6 @@ pub mod registry;
 pub mod routes;
 #[cfg(test)]
 mod tests;
-pub mod ui_actions;
 
 pub use crate::policy;
 pub use crate::policy::*;
@@ -14,7 +13,6 @@ pub use diagnostics::*;
 pub use opentun_core::encoding::hex_encode;
 pub use registry::*;
 pub use routes::*;
-use ui_actions::*;
 
 use axum::extract::Query;
 use axum::http::{HeaderMap, StatusCode};
@@ -133,21 +131,6 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
     Router::new()
         .route("/", get(ui_handler))
         .route("/ui", get(ui_handler))
-        .route("/ui/partials/overview", get(ui_overview_partial))
-        .route("/ui/partials/tunnels", get(ui_tunnels_partial))
-        .route("/ui/partials/tenants", get(ui_tenants_partial))
-        .route("/ui/partials/audit", get(ui_audit_partial))
-        .route("/ui/partials/diagnostics", get(ui_diagnostics_partial))
-        .route("/ui/actions/cordon", post(ui_cordon_action))
-        .route("/ui/actions/tunnels", post(ui_create_tunnel_action))
-        .route(
-            "/ui/actions/tunnels/{id}/drain",
-            post(ui_drain_tunnel_action),
-        )
-        .route(
-            "/ui/actions/hostname-mappings",
-            post(ui_hostname_mapping_action),
-        )
         .route("/ping", get(ping))
         .route("/health", get(health))
         .route("/healthz", get(health))

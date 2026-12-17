@@ -5,6 +5,8 @@ import {
   type AuditRow,
   type ConnectionRow,
   type ControlSnapshot,
+  type CreatedTunnelResult,
+  type HostnameMappingRow,
   type TenantRow,
   type TunnelRow,
 } from "./types";
@@ -28,6 +30,7 @@ export function useControlData() {
     healthy: true,
     tunnels: [],
     connections: [],
+    mappings: [],
     tenants: [],
     audit: [],
     cordon: { cordoned: false },
@@ -46,15 +49,23 @@ export function useControlData() {
       }
       setAuthRequired(false);
 
-      const [connsRes, tenantsRes, auditRes, cordonRes, versionRes, healthRes] =
-        await Promise.allSettled([
-          fetchJson<unknown>("/admin/connections", {}, opts),
-          fetchJson<unknown>("/admin/tenants", {}, opts),
-          fetchJson<unknown>("/admin/audit", {}, opts),
-          fetchJson<unknown>("/admin/cordon", {}, opts),
-          fetchJson<unknown>("/version", {}, opts),
-          fetchJson<unknown>("/healthz", {}, opts),
-        ]);
+      const [
+        connsRes,
+        mappingsRes,
+        tenantsRes,
+        auditRes,
+        cordonRes,
+        versionRes,
+        healthRes,
+      ] = await Promise.allSettled([
+        fetchJson<unknown>("/admin/connections", {}, opts),
+        fetchJson<unknown>("/admin/hostname-mappings", {}, opts),
+        fetchJson<unknown>("/admin/tenants", {}, opts),
+        fetchJson<unknown>("/admin/audit", {}, opts),
+        fetchJson<unknown>("/admin/cordon", {}, opts),
+        fetchJson<unknown>("/version", {}, opts),
+        fetchJson<unknown>("/healthz", {}, opts),
+      ]);
 
       if (reqSeq !== requestSeqRef.current || signedOutRef.current) {
         return;
@@ -81,6 +92,10 @@ export function useControlData() {
         connections:
           connsRes.status === "fulfilled"
             ? asArray<ConnectionRow>(connsRes.value, ["connections", "items", "data"])
+            : [],
+        mappings:
+          mappingsRes.status === "fulfilled"
+            ? asArray<HostnameMappingRow>(mappingsRes.value, ["mappings", "items", "data"])
             : [],
         tenants:
           tenantsRes.status === "fulfilled"
@@ -123,6 +138,16 @@ export function useControlData() {
       void loadData(token);
     }
   }, [loadData, token, signedOut, authNonce]);
+
+  useEffect(() => {
+    if (signedOut || authRequired) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void loadData(token);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [loadData, token, signedOut, authRequired]);
 
   const signIn = (rawToken: string) => {
     const cleaned = rawToken.trim();
@@ -180,6 +205,103 @@ export function useControlData() {
     }
   };
 
+  const createTunnel = async (
+    name: string,
+    tenant: string,
+  ): Promise<CreatedTunnelResult | null> => {
+    setBusyId("create-tunnel");
+    setError(null);
+    try {
+      const res = await fetchJson<CreatedTunnelResult>(
+        "/admin/tunnels",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: name.trim() || undefined,
+            tenant: tenant.trim() || undefined,
+          }),
+        },
+        token ? { token } : {},
+      );
+      await loadData(token);
+      return res;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create tunnel");
+      return null;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const upsertMapping = async (host: string, tunnelId: string): Promise<boolean> => {
+    setBusyId(`map:${host}`);
+    setError(null);
+    try {
+      await fetchJson(
+        "/admin/hostname-mappings",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            mappings: [{ host: host.trim(), tunnel_id: tunnelId.trim() }],
+          }),
+        },
+        token ? { token } : {},
+      );
+      await loadData(token);
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save mapping");
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const removeMapping = async (host: string) => {
+    setBusyId(`unmap:${host}`);
+    setError(null);
+    try {
+      await fetchJson(
+        "/admin/hostname-mappings",
+        {
+          method: "POST",
+          body: JSON.stringify({ remove: [host] }),
+        },
+        token ? { token } : {},
+      );
+      await loadData(token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove mapping");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const downloadDiagnostics = async () => {
+    setBusyId("diagnostics");
+    setError(null);
+    try {
+      const bundle = await fetchJson<unknown>(
+        "/diagnostics/bundle",
+        {},
+        token ? { token } : {},
+      );
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "opentun-control-diagnostics.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to download diagnostics");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return {
     token,
     authRequired,
@@ -190,7 +312,11 @@ export function useControlData() {
     refresh: () => void loadData(token),
     signIn,
     signOut,
+    createTunnel,
     drainTunnel,
     toggleCordon,
+    upsertMapping,
+    removeMapping,
+    downloadDiagnostics,
   };
 }

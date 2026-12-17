@@ -1,5 +1,8 @@
 use super::diagnostics::build_diagnostic_bundle;
-use super::routes::{admin_auth_identity, admin_authorized, admin_rate_key, AuthQuery, ClientAddr};
+use super::routes::{
+    admin_auth_identity, admin_authorized, admin_rate_key, upsert_host_mapping, AuthQuery,
+    ClientAddr,
+};
 use super::AdminState;
 use axum::extract::{Form, Path, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -284,11 +287,7 @@ pub(super) async fn ui_hostname_mapping_action(
     let tid_str = form.tunnel_id.trim();
     let mut applied = 0usize;
     if let Some(es) = &state.edge_state {
-        if !host.is_empty()
-            && host != "*"
-            && opentun_proto::validation::validate_hostname(&host).is_ok()
-            && tid_str.len() == 32
-        {
+        if tid_str.len() == 32 {
             let mut out = [0u8; 16];
             let mut ok = true;
             for i in 0..16 {
@@ -299,24 +298,7 @@ pub(super) async fn ui_hostname_mapping_action(
                     break;
                 }
             }
-            if ok {
-                es.hostname_to_tunnel.insert(host.clone(), out);
-                // Remove any stale tenant association for this host before reassigning.
-                for entry in es.tenant_hostname_to_tunnel.iter() {
-                    entry.value().remove(&host);
-                }
-                let tenant = es
-                    .connection_tenants
-                    .get(&out)
-                    .map(|v| v.clone())
-                    .unwrap_or_else(|| "default".to_string());
-                es.hostname_tenants.insert(host.clone(), tenant.clone());
-                let tenant_map = es
-                    .tenant_hostname_to_tunnel
-                    .entry(tenant)
-                    .or_insert_with(|| std::sync::Arc::new(dashmap::DashMap::new()))
-                    .clone();
-                tenant_map.insert(host.clone(), out);
+            if ok && upsert_host_mapping(es, &host, out) {
                 applied = 1;
             }
         }

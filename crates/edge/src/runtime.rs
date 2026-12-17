@@ -205,6 +205,14 @@ fn build_acme_dns_provider_from_config(
         .hook_command
         .clone()
         .or_else(|| acme_cfg.dns01.as_ref().and_then(|d| d.hook_command.clone()));
+    // Top-level `acme.dns_ttl` takes precedence over `acme.dns01.dns_ttl`; both require > 0.
+    let dns_ttl = acme_cfg.dns_ttl.filter(|&t| t > 0).or_else(|| {
+        acme_cfg
+            .dns01
+            .as_ref()
+            .and_then(|d| d.dns_ttl)
+            .filter(|&t| t > 0)
+    });
 
     if !provider_type.is_empty() {
         return match provider_type.to_ascii_lowercase().as_str() {
@@ -219,6 +227,9 @@ fn build_acme_dns_provider_from_config(
                     if let Some(z) = zone {
                         p = p.with_zone_id(z);
                     }
+                    if let Some(ttl) = dns_ttl {
+                        p = p.with_ttl(ttl);
+                    }
                     std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
                 })
             }
@@ -230,6 +241,9 @@ fn build_acme_dns_provider_from_config(
                     let mut p = opentun_core::acme::WebhookDnsProvider::new(u);
                     if let Some(m) = webhook_method {
                         p = p.with_method(m);
+                    }
+                    if let Some(ttl) = dns_ttl {
+                        p = p.with_ttl(ttl);
                     }
                     std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>
                 })
@@ -262,11 +276,17 @@ fn build_acme_dns_provider_from_config(
         if let Some(z) = zone {
             p = p.with_zone_id(z);
         }
+        if let Some(ttl) = dns_ttl {
+            p = p.with_ttl(ttl);
+        }
         Some(std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>)
     } else if let Some(u) = webhook_url {
         let mut p = opentun_core::acme::WebhookDnsProvider::new(u);
         if let Some(m) = webhook_method {
             p = p.with_method(m);
+        }
+        if let Some(ttl) = dns_ttl {
+            p = p.with_ttl(ttl);
         }
         Some(std::sync::Arc::new(p) as std::sync::Arc<dyn opentun_core::acme::DnsProvider>)
     } else {

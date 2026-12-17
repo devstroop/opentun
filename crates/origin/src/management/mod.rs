@@ -161,7 +161,6 @@ async fn serve_management_inner(
     let mut router = Router::new()
         .route("/", get(ui_handler))
         .route("/ui", get(ui_handler))
-        .route("/ui/partials/health", get(ui_health_partial_handler))
         .route("/ping", get(ping).head(ping_head))
         .route("/health", get(origin_health))
         .route("/healthz", get(origin_health))
@@ -231,17 +230,6 @@ async fn ui_handler(
 ) -> Response {
     let is_auth = authorized(&state, &headers, &q.access_token, &q.token);
     crate::ui::origin_ui_response(is_auth)
-}
-
-async fn ui_health_partial_handler(
-    Extension(state): Extension<Arc<ManagementState>>,
-    headers: HeaderMap,
-    Query(q): Query<HostDetailsQuery>,
-) -> Response {
-    if !authorized(&state, &headers, &q.access_token, &q.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    crate::ui::origin_health_partial_response(&state)
 }
 
 async fn origin_health(
@@ -430,6 +418,20 @@ impl LogFilters {
         }
         true
     }
+
+    pub(super) fn apply_json(&mut self, text: &str) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+            if let Some(l) = v.get("level").and_then(|x| x.as_str()) {
+                self.level = (!l.trim().is_empty()).then(|| l.trim().to_string());
+            }
+            if let Some(tg) = v.get("target").and_then(|x| x.as_str()) {
+                self.target = (!tg.trim().is_empty()).then(|| tg.trim().to_string());
+            }
+            if let Some(q) = v.get("search").and_then(|x| x.as_str()) {
+                self.search = (!q.trim().is_empty()).then(|| q.trim().to_string());
+            }
+        }
+    }
 }
 
 fn level_at_least(event: &str, threshold: &str) -> bool {
@@ -506,12 +508,7 @@ async fn handle_logs_socket(mut socket: WebSocket, initial: LogFilters) {
                 match msg {
                     Some(Ok(Message::Text(t))) => {
                         // allow filter updates via JSON
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                            let mut f = filters.lock().await;
-                            if let Some(l) = v.get("level").and_then(|x| x.as_str()) { f.level = Some(l.to_string()); }
-                            if let Some(tg) = v.get("target").and_then(|x| x.as_str()) { f.target = Some(tg.to_string()); }
-                            if let Some(q) = v.get("search").and_then(|x| x.as_str()) { f.search = Some(q.to_string()); }
-                        }
+                        filters.lock().await.apply_json(&t);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,

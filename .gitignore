@@ -33,3 +33,7 @@ docker/*.toml
 
 # mdBook output
 book/
+
+# UI frontend dependencies & build outputs
+ui/**/node_modules/
+ui/**/dist/

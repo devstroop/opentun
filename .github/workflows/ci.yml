@@ -28,10 +28,15 @@ jobs:
 
   clippy:
     name: clippy
+    needs: ui
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/apps
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -40,10 +45,15 @@ jobs:
 
   test:
     name: test
+    needs: ui
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/apps
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
@@ -54,6 +64,7 @@ jobs:
 
   feature-matrix:
     name: feature matrix (${{ matrix.name }})
+    needs: ui
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -66,6 +77,10 @@ jobs:
             args: "--all-features"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/apps
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
@@ -77,10 +92,15 @@ jobs:
 
   coverage:
     name: coverage
+    needs: ui
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/apps
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
@@ -102,10 +122,15 @@ jobs:
 
   fuzz-smoke:
     name: fuzz smoke
+    needs: ui
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/apps
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - name: install cargo-fuzz
@@ -170,3 +195,32 @@ jobs:
           args: --no-progress --exclude-loopback ./docs ./README.md ./examples
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  ui:
+    name: ui (typecheck & build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: |
+            ui/apps/control/dist/index.html
+            ui/apps/origin/dist/index.html
+            ui/apps/client/dist/index.html
+          retention-days: 1

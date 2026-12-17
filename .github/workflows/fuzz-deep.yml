@@ -9,8 +9,38 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ui:
+    name: ui (build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: |
+            ui/apps/control/dist/index.html
+            ui/apps/origin/dist/index.html
+            ui/apps/client/dist/index.html
+          retention-days: 1
+
   fuzz:
     name: fuzz (${{ matrix.target }})
+    needs: ui
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
@@ -29,6 +59,10 @@ jobs:
           - socks5_request_parse
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/apps
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - name: install cargo-fuzz

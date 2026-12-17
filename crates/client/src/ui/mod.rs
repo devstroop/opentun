@@ -60,143 +60,11 @@ pub async fn serve_client_ui(
                     let mut extra_headers: Vec<(&'static str, String)> = Vec::new();
 
                     let (status, ctype, resp_body) = match (method, path) {
-                        ("GET", "/" | "/ui") => {
-                            let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            (
-                                "200 OK",
-                                "text/html; charset=utf-8",
-                                render_client_ui_html_with_state(&st),
-                            )
-                        }
-                        ("GET", "/ui/partials/services") => {
-                            let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            (
-                                "200 OK",
-                                "text/html; charset=utf-8",
-                                render_services_rows_html(&st),
-                            )
-                        }
-                        ("GET", "/ui/partials/private-network") => {
-                            let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            (
-                                "200 OK",
-                                "text/html; charset=utf-8",
-                                render_private_network_html(&st.private_network),
-                            )
-                        }
-                        ("GET", "/ui/partials/profiles") => {
-                            let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            (
-                                "200 OK",
-                                "text/html; charset=utf-8",
-                                render_profiles_rows_html(&st),
-                            )
-                        }
-                        ("POST", "/ui/actions/services") => {
-                            let req_parsed = serde_json::from_str::<ConnectServiceReq>(body).ok().or_else(|| {
-                                let form = parse_form_urlencoded(body);
-                                let target = form.get("target")?.trim().to_string();
-                                if target.is_empty() {
-                                    return None;
-                                }
-                                let name = form
-                                    .get("name")
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| "Private Service".to_string());
-                                let local_listen = form
-                                    .get("local_listen")
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| "127.0.0.1:18080".to_string());
-                                let protocol = match form.get("protocol").map(|s| s.as_str()) {
-                                    Some("udp") => ServiceProtocol::Udp,
-                                    _ => ServiceProtocol::Tcp,
-                                };
-                                Some(ConnectServiceReq {
-                                    name,
-                                    target,
-                                    local_listen,
-                                    protocol,
-                                })
-                            });
-                            if let Some(r) = req_parsed {
-                                let conn = {
-                                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.connect_service(r.name, r.target, r.local_listen, r.protocol)
-                                };
-                                if conn.acl_allowed {
-                                    let _ = activate_service_listener(&state, &conn.id).await;
-                                }
-                                let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                (
-                                    "200 OK",
-                                    "text/html; charset=utf-8",
-                                    render_services_rows_html(&st),
-                                )
-                            } else {
-                                (
-                                    "400 Bad Request",
-                                    "text/html; charset=utf-8",
-                                    r#"<tr><td colspan="5" style="color:var(--err);">Target is required.</td></tr>"#
-                                        .into(),
-                                )
-                            }
-                        }
-                        ("POST", "/ui/actions/private-network") => {
-                            let enabled = serde_json::from_str::<TogglePrivateNetworkReq>(body)
-                                .ok()
-                                .map(|r| r.enabled)
-                                .or_else(|| {
-                                    parse_form_urlencoded(body).get("enabled").and_then(|v| {
-                                        match v.trim() {
-                                            "true" | "1" => Some(true),
-                                            "false" | "0" => Some(false),
-                                            _ => None,
-                                        }
-                                    })
-                                });
-                            if let Some(en) = enabled {
-                                let res = apply_private_network(&state, en).await;
-                                let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let status = if res.is_ok() {
-                                    "200 OK"
-                                } else {
-                                    "503 Service Unavailable"
-                                };
-                                (
-                                    status,
-                                    "text/html; charset=utf-8",
-                                    render_private_network_html(&st.private_network),
-                                )
-                            } else {
-                                (
-                                    "400 Bad Request",
-                                    "text/html; charset=utf-8",
-                                    r#"<div style="color:var(--err);">Invalid toggle payload.</div>"#.into(),
-                                )
-                            }
-                        }
-                        ("POST", "/ui/actions/sso/login") => {
-                            let res = state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .start_sso_login();
-                            if let Some((_st, auth_url)) = res {
-                                extra_headers.push(("HX-Redirect", auth_url));
-                                (
-                                    "200 OK",
-                                    "text/html; charset=utf-8",
-                                    r#"<span>Redirecting to SSO...</span>"#.into(),
-                                )
-                            } else {
-                                (
-                                    "501 Not Implemented",
-                                    "text/html; charset=utf-8",
-                                    r#"<span style="color:var(--warn-ink);">SSO login URL is not configured (set OPENTUN_SSO_URL) or use Dismiss.</span>"#.into(),
-                                )
-                            }
-                        }
+                        ("GET", "/" | "/ui") => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            render_client_ui_html(),
+                        ),
                         ("GET", "/ui/auth/callback") => {
                             let params = parse_form_urlencoded(query);
                             let oauth_err = params.get("error").map(String::as_str).unwrap_or("");
@@ -224,10 +92,6 @@ pub async fn serve_client_ui(
                                     ),
                                 }
                             }
-                        }
-                        ("POST", "/ui/actions/onboarding/dismiss") => {
-                            state.lock().unwrap_or_else(|e| e.into_inner()).dismiss_onboarding();
-                            ("200 OK", "text/html; charset=utf-8", String::new())
                         }
                         ("GET", "/api/state") => {
                             let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -305,6 +169,23 @@ pub async fn serve_client_ui(
                         ("POST", "/api/onboarding/dismiss") => {
                             state.lock().unwrap_or_else(|e| e.into_inner()).dismiss_onboarding();
                             ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                        }
+                        ("POST", p) if p.starts_with("/api/services/") && p.ends_with("/disconnect") => {
+                            let id = p
+                                .strip_prefix("/api/services/")
+                                .and_then(|s| s.strip_suffix("/disconnect"))
+                                .unwrap_or("");
+                            if id.is_empty() || id.contains('/') {
+                                ("404 Not Found", "application/json", r#"{"error":"not found"}"#.into())
+                            } else if state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .disconnect_service(id)
+                            {
+                                ("200 OK", "application/json", r#"{"ok":true}"#.into())
+                            } else {
+                                ("404 Not Found", "application/json", r#"{"error":"service not found"}"#.into())
+                            }
                         }
                         _ => ("404 Not Found", "text/plain; charset=utf-8", "Not Found".into()),
                     };

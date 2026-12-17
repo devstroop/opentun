@@ -368,8 +368,12 @@ impl ClientUiState {
     ) -> ServiceConnection {
         let target_str = target.into();
         let acl_allowed = opentun_core::target_allowed(&target_str, &self.allowed_targets);
+        let id = (1..)
+            .map(|n| format!("svc-{n}"))
+            .find(|cand| !self.service_connections.iter().any(|s| s.id == *cand))
+            .expect("unbounded range yields unused service id");
         let conn = ServiceConnection {
-            id: format!("svc-{}", self.service_connections.len() + 1),
+            id,
             name: name.into(),
             target: target_str,
             local_listen: local_listen.into(),
@@ -379,6 +383,15 @@ impl ClientUiState {
         };
         self.service_connections.push(conn.clone());
         conn
+    }
+
+    pub fn disconnect_service(&mut self, id: &str) -> bool {
+        if let Some(handle) = self.runtime.service_tasks.remove(id) {
+            handle.abort();
+        }
+        let before = self.service_connections.len();
+        self.service_connections.retain(|s| s.id != id);
+        self.service_connections.len() != before
     }
 
     /// Synchronizes private-network status flags when toggling state synchronously.

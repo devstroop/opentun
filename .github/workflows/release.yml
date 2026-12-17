@@ -17,8 +17,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ui:
+    name: Build UI bundles
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-dist
+          path: |
+            ui/apps/control/dist/index.html
+            ui/apps/origin/dist/index.html
+            ui/apps/client/dist/index.html
+          retention-days: 1
+
   build:
     name: Build (${{ matrix.target }})
+    needs: ui
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -44,6 +74,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-dist
+          path: ui/apps
 
       - uses: dtolnay/rust-toolchain@stable
         with:

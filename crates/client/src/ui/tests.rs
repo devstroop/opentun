@@ -9,13 +9,8 @@ static SSO_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[test]
 fn client_ui_enforces_zero_trust_terminology_and_fail_closed_acl() {
     let html = render_client_ui_html();
-    assert!(html.contains("htmx.org@4.0.2"));
-    assert!(html.contains("hx-post=\"/ui/actions/services\""));
-    assert!(html.contains("Service Access"));
-    assert!(html.contains("Service Connections"));
-    assert!(html.contains("+ Connect Service"));
-    assert!(html.contains("Connect to Private Service"));
-    assert!(html.contains("Private Network"));
+    assert!(html.contains("<div id=\"root\"></div>"));
+    assert!(html.contains("OpenTun Client"));
     assert!(!html.contains("Port Forward"));
 
     let mut state = ClientUiState {
@@ -40,9 +35,8 @@ fn client_ui_enforces_zero_trust_terminology_and_fail_closed_acl() {
     assert!(!denied.acl_allowed);
     assert!(!denied.connected);
 
-    let rows = render_services_rows_html(&state);
-    assert!(rows.contains("Allowed (No Session)"));
-    assert!(rows.contains("Denied (ACL)"));
+    assert!(state.disconnect_service(&allowed.id));
+    assert!(!state.disconnect_service("svc-missing"));
 
     state.set_private_network_enabled(true);
     assert!(!state.private_network.enabled);
@@ -51,14 +45,13 @@ fn client_ui_enforces_zero_trust_terminology_and_fail_closed_acl() {
     assert_eq!(state.private_network.interface_name, "tun-opentun");
     assert_eq!(state.private_network.assigned_cidr, "10.0.0.2/24");
     assert_eq!(state.private_network.mtu, 1500);
-    assert!(render_private_network_html(&state.private_network).contains("Unavailable"));
     state.set_private_network_enabled(false);
-    assert!(render_private_network_html(&state.private_network).contains("Disabled"));
+    assert!(state.private_network.last_error.is_none());
 
     state.dismiss_onboarding();
     assert!(!state.first_run_onboarding_pending);
 
-    // Empty services, UDP, WebSocketFallback, inactive profile, percent decoding
+    // UDP, WebSocketFallback, profiles, percent decoding
     let mut ws_state = ClientUiState {
         transport: TransportMode::WebSocketFallback,
         profiles: vec![
@@ -79,18 +72,14 @@ fn client_ui_enforces_zero_trust_terminology_and_fail_closed_acl() {
         ],
         ..Default::default()
     };
-    assert!(render_client_ui_html_with_state(&ws_state).contains("WebSocket Fallback"));
-    assert!(render_services_rows_html(&ws_state).contains("No active Service Connections."));
-    ws_state.connect_service(
+    let udp = ws_state.connect_service(
         "DNS",
         "dns.internal:53",
         "127.0.0.1:5353",
         ServiceProtocol::Udp,
     );
-    assert!(render_services_rows_html(&ws_state).contains("UDP"));
-    let profiles_html = render_profiles_rows_html(&ws_state);
-    assert!(profiles_html.contains("Active"));
-    assert!(profiles_html.contains("Saved"));
+    assert_eq!(udp.protocol, ServiceProtocol::Udp);
+    assert_eq!(ws_state.profiles.len(), 2);
     assert_eq!(percent_decode("a+b%20c%ZZ"), "a b c%ZZ");
 }
 
@@ -127,11 +116,8 @@ async fn client_ui_http_server_routes_and_error_responses() {
 
     // GET routes
     for (path, expected) in [
-        ("/", "Opentun Client"),
-        ("/ui?tab=services", "Opentun Client"),
-        ("/ui/partials/services", "No active Service Connections."),
-        ("/ui/partials/private-network", "Split-Tunnel VPN"),
-        ("/ui/partials/profiles", "Default Organization"),
+        ("/", "OpenTun Client"),
+        ("/ui?tab=services", "<div id=\"root\"></div>"),
         ("/api/state", "\"edge_addr\""),
     ] {
         let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -140,71 +126,57 @@ async fn client_ui_http_server_routes_and_error_responses() {
         assert!(resp.contains(expected), "{path}: {resp}");
     }
 
-    // Form POST /ui/actions/services (valid & invalid)
-    let form = "name=Form+UDP&target=db.internal%3A5432&local_listen=127.0.0.1%3A9999&protocol=udp";
+    // JSON POST /api/services & /api/services/{id}/disconnect
+    let svc_body = r#"{"name":"JSON UDP","target":"db.internal:5432","local_listen":"127.0.0.1:9999","protocol":"udp"}"#;
     let resp = send_raw(
         addr,
         format!(
-            "POST /ui/actions/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
-            form.len()
+            "POST /api/services HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{svc_body}",
+            svc_body.len()
         )
         .as_bytes(),
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
-    assert!(resp.contains("Form UDP"));
-    assert!(resp.contains("UDP"));
+    assert!(resp.contains("JSON UDP"), "resp={resp}");
 
-    let bad_form = "name=MissingTarget&target=";
     let resp = send_raw(
         addr,
-        format!(
-            "POST /ui/actions/services HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_form}",
-            bad_form.len()
-        )
-        .as_bytes(),
+        b"POST /api/services/svc-1/disconnect HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
 
-    // Private network & onboarding actions (UI + JSON API)
     let resp = send_raw(
         addr,
-        b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\nConnection: close\r\n\r\nenabled=1",
+        b"POST /api/services/svc-missing/disconnect HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
-    // Succeeds with 200 Connected only when privileged TUN creation succeeds; otherwise fails closed with 503 Unavailable.
+    assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "resp={resp}");
+
+    let resp = send_raw(
+        addr,
+        b"POST /api/services//disconnect HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "resp={resp}");
+
+    let resp = send_raw(
+        addr,
+        b"POST /api/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"enabled\":true}",
+    )
+    .await;
     assert!(
-        (resp.starts_with("HTTP/1.1 200 OK") && resp.contains("Connected"))
-            || (resp.starts_with("HTTP/1.1 503 Service Unavailable")
-                && resp.contains("Unavailable")),
+        resp.starts_with("HTTP/1.1 200 OK") || resp.starts_with("HTTP/1.1 503 Service Unavailable"),
         "resp={resp}"
     );
 
     let resp = send_raw(
         addr,
-        b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nfoo",
+        b"POST /api/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
-
-    let resp = send_raw(
-        addr,
-        b"POST /ui/actions/private-network HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\nConnection: close\r\n\r\nenabled=treu",
-    )
-    .await;
-    assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "resp={resp}");
-
-    let resp = send_raw(
-        addr,
-        b"POST /ui/actions/sso/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(
-        resp.starts_with("HTTP/1.1 501 Not Implemented"),
-        "resp={resp}"
-    );
-    assert!(resp.contains("OPENTUN_SSO_URL"));
 
     let resp = send_raw(
         addr,
@@ -225,7 +197,7 @@ async fn client_ui_http_server_routes_and_error_responses() {
 
     let resp = send_raw(
         addr,
-        b"POST /ui/actions/onboarding/dismiss HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        b"POST /api/onboarding/dismiss HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
@@ -405,12 +377,12 @@ async fn client_ui_sso_pkce_flow_updates_user_acl_and_profile() {
 
     let ui_login = send_raw(
         addr,
-        b"POST /ui/actions/sso/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        b"POST /api/sso/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(ui_login.starts_with("HTTP/1.1 200 OK"), "resp={ui_login}");
     assert!(ui_login.contains(&format!(
-        "HX-Redirect: http://{idp_addr}/oauth2/authorize?response_type=code&state="
+        "\"auth_url\":\"http://{idp_addr}/oauth2/authorize?response_type=code&state="
     )));
     assert!(ui_login.contains("&code_challenge_method=S256"));
 
@@ -561,7 +533,8 @@ async fn client_ui_sso_pkce_flow_updates_user_acl_and_profile() {
         b"GET /ui HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(ui_html.contains("alice@acme.com"));
+    assert!(ui_html.starts_with("HTTP/1.1 200 OK"));
+    assert!(ui_html.contains("<div id=\"root\"></div>"));
 
     shutdown.cancel();
     let _ = srv.await;
@@ -683,8 +656,8 @@ async fn client_ui_http_server_serves_html_and_state() {
     let _ = stream.read_to_end(&mut buf).await.unwrap();
     let resp = String::from_utf8_lossy(&buf);
     assert!(resp.starts_with("HTTP/1.1 200 OK"));
-    assert!(resp.contains("Opentun Client"));
-    assert!(resp.contains("htmx.org@4.0.2"));
+    assert!(resp.contains("OpenTun Client"));
+    assert!(resp.contains("<div id=\"root\"></div>"));
 
     shutdown.cancel();
     let _ = srv.await;

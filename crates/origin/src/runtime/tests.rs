@@ -822,22 +822,7 @@ mod edge_server_name_tests {
             let rhead: opentun_proto::HttpResponseHead =
                 opentun_proto::decode(&rhead_env.payload).unwrap();
             assert_eq!(rhead.status, 200);
-            let mut body_out = Vec::new();
-            loop {
-                hr.read_exact(&mut lb).await.unwrap();
-                let mut fpl = vec![0u8; u32::from_be_bytes(lb) as usize];
-                hr.read_exact(&mut fpl).await.unwrap();
-                let fenv: opentun_proto::Envelope = opentun_proto::decode(&fpl).unwrap();
-                match fenv.kind {
-                    opentun_proto::MessageKind::BodyChunk => {
-                        let chunk: opentun_proto::BodyChunk =
-                            opentun_proto::decode(&fenv.payload).unwrap();
-                        body_out.extend_from_slice(&chunk.bytes);
-                    }
-                    opentun_proto::MessageKind::BodyEnd => break,
-                    other => panic!("unexpected frame kind: {other:?}"),
-                }
-            }
+            let body_out = hr.read_to_end(1024).await.unwrap();
             assert_eq!(&body_out, b"hello\r\n");
 
             // 2) Open a raw TCP stream fallback (non-envelope bytes "RAW ping\n").

@@ -339,3 +339,85 @@ pub(super) fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Option<i64> {
     let dt = date.with_hms(hour, min, sec).ok()?.assume_utc();
     Some(dt.unix_timestamp())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_pem_block_handles_all_padding_remainders() {
+        // rem == 0 (3 bytes)
+        let p0 = encode_pem_block("TEST", b"abc");
+        assert_eq!(p0, "-----BEGIN TEST-----\nYWJj\n-----END TEST-----\n");
+        // rem == 1 (4 bytes)
+        let p1 = encode_pem_block("TEST", b"abcd");
+        assert_eq!(p1, "-----BEGIN TEST-----\nYWJjZA==\n-----END TEST-----\n");
+        // rem == 2 (5 bytes)
+        let p2 = encode_pem_block("TEST", b"abcde");
+        assert_eq!(p2, "-----BEGIN TEST-----\nYWJjZGU=\n-----END TEST-----\n");
+    }
+
+    #[test]
+    fn parse_asn1_time_handles_utc_and_generalized() {
+        // 2025-01-02T03:04:05Z
+        assert_eq!(parse_asn1_time(0x17, b"250102030405Z"), Some(1_735_787_045));
+        // 1999-12-31T23:59:59Z (yy >= 50 -> 19xx)
+        assert_eq!(parse_asn1_time(0x17, b"991231235959Z"), Some(946_684_799));
+        // GeneralizedTime: 2055-06-07T08:09:10Z
+        assert_eq!(
+            parse_asn1_time(0x18, b"20550607080910Z"),
+            Some(2_695_968_550)
+        );
+        // Invalid tag / truncated bytes
+        assert_eq!(parse_asn1_time(0x16, b"250102030405Z"), None);
+        assert_eq!(parse_asn1_time(0x17, b"2501"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_creates_and_tightens_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "opentun-private-key-test-{}.pem",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // New file should be created with 0o600.
+        write_private_file(&path, b"first").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        // Existing world-readable file must be tightened to 0o600 before writing.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, b"second").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn write_private_file_creates_and_overwrites() {
+        let path = std::env::temp_dir().join(format!(
+            "opentun-private-key-test-{}.pem",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        write_private_file(&path, b"first").expect("write initial private file");
+        assert_eq!(std::fs::read(&path).expect("read initial file"), b"first");
+
+        write_private_file(&path, b"second").expect("overwrite private file");
+        assert_eq!(
+            std::fs::read(&path).expect("read overwritten file"),
+            b"second"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}

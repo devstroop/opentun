@@ -130,9 +130,17 @@ impl ResolvesClientCert for ClientCertResolver {
     fn resolve(
         &self,
         _root_hint_subjects: &[&[u8]],
-        _sigschemes: &[rustls::SignatureScheme],
+        sigschemes: &[rustls::SignatureScheme],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+        let cert = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        if !sigschemes.is_empty() && cert.key.choose_scheme(sigschemes).is_none() {
+            return None;
+        }
+        Some(cert)
     }
 
     fn has_certs(&self) -> bool {

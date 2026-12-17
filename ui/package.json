@@ -1,0 +1,22 @@
+{
+  "name": "opentun-ui",
+  "private": true,
+  "packageManager": "pnpm@10.24.0",
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "dev:control": "pnpm --filter @opentun/control-ui dev",
+    "dev:origin": "pnpm --filter @opentun/origin-ui dev",
+    "dev:client": "pnpm --filter @opentun/client-ui dev"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

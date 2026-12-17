@@ -130,13 +130,15 @@ pub trait DnsProvider: Send + Sync {
         self.delete_txt_record(domain, name, value).await
     }
 
-    // Propagation check (default success).
+    // Propagation check (default: assume the record needs time to propagate).
     async fn check_propagation(
         &self,
         _domain: &str,
         _name: &str,
         _value: &str,
     ) -> Result<bool, DnsError> {
+        // Avoid telling ACME to validate before DNS has had a chance to propagate.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         Ok(true)
     }
     async fn verify_txt(&self, domain: &str, name: &str, value: &str) -> Result<bool, DnsError> {

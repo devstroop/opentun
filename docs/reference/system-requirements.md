@@ -30,9 +30,9 @@ Release artifacts are built for:
 
 ## Firewall & network rules
 
-- **`opentun-edge`**: Allow inbound TCP and UDP on the tunnel/eyeball listener (`4433`, or `80`/`443` in production); keep the admin/metrics port (`20242`) bound to loopback or restricted to internal monitoring networks.
-- **`opentun-control`**: Restrict the Admin/Control API and `ControlSync` port (`20242`) to trusted operators, `opentun-edge` PoPs, and `opentun-k8s`.
-- **`opentun-origin` & `opentun-client`**: Require **zero inbound ports**; allow outbound UDP/TCP (`4433` / `443`) to `opentun-edge`.
+- **`opentun-edge`**: Allow inbound TCP and UDP on the tunnel/eyeball listener (`7844`, or `80`/`443` in production); keep the admin/metrics port (`17842`) bound to loopback or restricted to internal monitoring networks.
+- **`opentun-control`**: Restrict the Admin/Control API (`17840`) and `ControlSync` port (`17841`) to trusted operators, `opentun-edge` PoPs, and `opentun-k8s`.
+- **`opentun-origin` & `opentun-client`**: Require **zero inbound ports**; allow outbound UDP/TCP (`7844` / `443`) to `opentun-edge`.
 
 ## Baseline host sizing
 
@@ -40,8 +40,8 @@ Exact capacity depends on concurrent connections, TLS termination, and throughpu
 
 | Role | Minimum (dev / small PoP) | Recommended (production) | Network / Ports |
 | :--- | :--- | :--- | :--- |
-| `opentun-control` | 1 vCPU, 512 MiB RAM | 2+ vCPU, 1–2 GiB RAM | Admin/Control API (`20242`), outbound/internal mTLS `ControlSync`. |
-| `opentun-edge` | 1 vCPU, 512 MiB RAM | 2–4+ vCPU, 1–4 GiB RAM | Public/tunnel listener (`4433` or `443`), admin/health (`20242`). |
+| `opentun-control` | 1 vCPU, 512 MiB RAM | 2+ vCPU, 1–2 GiB RAM | Admin/Control API (`17840`), outbound/internal mTLS `ControlSync` (`17841`). |
+| `opentun-edge` | 1 vCPU, 512 MiB RAM | 2–4+ vCPU, 1–4 GiB RAM | Public/tunnel listener (`7844` or `443`), admin/health (`17842`). |
 | `opentun-origin` | 1 vCPU, 256 MiB RAM | 1–2+ vCPU, 512 MiB–2 GiB RAM | **Zero inbound ports** (outbound to edge); local management (`20241`). |
 | `opentun-client` | 1 vCPU, 128 MiB RAM | 1+ vCPU, 256 MiB RAM | **Zero inbound ports** (outbound to edge). |
 | `opentun-k8s` | 0.25 vCPU, 128 MiB RAM | 0.5 vCPU, 256 MiB RAM | Read access to Kubernetes `Ingress` API + HTTP access to `opentun-control`. |

@@ -19,6 +19,7 @@ pub struct AcmeProvisioner {
     tls_alpn01: Arc<Mutex<HashMap<String, TlsAlpn01Challenge>>>,
     dns01: Arc<Mutex<HashMap<String, Dns01Challenge>>>,
     dns_provider: Arc<Mutex<Option<Arc<dyn DnsProvider>>>>,
+    account_thumbprint: Mutex<Option<String>>,
 }
 
 impl AcmeProvisioner {
@@ -31,6 +32,7 @@ impl AcmeProvisioner {
             tls_alpn01: Arc::new(Mutex::new(HashMap::new())),
             dns01: Arc::new(Mutex::new(HashMap::new())),
             dns_provider: Arc::new(Mutex::new(provider)),
+            account_thumbprint: Mutex::new(None),
         }
     }
 
@@ -95,25 +97,58 @@ impl AcmeProvisioner {
         self.config.enabled
     }
 
+    fn account_thumbprint(&self) -> anyhow::Result<String> {
+        let mut guard = self
+            .account_thumbprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tp) = guard.as_ref() {
+            return Ok(tp.clone());
+        }
+        let key = load_or_create_acme_account_key(self.config.account_key_path.as_deref())?;
+        let tp = acme_jwk_thumbprint(&key)?;
+        *guard = Some(tp.clone());
+        Ok(tp)
+    }
+
+    fn key_authorization_for_token(&self, token: &str) -> anyhow::Result<String> {
+        let tp = self.account_thumbprint()?;
+        if tp.is_empty() {
+            anyhow::bail!("ACME JWK thumbprint is empty");
+        }
+        Ok(format!("{token}.{tp}"))
+    }
+
     /// Generate a random token for an HTTP-01 challenge.
     pub fn http01_token(&self, domain: &str) -> String {
         let t = format!("opentun-{}-{}", domain.replace('.', "-"), rand_token());
         t
     }
 
-    /// Register an HTTP-01 challenge and return its key authorization.
-    pub fn add_http01_challenge(&self, domain: &str, token: &str) -> Http01Challenge {
-        let key_authorization = format!("{}.{}", token, "thumbprint");
+    /// Register an HTTP-01 challenge and return its key authorization, failing
+    /// closed if the ACME account JWK thumbprint cannot be derived.
+    pub fn try_add_http01_challenge(
+        &self,
+        domain: &str,
+        token: &str,
+    ) -> anyhow::Result<Http01Challenge> {
+        let key_authorization = self.key_authorization_for_token(token)?;
         let ch = Http01Challenge {
             token: token.to_string(),
-            key_authorization: key_authorization.clone(),
+            key_authorization,
             domain: domain.to_string(),
         };
         self.http01
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(token.to_string(), ch.clone());
-        ch
+        Ok(ch)
+    }
+
+    /// Register an HTTP-01 challenge and return its key authorization.
+    pub fn add_http01_challenge(&self, domain: &str, token: &str) -> Http01Challenge {
+        self.try_add_http01_challenge(domain, token)
+            .expect("ACME account key must be valid to compute key authorization")
     }
 
     /// Remove a completed/failed HTTP-01 challenge.
@@ -193,11 +228,20 @@ impl AcmeProvisioner {
         dns01_txt_value(key_authorization)
     }
 
+    /// Register a DNS-01 challenge and return its TXT challenge metadata,
+    /// failing closed if the ACME account JWK thumbprint cannot be derived.
+    pub fn try_add_dns01_challenge(
+        &self,
+        domain: &str,
+        token: &str,
+    ) -> anyhow::Result<Dns01Challenge> {
+        let key_auth = self.key_authorization_for_token(token)?;
+        Ok(self.add_dns01_challenge_with_key_authorization(domain, &key_auth))
+    }
+
     pub fn add_dns01_challenge(&self, domain: &str, token: &str) -> Dns01Challenge {
-        self.add_dns01_challenge_with_key_authorization(
-            domain,
-            &format!("{}.{}", token, "thumbprint"),
-        )
+        self.try_add_dns01_challenge(domain, token)
+            .expect("ACME account key must be valid to compute key authorization")
     }
 
     pub fn add_dns01_challenge_with_key_authorization(

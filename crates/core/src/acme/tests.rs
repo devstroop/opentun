@@ -31,6 +31,8 @@ fn http01_challenge_flow() {
     let p = AcmeProvisioner::new(AcmeConfig::new(), resolver);
     let ch = p.add_http01_challenge("example.com", "tok123");
     assert_eq!(ch.domain, "example.com");
+    assert!(ch.key_authorization.starts_with("tok123."));
+    assert!(!ch.key_authorization.ends_with(".thumbprint"));
     let ka = ch.key_authorization.clone();
     assert_eq!(p.http01_key_authorization("tok123"), Some(ka.clone()));
     assert_eq!(p.http01_response("tok123"), Some(ka.clone()));
@@ -41,6 +43,17 @@ fn http01_challenge_flow() {
     assert!(p.handle_http01_path("/other").is_none());
     p.remove_http01_challenge("tok123");
     assert!(p.http01_key_authorization("tok123").is_none());
+
+    let mut bad_cfg = AcmeConfig::new();
+    bad_cfg.account_key_path =
+        Some(std::env::temp_dir().join("opentun-missing-dir-for-acme-test/key.pem"));
+    // Non-existent path creates a new key only if parent dir is writable; pass a directory path to force read error.
+    bad_cfg.account_key_path = Some(std::env::temp_dir());
+    let bad_p = AcmeProvisioner::new(bad_cfg, resolver);
+    assert!(bad_p
+        .try_add_http01_challenge("example.com", "tok")
+        .is_err());
+    assert!(bad_p.try_add_dns01_challenge("example.com", "tok").is_err());
 }
 
 #[test]

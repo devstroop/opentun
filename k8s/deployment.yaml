@@ -296,6 +296,10 @@ metadata:
 spec:
   selector:
     app: opentun-edge
+  # Dynamic public ports (--public-port-range) are allocated at runtime and are
+  # not enumerated here. Kubernetes cannot express a port range in a Service, so
+  # when enabling dynamic ports expose the configured range on this Service (or
+  # run edge pods with hostNetwork and address clients at the node address).
   ports:
     - name: http
       port: 80

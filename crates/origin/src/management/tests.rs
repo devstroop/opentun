@@ -286,13 +286,13 @@ fn authorized_checks_tokens_and_headers() {
 }
 
 #[tokio::test]
-async fn ui_handlers_enforce_auth_and_render_health_partial() {
+async fn ui_handler_serves_react_shell_and_json_endpoints_enforce_auth() {
     let mut st = (*make_state()).clone();
     st.admin_token = Some("secret-tok".into());
     st.loopback = false;
     let state = Arc::new(st);
 
-    // Unauthenticated shell renders without package version, partial returns 401
+    // Shell is intentionally reachable without a token so operators can authenticate in the UI.
     let shell_unauth = ui_handler(
         Extension(state.clone()),
         HeaderMap::new(),
@@ -303,39 +303,50 @@ async fn ui_handlers_enforce_auth_and_render_health_partial() {
     let shell_unauth_body = axum::body::to_bytes(shell_unauth.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert!(String::from_utf8_lossy(&shell_unauth_body).contains("auth-required"));
+    assert!(String::from_utf8_lossy(&shell_unauth_body).contains("<div id=\"root\"></div>"));
 
-    let partial_unauth = ui_health_partial_handler(
+    // Management data endpoints reject unauthenticated requests with 401.
+    let ingress_unauth = ingress_handler(
         Extension(state.clone()),
         HeaderMap::new(),
         Query(HostDetailsQuery::default()),
     )
     .await;
-    assert_eq!(partial_unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(ingress_unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // Authenticated shell renders version, partial returns 200 HTML
     let mut hdrs = HeaderMap::new();
     hdrs.insert("authorization", "Bearer secret-tok".parse().unwrap());
-
-    let shell_auth = ui_handler(
+    let ingress_auth = ingress_handler(
         Extension(state.clone()),
         hdrs.clone(),
         Query(HostDetailsQuery::default()),
     )
     .await;
-    assert_eq!(shell_auth.status(), StatusCode::OK);
-    let shell_auth_body = axum::body::to_bytes(shell_auth.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert!(String::from_utf8_lossy(&shell_auth_body).contains(env!("CARGO_PKG_VERSION")));
+    assert_eq!(ingress_auth.status(), StatusCode::OK);
 
-    let partial_auth =
-        ui_health_partial_handler(Extension(state), hdrs, Query(HostDetailsQuery::default())).await;
-    assert_eq!(partial_auth.status(), StatusCode::OK);
-    let partial_body = axum::body::to_bytes(partial_auth.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert!(String::from_utf8_lossy(&partial_body).contains("Published Ingress Routes"));
+    // Poisoned reload_status falls back cleanly without panicking.
+    let rs = Arc::new(std::sync::Mutex::new(crate::ReloadStatus {
+        applied_version: 42,
+        remotely_managed: true,
+        reload_count: 7,
+        ..Default::default()
+    }));
+    let rs_clone = rs.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = rs_clone.lock().unwrap();
+        panic!("simulated poison");
+    })
+    .join();
+    assert!(rs.is_poisoned());
+    let mut poisoned_st = (*state).clone();
+    poisoned_st.reload_status = Some(rs);
+    let reload_resp = reload_handler(
+        Extension(Arc::new(poisoned_st)),
+        hdrs,
+        Query(HostDetailsQuery::default()),
+    )
+    .await;
+    assert_eq!(reload_resp.status(), StatusCode::OK);
 }
 
 #[test]

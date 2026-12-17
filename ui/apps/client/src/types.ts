@@ -1,45 +1,49 @@
 export type ClientSection = "services" | "network" | "profiles";
 
-export interface ServiceMount {
-  id?: string;
-  name?: string;
-  service?: string;
-  local_listen?: string;
-  target?: string;
-  protocol?: string;
-  sessions?: number;
-  state?: string;
-}
-
-export interface RouteRule {
-  cidr?: string;
-  mode?: string;
-  description?: string;
-}
-
-export interface ClientSnapshot {
+export interface ServiceConnectionRow {
+  id: string;
+  name: string;
+  target: string;
+  local_listen: string;
+  protocol: "tcp" | "udp" | string;
+  acl_allowed: boolean;
   connected: boolean;
-  edge: string;
-  transport: string;
-  l3Enabled: boolean;
-  l3Iface: string;
-  l3Ip: string;
-  services: ServiceMount[];
-  routes: RouteRule[];
-  profile: string;
 }
 
-export function asArray<T>(payload: unknown, keys: string[]): T[] {
-  if (Array.isArray(payload)) {
-    return payload as T[];
-  }
-  if (payload && typeof payload === "object") {
-    const rec = payload as Record<string, unknown>;
-    for (const key of keys) {
-      if (Array.isArray(rec[key])) {
-        return rec[key] as T[];
-      }
-    }
-  }
-  return [];
+export interface PrivateNetworkStatus {
+  enabled: boolean;
+  active: boolean;
+  last_error?: string | null;
+  interface_name: string;
+  assigned_cidr: string;
+  mtu: number;
+  split_tunnel_routes: string[];
+}
+
+export interface ClientProfileRow {
+  id: string;
+  name: string;
+  edge_addr: string;
+  sso_provider: string;
+  active: boolean;
+}
+
+export interface ClientApiState {
+  version: string;
+  first_run_onboarding_pending: boolean;
+  authenticated_user: string | null;
+  sso_login_url: string | null;
+  edge_addr: string;
+  transport: string;
+  allowed_targets: string[];
+  service_connections: ServiceConnectionRow[];
+  private_network: PrivateNetworkStatus;
+  profiles: ClientProfileRow[];
+}
+
+export interface ConnectServiceInput {
+  name: string;
+  target: string;
+  local_listen: string;
+  protocol: "tcp" | "udp";
 }

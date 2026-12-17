@@ -92,6 +92,19 @@ fn preview_ack_and_app_launcher_filter_authorized_apps() {
     assert_eq!(resp.status(), hyper::StatusCode::OK);
     let anon_resp = handle_app_launcher(&state, None);
     assert_eq!(anon_resp.status(), hyper::StatusCode::OK);
+
+    // Poisoning rbac_rules must fail closed rather than allowing access.
+    let state_clone = std::sync::Arc::new(state);
+    let poison_target = state_clone.clone();
+    let _ = std::thread::spawn(move || {
+        let _guard = poison_target.rbac_rules.lock().unwrap();
+        panic!("intentional poison test");
+    })
+    .join();
+    assert_eq!(
+        read_rbac_rules(&state_clone).unwrap_err(),
+        "rbac rules lock poisoned"
+    );
 }
 
 #[test]

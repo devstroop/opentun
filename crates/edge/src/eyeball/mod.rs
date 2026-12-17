@@ -424,15 +424,22 @@ pub(super) async fn handle_request_inner(
         }
     }
 
-    // RBAC rules from EdgeState (per-hostname/resource).
+    // RBAC rules from EdgeState (per-hostname/resource); fail closed if poisoned.
     {
-        let mut rules = Vec::new();
-        if let Ok(g) = state.rbac_rules.lock() {
-            rules.extend(g.clone());
-        }
-        if let Ok(g) = state.resource_policies.lock() {
-            rules.extend(g.clone());
-        }
+        let rules = match read_rbac_rules(&state) {
+            Ok(rules) => rules,
+            Err(reason) => {
+                state
+                    .audit_log
+                    .record("rbac", "deny", &host, Some(reason.into()));
+                return Ok(error_response_for_req(
+                    &state,
+                    &req_headers,
+                    StatusCode::FORBIDDEN,
+                    &host,
+                ));
+            }
+        };
         for r in rules {
             if r.matches(&host, req.uri().path()) {
                 let d = r.evaluate(jwt_claims.as_ref());
@@ -1130,6 +1137,21 @@ fn has_preview_ack(req_headers: &HeaderMap, query: &str) -> bool {
         .any(|c| c.split(';').any(|kv| kv.trim() == "opentun_preview_ack=1"))
 }
 
+fn read_rbac_rules(
+    state: &EdgeState,
+) -> Result<Vec<opentun_control::policy::RbacRule>, &'static str> {
+    let mut rules = Vec::new();
+    match state.rbac_rules.lock() {
+        Ok(g) => rules.extend(g.clone()),
+        Err(_) => return Err("rbac rules lock poisoned"),
+    }
+    match state.resource_policies.lock() {
+        Ok(g) => rules.extend(g.clone()),
+        Err(_) => return Err("resource policies lock poisoned"),
+    }
+    Ok(rules)
+}
+
 fn handle_app_launcher(
     state: &EdgeState,
     claims: Option<&opentun_core::jwt::JwtClaims>,
@@ -1142,22 +1164,28 @@ fn handle_app_launcher(
                 .or_else(|| c.sub.clone())
         })
         .unwrap_or_default();
-    let mut rules = Vec::new();
-    if let Ok(g) = state.rbac_rules.lock() {
-        rules.extend(g.clone());
-    }
-    if let Ok(g) = state.resource_policies.lock() {
-        rules.extend(g.clone());
-    }
-    let mut hostnames: Vec<String> = state
-        .hostname_to_tunnel
-        .iter()
-        .map(|e| e.key().clone())
-        .filter(|h| {
-            let mut matching = rules.iter().filter(|r| r.matches(h, "/")).peekable();
-            matching.peek().is_some() && matching.all(|r| r.evaluate(claims).allow)
-        })
-        .collect();
+    let rules = match read_rbac_rules(state) {
+        Ok(rules) => Some(rules),
+        Err(reason) => {
+            tracing::warn!(
+                reason,
+                "app launcher failing closed due to poisoned RBAC lock"
+            );
+            None
+        }
+    };
+    let mut hostnames: Vec<String> = match rules {
+        Some(rules) => state
+            .hostname_to_tunnel
+            .iter()
+            .map(|e| e.key().clone())
+            .filter(|h| {
+                let mut matching = rules.iter().filter(|r| r.matches(h, "/")).peekable();
+                matching.peek().is_some() && matching.all(|r| r.evaluate(claims).allow)
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     hostnames.sort();
     hostnames.dedup();
     let launch_urls: Vec<String> = hostnames.iter().map(|h| format!("https://{h}/")).collect();

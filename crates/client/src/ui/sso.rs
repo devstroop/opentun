@@ -79,8 +79,9 @@ pub(super) async fn exchange_sso_code(
             .effective_sso_token_url()
             .ok_or("SSO token endpoint is not configured.")?;
         let jwt_policy = st.sso_jwt_policy.clone();
-        let dev_mode = st.dev_mode && cfg!(not(feature = "production"));
-        if st.dev_mode && cfg!(feature = "production") {
+        let allow_unverified_dev = cfg!(any(not(feature = "production"), feature = "dev-tls"));
+        let dev_mode = st.dev_mode && allow_unverified_dev;
+        if st.dev_mode && !allow_unverified_dev {
             tracing::warn!(
                 "dev_mode requested in production build; ignoring unverified SSO bypass"
             );
@@ -157,7 +158,7 @@ pub(super) async fn exchange_sso_code(
             .map(str::to_string);
         let targets = json_string_vec(claims.extra.get("allowed_targets"));
         (user, org, edge_addr, targets)
-    } else if dev_mode && cfg!(not(feature = "production")) {
+    } else if dev_mode && cfg!(any(not(feature = "production"), feature = "dev-tls")) {
         tracing::warn!(
             "dev_mode enabled: accepting unverified SSO token response without JWT validation"
         );

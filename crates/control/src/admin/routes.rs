@@ -643,47 +643,25 @@ pub(super) async fn admin_ws(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.on_upgrade(move |socket| handle_admin_socket(socket, state))
+    ws.on_upgrade(handle_admin_socket)
 }
 
-fn admin_ws_snapshot_payload(state: &AdminState) -> String {
-    json!({
-        "type": "snapshot",
-        "cordoned": state.registry.is_cordoned(),
-        "tunnels": state.registry.snapshot().len(),
-        "connections": state.registry.connection_count(),
-        "audit_count": state.audit_log.list(None).len(),
-    })
-    .to_string()
-}
-
-async fn handle_admin_socket(mut socket: WebSocket, state: Arc<AdminState>) {
+async fn handle_admin_socket(mut socket: WebSocket) {
     let _ = socket
-        .send(Message::Text(admin_ws_snapshot_payload(&state).into()))
+        .send(Message::Text(
+            json!({"type":"admin","message":"connected"})
+                .to_string()
+                .into(),
+        ))
         .await;
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-    tick.tick().await;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
-                if socket
-                    .send(Message::Text(admin_ws_snapshot_payload(&state).into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,
                     Some(Ok(Message::Text(t))) => {
-                        if t.trim().eq_ignore_ascii_case("ping") {
-                            let _ = socket.send(Message::Text(json!({"type":"pong"}).to_string().into())).await;
-                        } else if t.trim().eq_ignore_ascii_case("refresh") {
-                            let _ = socket.send(Message::Text(admin_ws_snapshot_payload(&state).into())).await;
-                        }
+                        let _ = socket.send(Message::Text(format!("echo: {}", t).into())).await;
                     }
                     _ => {}
                 }

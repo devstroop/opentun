@@ -28,7 +28,7 @@ fn config_defaults() {
 #[test]
 fn http01_challenge_flow() {
     let resolver = Arc::new(CertResolver::new());
-    let p = AcmeProvisioner::new(AcmeConfig::new(), resolver);
+    let p = AcmeProvisioner::new(AcmeConfig::new(), resolver.clone());
     let ch = p.add_http01_challenge("example.com", "tok123");
     assert_eq!(ch.domain, "example.com");
     assert!(ch.key_authorization.starts_with("tok123."));
@@ -117,7 +117,7 @@ fn acme_provision_cert_alias() {
 #[test]
 fn acme_tls_alpn_stores_challenge() {
     let resolver = Arc::new(CertResolver::new());
-    let p = AcmeProvisioner::new(AcmeConfig::new(), resolver);
+    let p = AcmeProvisioner::new(AcmeConfig::new(), resolver.clone());
     let ch = p.create_tls_alpn01_cert("example.com").unwrap();
     assert_eq!(ch.domain, "example.com");
     assert!(ch.cert_pem.contains("BEGIN CERTIFICATE"));

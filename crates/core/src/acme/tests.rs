@@ -45,9 +45,7 @@ fn http01_challenge_flow() {
     assert!(p.http01_key_authorization("tok123").is_none());
 
     let mut bad_cfg = AcmeConfig::new();
-    bad_cfg.account_key_path =
-        Some(std::env::temp_dir().join("opentun-missing-dir-for-acme-test/key.pem"));
-    // Non-existent path creates a new key only if parent dir is writable; pass a directory path to force read error.
+    // Pass a directory path as account_key_path to force a read error.
     bad_cfg.account_key_path = Some(std::env::temp_dir());
     let bad_p = AcmeProvisioner::new(bad_cfg, resolver);
     assert!(bad_p

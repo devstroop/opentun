@@ -648,13 +648,11 @@ async fn create_tunnel_handler_handles_empty_body_and_persists_to_registry() {
     ]);
     assert!(registry.verify_provisioned_token(tid_bytes, "dev", raw_token.as_bytes()));
     assert!(!registry.verify_provisioned_token([0xffu8; 16], "dev", b"anything"));
-    assert!(crate::ui::render_tunnels_rows(&state).contains(&provisioned[0].tunnel_id));
-
-    // Draining a provisioned-but-pending tunnel via UI action succeeds and records audit
+    // Draining a provisioned-but-pending tunnel via admin API succeeds and records audit
     let drain_resp = send_http(
         addr,
         &format!(
-            "POST /ui/actions/tunnels/{}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "POST /admin/tunnels/{}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             provisioned[0].tunnel_id
         ),
     )
@@ -669,7 +667,6 @@ async fn create_tunnel_handler_handles_empty_body_and_persists_to_registry() {
         .list(Some(10))
         .iter()
         .any(|e| e.action == "tunnel.drain" && e.target == provisioned[0].tunnel_id));
-    assert!(crate::ui::render_tunnels_rows(&state).contains("Draining"));
 
     // Invalid non-empty JSON returns 400
     let bad = "{not-json";
@@ -745,49 +742,23 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
-        assert!(resp.contains("Opentun Control"));
-        assert!(resp.contains("10.0.0.10:20242"), "{resp}");
-        assert!(!resp.contains("evil.example"), "{resp}");
+        assert!(resp.contains("<div id=\"root\"></div>"), "{resp}");
+        assert!(resp.contains("OpenTun Control Plane"), "{resp}");
     }
 
-    // UI partials require auth and succeed with bearer token
-    for path in [
-        "/ui/partials/overview",
-        "/ui/partials/tunnels",
-        "/ui/partials/tenants",
-        "/ui/partials/audit",
-        "/ui/partials/diagnostics",
-    ] {
-        let unauth = send_http(
-            addr,
-            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
-        )
-        .await;
-        assert!(unauth.starts_with("HTTP/1.1 401"), "{path}: {unauth}");
-
-        let auth = send_http(
-            addr,
-            &format!(
-                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n"
-            ),
-        )
-        .await;
-        assert!(auth.starts_with("HTTP/1.1 200"), "{path}: {auth}");
-    }
-
-    // UI cordon action (unauth -> 401, cordon -> 200, uncordon -> 200)
+    // Admin cordon API (unauth -> 401, cordon -> 200, uncordon -> 200)
     let unauth_cordon = send_http(
         addr,
-        "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\nConnection: close\r\n\r\ncordoned=true",
+        "POST /admin/cordon HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"cordoned\":true}",
     )
     .await;
     assert!(unauth_cordon.starts_with("HTTP/1.1 401"), "{unauth_cordon}");
 
-    let cordon_body = "cordoned=true&reason=maintenance";
+    let cordon_body = r#"{"cordoned":true,"reason":"maintenance"}"#;
     let resp = send_http(
         addr,
         &format!(
-            "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cordon_body}",
+            "POST /admin/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cordon_body}",
             cordon_body.len()
         ),
     )
@@ -795,11 +766,11 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert!(registry.is_cordoned());
 
-    let uncordon_body = "cordoned=false";
+    let uncordon_body = r#"{"cordoned":false}"#;
     let resp = send_http(
         addr,
         &format!(
-            "POST /ui/actions/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{uncordon_body}",
+            "POST /admin/cordon HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{uncordon_body}",
             uncordon_body.len()
         ),
     )
@@ -807,19 +778,19 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
     assert!(!registry.is_cordoned());
 
-    // UI create tunnel action (unauth -> 401, auth -> 200)
+    // Admin create tunnel API (unauth -> 401, auth -> 200)
     let unauth_tun = send_http(
         addr,
-        "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\nConnection: close\r\n\r\nname=web",
+        "POST /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"name\":\"web\"}",
     )
     .await;
     assert!(unauth_tun.starts_with("HTTP/1.1 401"), "{unauth_tun}");
 
-    let tun_body = "name=web&tenant=acme";
+    let tun_body = r#"{"name":"web","tenant":"acme"}"#;
     let resp = send_http(
         addr,
         &format!(
-            "POST /ui/actions/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tun_body}",
+            "POST /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tun_body}",
             tun_body.len()
         ),
     )
@@ -828,11 +799,11 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
     assert!(resp.contains("ot_orig_"), "{resp}");
     let tid_hex = registry.provisioned_tunnels()[0].tunnel_id.clone();
 
-    // UI drain action (unauth -> 401, missing -> 404, valid -> 200)
+    // Admin drain API (unauth -> 401, missing -> 404, valid -> 200)
     let unauth_drain = send_http(
         addr,
         &format!(
-            "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /admin/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -840,7 +811,7 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
 
     let missing_drain = send_http(
         addr,
-        "POST /ui/actions/tunnels/00000000000000000000000000000000/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "POST /admin/tunnels/00000000000000000000000000000000/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(missing_drain.starts_with("HTTP/1.1 404"), "{missing_drain}");
@@ -848,12 +819,11 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
     let valid_drain = send_http(
         addr,
         &format!(
-            "POST /ui/actions/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /admin/tunnels/{tid_hex}/drain HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
     assert!(valid_drain.starts_with("HTTP/1.1 200"), "{valid_drain}");
-    assert!(valid_drain.contains("Draining tunnel"), "{valid_drain}");
     assert!(registry.is_tunnel_draining(&tid_hex));
     assert!(state
         .audit_log
@@ -861,12 +831,13 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
         .iter()
         .any(|e| e.action == "tunnel.drain" && e.target == tid_hex));
 
-    // UI hostname mapping action (unauth -> 401, valid -> 200 + applied=1, invalid hex -> 200 + applied=0)
-    let map_body = format!("host=app.acme.internal&tunnel_id={tid_hex}");
+    // Admin hostname mapping API (unauth -> 401, valid -> 200 + GET lists it, invalid hex -> 200 + 0 applied)
+    let map_body =
+        format!(r#"{{"mappings":[{{"host":"app.acme.internal","tunnel_id":"{tid_hex}"}}]}}"#);
     let unauth_map = send_http(
         addr,
         &format!(
-            "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+            "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
             map_body.len()
         ),
     )
@@ -876,28 +847,37 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
     let resp = send_http(
         addr,
         &format!(
-            "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+            "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
             map_body.len()
         ),
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-    assert!(resp.contains("1 applied"), "{resp}");
     assert!(edge_state
         .hostname_to_tunnel
         .contains_key("app.acme.internal"));
 
-    let bad_map = "host=bad.acme.internal&tunnel_id=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    let list_map = send_http(
+        addr,
+        "GET /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(list_map.starts_with("HTTP/1.1 200"), "{list_map}");
+    assert!(list_map.contains("app.acme.internal"), "{list_map}");
+
+    let bad_map = r#"{"mappings":[{"host":"bad.acme.internal","tunnel_id":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}]}"#;
     let resp = send_http(
         addr,
         &format!(
-            "POST /ui/actions/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_map}",
+            "POST /admin/hostname-mappings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_map}",
             bad_map.len()
         ),
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-    assert!(resp.contains("0 applied"), "{resp}");
+    assert!(!edge_state
+        .hostname_to_tunnel
+        .contains_key("bad.acme.internal"));
 
     srv.abort();
 }

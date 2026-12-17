@@ -79,7 +79,7 @@ mod comprehensive_tls_tests {
         let s = dev_server_config();
         assert_eq!(
             s.alpn_protocols,
-            vec![b"h2".to_vec(), b"opentun/1".to_vec()]
+            vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"opentun/1".to_vec()]
         );
     }
 

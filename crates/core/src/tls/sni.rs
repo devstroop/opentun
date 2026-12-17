@@ -334,7 +334,7 @@ pub fn server_config_with_resolver(
     let mut cfg = ServerConfig::builder_with_protocol_versions(&versions)
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"opentun/1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"opentun/1".to_vec()];
     Arc::new(cfg)
 }
 

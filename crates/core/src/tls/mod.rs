@@ -87,7 +87,7 @@ pub fn dev_server_config() -> Arc<ServerConfig> {
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der.into())
         .expect("build dev server TLS config");
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"opentun/1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"opentun/1".to_vec()];
     Arc::new(cfg)
 }
 

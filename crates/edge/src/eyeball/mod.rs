@@ -136,6 +136,9 @@ pub(super) async fn handle_request_inner(
     let host_header = req_headers
         .get(hyper::header::HOST)
         .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("")
         .to_string();
     let host = opentun_core::strip_port(&host_header).to_string();
@@ -768,6 +771,9 @@ pub(super) async fn handle_request_inner(
         if let Some(cl) = content_length {
             headers.push(("Content-Length".into(), cl.to_string().into_bytes()));
         }
+    }
+    if !host_header.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        headers.push(("Host".into(), host_header.as_bytes().to_vec()));
     }
     if let Some(c) = &jwt_claims {
         if let Some(sub) = &c.sub {

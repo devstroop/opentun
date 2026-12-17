@@ -237,7 +237,7 @@ export function useControlData() {
     setBusyId(`map:${host}`);
     setError(null);
     try {
-      await fetchJson(
+      const res = await fetchJson<{ applied?: number }>(
         "/admin/hostname-mappings",
         {
           method: "POST",
@@ -247,6 +247,10 @@ export function useControlData() {
         },
         token ? { token } : {},
       );
+      if ((res.applied ?? 0) < 1) {
+        setError("Mapping was rejected (check hostname and 32-hex tunnel ID).");
+        return false;
+      }
       await loadData(token);
       return true;
     } catch (err) {

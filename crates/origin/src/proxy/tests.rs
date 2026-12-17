@@ -735,3 +735,51 @@ async fn handle_predecoded_and_zero_copy_cover_bodies_rate_limit_and_errors() {
     assert_eq!(body, b"stream limit exceeded");
     h.await.unwrap();
 }
+
+#[tokio::test]
+async fn multiple_host_headers_rejected_and_ws_unix_helpers_preserve_octets_and_dechunk() {
+    // 1. Multiple Host headers must be rejected with 400 Bad Request.
+    let ingress: SharedIngress = Arc::new(arc_swap::ArcSwap::from_pointee(
+        crate::IngressTable::default(),
+    ));
+    let (client, server) = tokio::io::duplex(4096);
+    let head = HttpRequestHead {
+        method: "GET".into(),
+        uri: "/".into(),
+        headers: vec![
+            ("host".into(), b"a.example".to_vec()),
+            ("host".into(), b"b.example".to_vec()),
+        ],
+        has_body: false,
+        content_length: None,
+    };
+    let h = tokio::spawn(async move {
+        handle_predecoded_http_request(head, Box::new(server), ingress, false).await;
+    });
+    let (rh, _) = read_all_response_frames(client).await;
+    assert_eq!(rh.status, 400);
+    h.await.unwrap();
+
+    // 2. encode_http1_request_head preserves raw non-UTF-8 header octets.
+    let raw_hdr = vec![0x80u8, b'o', b'k'];
+    let encoded = super::ws_unix::encode_http1_request_head(
+        "GET",
+        "/",
+        &[("x-bin".to_string(), raw_hdr.clone())],
+    );
+    assert!(encoded
+        .windows(raw_hdr.len())
+        .any(|w| w == raw_hdr.as_slice()));
+
+    // 3. read_http1_body decodes chunked transfer encoding and strips header.
+    let chunked_wire = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: done\r\n\r\n";
+    let mut reader = tokio::io::BufReader::new(&chunked_wire[..]);
+    let mut hdrs = vec![("Transfer-Encoding".to_string(), b"chunked".to_vec())];
+    let body = super::ws_unix::read_http1_body(&mut reader, &mut hdrs, true, 1024)
+        .await
+        .unwrap();
+    assert_eq!(body, b"hello world");
+    assert!(hdrs
+        .iter()
+        .all(|(k, _)| !k.eq_ignore_ascii_case("transfer-encoding")));
+}

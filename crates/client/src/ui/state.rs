@@ -44,15 +44,31 @@ pub struct PrivateNetworkStatus {
 
 impl Default for PrivateNetworkStatus {
     fn default() -> Self {
+        let assigned_cidr = std::env::var("OPENTUN_L3_CIDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "10.0.0.2/24".to_string());
+        let split_tunnel_routes = std::env::var("OPENTUN_SPLIT_ROUTES")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["10.0.0.0/24".to_string(), "172.16.0.0/12".to_string()]);
         Self {
             enabled: false,
             active: false,
             last_error: None,
             interface_name: std::env::var("OPENTUN_L3_IFACE")
                 .unwrap_or_else(|_| "tun-opentun".to_string()),
-            assigned_cidr: "10.0.0.2/24".to_string(),
+            assigned_cidr,
             mtu: 1500,
-            split_tunnel_routes: vec!["10.0.0.0/24".to_string(), "172.16.0.0/12".to_string()],
+            split_tunnel_routes,
         }
     }
 }

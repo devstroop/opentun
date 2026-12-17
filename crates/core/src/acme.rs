@@ -263,11 +263,26 @@ pub type MockDns01Provider = MockDnsProvider;
 pub type MockDns = MockDnsProvider;
 
 // Cloudflare DNS provider (config holder + optional HTTP).
+/// Normalize a DNS-01 record TTL in seconds (`0` is treated as unset and
+/// preserves `current`; `1` is preserved when `allow_auto` is true for
+/// Cloudflare automatic TTL; otherwise clamped to `min_explicit..=86400`).
+fn normalize_dns_ttl(ttl: u32, current: u32, min_explicit: u32, allow_auto: bool) -> u32 {
+    debug_assert!(min_explicit <= 86400);
+    if ttl == 0 {
+        current
+    } else if allow_auto && ttl == 1 {
+        1
+    } else {
+        ttl.clamp(min_explicit, 86400)
+    }
+}
+
 #[derive(Clone)]
 pub struct CloudflareDnsProvider {
     pub api_token: String,
     pub zone_id: Option<String>,
     pub base_url: String,
+    pub ttl: u32,
     // Reusable HTTP client with a timeout.
     pub client: reqwest::Client,
 }
@@ -282,6 +297,7 @@ impl CloudflareDnsProvider {
             api_token: api_token.into(),
             zone_id: None,
             base_url: "https://api.cloudflare.com/client/v4".to_string(),
+            ttl: 120,
             client,
         }
     }
@@ -291,6 +307,12 @@ impl CloudflareDnsProvider {
     }
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
+        self
+    }
+    /// Set the DNS record TTL in seconds (`0` preserves the current value;
+    /// `1` selects Cloudflare automatic TTL; other values clamp to `60..=86400`).
+    pub fn with_ttl(mut self, ttl: u32) -> Self {
+        self.ttl = normalize_dns_ttl(ttl, self.ttl, 60, true);
         self
     }
 }
@@ -318,7 +340,7 @@ impl DnsProvider for CloudflareDnsProvider {
             "type": "TXT",
             "name": name,
             "content": value,
-            "ttl": 120,
+            "ttl": self.ttl,
         });
         let resp = client
             .post(&url)
@@ -443,6 +465,7 @@ impl DnsProvider for CloudflareDnsProvider {
 pub struct WebhookDnsProvider {
     pub url: String,
     pub method: String,
+    pub ttl: u32,
     pub client: reqwest::Client,
 }
 
@@ -455,11 +478,18 @@ impl WebhookDnsProvider {
         Self {
             url: url.into(),
             method: "POST".to_string(),
+            ttl: 120,
             client,
         }
     }
     pub fn with_method(mut self, method: impl Into<String>) -> Self {
         self.method = method.into();
+        self
+    }
+    /// Set the DNS record TTL in seconds (`0` preserves the current value;
+    /// other values clamp to `1..=86400`).
+    pub fn with_ttl(mut self, ttl: u32) -> Self {
+        self.ttl = normalize_dns_ttl(ttl, self.ttl, 1, false);
         self
     }
 }
@@ -479,6 +509,7 @@ impl DnsProvider for WebhookDnsProvider {
             "name": name,
             "value": value,
             "type": "TXT",
+            "ttl": self.ttl,
         });
         let method = reqwest::Method::from_bytes(self.method.to_uppercase().as_bytes())
             .unwrap_or(reqwest::Method::POST);
@@ -3083,8 +3114,10 @@ mod tests {
 
         let cf = CloudflareDnsProvider::new("tok")
             .with_zone_id("zone1")
+            .with_ttl(60)
             .with_base_url("://missing-scheme");
         assert_eq!(cf.zone_id.as_deref(), Some("zone1"));
+        assert_eq!(cf.ttl, 60);
         assert!(cf
             .create_txt_record("ex.com", "_acme.ex.com", "vc")
             .await

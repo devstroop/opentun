@@ -221,7 +221,12 @@ pub(super) async fn connect_quic(
     Ok(conn)
 }
 
-pub(super) async fn register_transport(transport: &dyn TunnelTransport) -> anyhow::Result<()> {
+pub(super) async fn register_transport(
+    transport: &dyn TunnelTransport,
+    account_tag: &str,
+    tunnel_secret: &[u8],
+    tunnel_id: [u8; 16],
+) -> anyhow::Result<()> {
     let (stream, _) = transport
         .open_bi()
         .await
@@ -229,10 +234,10 @@ pub(super) async fn register_transport(transport: &dyn TunnelTransport) -> anyho
     let (mut recv, mut send) = tokio::io::split(stream);
     let reg = RegisterConnection {
         auth: TunnelAuth {
-            account_tag: "dev".into(),
-            tunnel_secret: vec![1, 2, 3],
+            account_tag: account_tag.to_string(),
+            tunnel_secret: tunnel_secret.to_vec(),
         },
-        tunnel_id: [0u8; 16],
+        tunnel_id,
         conn_index: 0,
         config_hash: 0,
         options: ConnectionOptions {

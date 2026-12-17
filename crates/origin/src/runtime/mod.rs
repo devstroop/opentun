@@ -107,7 +107,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             .map_err(|e: RaceErr| e.into_anyhow())?;
 
         tracing::info!("connected to edge");
-        register_transport(&*transport).await?;
+        let (cfg, _) = build_origin_config_from_args(&args);
+        let secret = args
+            .service_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_else(|| cfg.tunnel_secret.as_bytes().to_vec());
+        let tid = crate::connection::resolve_tunnel_id(&cfg.tunnel_id, 0);
+        register_transport(&*transport, &cfg.account_tag, &secret, tid).await?;
         tracing::info!("registered");
 
         // Stay connected for the lifetime of the process; do not auto-exit.

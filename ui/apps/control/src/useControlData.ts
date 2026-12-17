@@ -15,6 +15,7 @@ export function useControlData() {
   const [token, setToken] = useState<string>(
     () => sessionStorage.getItem(TOKEN_KEY) ?? "",
   );
+  const [signedOut, setSignedOut] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -102,17 +103,22 @@ export function useControlData() {
   }, []);
 
   useEffect(() => {
-    void loadData(token);
-  }, [loadData, token]);
+    if (!signedOut) {
+      void loadData(token);
+    }
+  }, [loadData, token, signedOut]);
 
   const signIn = (rawToken: string) => {
     const cleaned = rawToken.trim();
     sessionStorage.setItem(TOKEN_KEY, cleaned);
+    setSignedOut(false);
+    setAuthRequired(false);
     setToken(cleaned);
   };
 
   const signOut = () => {
     sessionStorage.removeItem(TOKEN_KEY);
+    setSignedOut(true);
     setToken("");
     setAuthRequired(true);
   };

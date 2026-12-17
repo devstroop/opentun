@@ -102,7 +102,16 @@ export function ServiceAccessView({
             {
               key: "state",
               header: "State",
-              render: (r) => <StatusPill tone="ok">{r.state || "active"}</StatusPill>,
+              render: (r) => {
+                const raw = (r.state || "active").toLowerCase();
+                const tone =
+                  raw.includes("err") || raw.includes("fail") || raw.includes("down") || raw.includes("disconn")
+                    ? "err"
+                    : raw.includes("pend") || raw.includes("warn") || raw.includes("retry")
+                      ? "warn"
+                      : "ok";
+                return <StatusPill tone={tone}>{r.state || "active"}</StatusPill>;
+              },
             },
             {
               key: "action",

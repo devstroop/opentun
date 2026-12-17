@@ -16,9 +16,12 @@ import { useOriginLogs } from "./useOriginLogs";
 export function App() {
   const [tab, setTab] = useState<OriginTab>("overview");
   const [dark, setDark] = useState(false);
-  const { loading, error, snapshot, refresh } = useOriginData();
+  const [tokenInput, setTokenInput] = useState("");
+  const { token, authRequired, loading, error, snapshot, signIn, refresh } =
+    useOriginData();
   const { logs, wsState, paused, togglePaused, clearLogs } = useOriginLogs(
     tab === "logs",
+    token,
   );
 
   useEffect(() => {
@@ -61,6 +64,30 @@ export function App() {
         />
       }
     >
+      {authRequired ? (
+        <Card title="Management Token Required">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              signIn(tokenInput);
+            }}
+            style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+          >
+            <input
+              type="password"
+              className="ot-input ot-input--mono"
+              placeholder="Enter management admin token"
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              style={{ maxWidth: 340 }}
+            />
+            <Button type="submit" variant="primary" size="sm">
+              Authenticate
+            </Button>
+          </form>
+        </Card>
+      ) : null}
+
       {error ? (
         <Card>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>

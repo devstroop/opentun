@@ -7,7 +7,22 @@ import {
   type RouteRow,
 } from "./types";
 
+const ORIGIN_TOKEN_KEY = "opentun_origin_token";
+
+function isAuthErr(reason: unknown): boolean {
+  const msg = reason instanceof Error ? reason.message : String(reason ?? "");
+  return (
+    msg.includes("401") ||
+    msg.includes("403") ||
+    msg.toLowerCase().includes("unauthorized")
+  );
+}
+
 export function useOriginData() {
+  const [token, setToken] = useState<string>(
+    () => sessionStorage.getItem(ORIGIN_TOKEN_KEY) ?? "",
+  );
+  const [authRequired, setAuthRequired] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<OriginSnapshot>({
@@ -19,19 +34,35 @@ export function useOriginData() {
     reloadStatus: "idle",
   });
 
-  const loadSnapshot = useCallback(async () => {
+  const loadSnapshot = useCallback(async (activeToken: string) => {
     setLoading(true);
     setError(null);
+    const opts = activeToken ? { token: activeToken } : {};
     try {
       const [healthRes, readyRes, ingressRes, connsRes, hostRes, reloadRes] =
         await Promise.allSettled([
-          fetchJson<unknown>("/healthz"),
-          fetchJson<unknown>("/readyz"),
-          fetchJson<unknown>("/ingress"),
-          fetchJson<unknown>("/connections"),
-          fetchJson<unknown>("/host_details"),
-          fetchJson<unknown>("/reload"),
+          fetchJson<unknown>("/healthz", {}, opts),
+          fetchJson<unknown>("/readyz", {}, opts),
+          fetchJson<unknown>("/ingress", {}, opts),
+          fetchJson<unknown>("/connections", {}, opts),
+          fetchJson<unknown>("/host_details", {}, opts),
+          fetchJson<unknown>("/reload", {}, opts),
         ]);
+
+      const anyUnauthorized = [
+        healthRes,
+        readyRes,
+        ingressRes,
+        connsRes,
+        hostRes,
+        reloadRes,
+      ].some((r) => r.status === "rejected" && isAuthErr(r.reason));
+
+      if (anyUnauthorized) {
+        setAuthRequired(true);
+      } else {
+        setAuthRequired(false);
+      }
 
       const reloadObj =
         reloadRes.status === "fulfilled" &&
@@ -66,7 +97,7 @@ export function useOriginData() {
         healthRes.status === "rejected" &&
         ingressRes.status === "rejected" &&
         connsRes.status === "rejected";
-      if (allFailed) {
+      if (allFailed && !anyUnauthorized) {
         setError("Unable to reach opentun-origin management API.");
       }
     } finally {
@@ -75,8 +106,26 @@ export function useOriginData() {
   }, []);
 
   useEffect(() => {
-    void loadSnapshot();
-  }, [loadSnapshot]);
+    void loadSnapshot(token);
+  }, [loadSnapshot, token]);
 
-  return { loading, error, snapshot, refresh: () => void loadSnapshot() };
+  const signIn = (rawToken: string) => {
+    const cleaned = rawToken.trim();
+    if (cleaned) {
+      sessionStorage.setItem(ORIGIN_TOKEN_KEY, cleaned);
+    } else {
+      sessionStorage.removeItem(ORIGIN_TOKEN_KEY);
+    }
+    setToken(cleaned);
+  };
+
+  return {
+    token,
+    authRequired,
+    loading,
+    error,
+    snapshot,
+    signIn,
+    refresh: () => void loadSnapshot(token),
+  };
 }

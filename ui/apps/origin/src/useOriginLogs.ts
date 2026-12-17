@@ -3,7 +3,7 @@ import { wsUrlForPath } from "@opentun/ui";
 
 const MAX_LOG_LINES = 200;
 
-export function useOriginLogs(active: boolean) {
+export function useOriginLogs(active: boolean, token?: string) {
   const [logs, setLogs] = useState<string[]>([]);
   const [wsState, setWsState] = useState<"disconnected" | "connected" | "error">(
     "disconnected",
@@ -19,7 +19,7 @@ export function useOriginLogs(active: boolean) {
     }
 
     let closed = false;
-    const ws = new WebSocket(wsUrlForPath("/logs"));
+    const ws = new WebSocket(wsUrlForPath("/logs", token || undefined));
 
     ws.onopen = () => {
       if (!closed) setWsState("connected");
@@ -43,7 +43,7 @@ export function useOriginLogs(active: boolean) {
       closed = true;
       ws.close();
     };
-  }, [active]);
+  }, [active, token]);
 
   return {
     logs,

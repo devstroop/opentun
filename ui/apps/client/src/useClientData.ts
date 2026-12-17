@@ -41,10 +41,10 @@ export function useClientData() {
 
       setSnapshot({
         connected: statusObj
-          ? Boolean(statusObj.connected ?? statusObj.healthy ?? true)
-          : servicesRes.status === "fulfilled",
+          ? Boolean(statusObj.connected ?? statusObj.healthy ?? false)
+          : false,
         edge: statusObj ? String(statusObj.edge ?? statusObj.edge_url ?? "—") : "—",
-        transport: statusObj ? String(statusObj.transport ?? "quic") : "—",
+        transport: statusObj?.transport ? String(statusObj.transport) : "—",
         l3Enabled: statusObj ? Boolean(statusObj.l3_enabled ?? false) : false,
         l3Iface: statusObj ? String(statusObj.l3_iface ?? "tun-opentun") : "tun-opentun",
         l3Ip: statusObj ? String(statusObj.l3_ip ?? "—") : "—",

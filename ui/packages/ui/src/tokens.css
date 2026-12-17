@@ -21,6 +21,8 @@
   --ot-brand: #0051c3;
   --ot-brand-hover: #003d99;
   --ot-brand-soft: #eff6ff;
+  --ot-brand-text: #0051c3;
+  --ot-on-brand: #ffffff;
 
   /* Status tokens */
   --ot-ok-bg: #ecfdf5;
@@ -88,6 +90,8 @@
   --ot-brand: #3b82f6;
   --ot-brand-hover: #60a5fa;
   --ot-brand-soft: rgba(59, 130, 246, 0.14);
+  --ot-brand-text: #93c5fd;
+  --ot-on-brand: #0b1120;
 
   --ot-ok-bg: rgba(16, 185, 129, 0.14);
   --ot-ok-text: #34d399;
@@ -397,7 +401,7 @@ body {
 
 .ot-badge--info {
   background: var(--ot-brand-soft);
-  color: var(--ot-brand);
+  color: var(--ot-brand-text);
 }
 
 .ot-status-dot {
@@ -445,7 +449,7 @@ body {
 .ot-btn--primary {
   background: var(--ot-brand);
   border-color: var(--ot-brand);
-  color: #ffffff;
+  color: var(--ot-on-brand);
 }
 
 .ot-btn--primary:hover:not(:disabled) {
@@ -482,7 +486,8 @@ body {
 }
 
 .ot-input:focus {
-  outline: 2px solid var(--ot-brand-soft);
+  outline: 2px solid var(--ot-brand);
+  outline-offset: 1px;
   border-color: var(--ot-brand);
 }
 
@@ -621,5 +626,15 @@ body {
   .ot-trace-footer {
     padding-left: var(--ot-space-4);
     padding-right: var(--ot-space-4);
+  }
+
+  .ot-topbar {
+    flex-wrap: wrap;
+    padding-top: var(--ot-space-3);
+    padding-bottom: var(--ot-space-3);
+  }
+
+  .ot-topbar-actions {
+    flex-wrap: wrap;
   }
 }

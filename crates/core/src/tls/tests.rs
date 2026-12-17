@@ -294,6 +294,40 @@ mod comprehensive_tls_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn load_dir_supports_pem_key_candidate_and_single_label_wildcards() {
+        let dir = temp_dir("pem-key-candidate");
+        let def_kp = rcgen::KeyPair::generate().unwrap();
+        let def_cert = rcgen::CertificateParams::new(vec!["default.test".to_string()])
+            .unwrap()
+            .self_signed(&def_kp)
+            .unwrap();
+        std::fs::write(dir.join("00-default.pem"), def_cert.pem()).unwrap();
+        std::fs::write(dir.join("00-default.key"), def_kp.serialize_pem()).unwrap();
+
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["*.wild.test".to_string()]).unwrap();
+        let cert = params.self_signed(&kp).unwrap();
+        std::fs::write(dir.join("wild.pem"), cert.pem()).unwrap();
+        std::fs::write(dir.join("wild.pem.key"), kp.serialize_pem()).unwrap();
+
+        let resolver = SniCertResolver::new();
+        assert_eq!(resolver.load_dir(&dir).unwrap(), 2);
+        let def_resolved = resolver.resolve_for_host("default.test").unwrap();
+        let api_resolved = resolver.resolve_for_host("api.wild.test").unwrap();
+        assert!(!Arc::ptr_eq(&def_resolved, &api_resolved));
+        assert!(Arc::ptr_eq(
+            &resolver.resolve_for_host("a.b.wild.test").unwrap(),
+            &def_resolved
+        ));
+        assert!(Arc::ptr_eq(
+            &resolver.resolve_for_host(".wild.test").unwrap(),
+            &def_resolved
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

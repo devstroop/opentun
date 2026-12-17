@@ -169,10 +169,11 @@ impl SniCertResolver {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
-                // find key file
+                // Look up companion private key using distinct naming conventions.
                 let key_candidates = [
                     dir.join(format!("{}.key", stem)),
-                    dir.join(format!("{}.pem", stem)).with_extension("key"),
+                    dir.join(format!("{}.pem.key", stem)),
+                    dir.join(format!("{}-key.pem", stem)),
                 ];
                 let kf = key_candidates.into_iter().find(|p| p.exists());
                 let kf = match kf {
@@ -262,50 +263,37 @@ impl Default for SniCertResolver {
     }
 }
 
+impl SniCertResolver {
+    pub(crate) fn resolve_for_host(
+        &self,
+        server_name: &str,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let host = server_name.to_lowercase();
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = g.hosts.get(&host) {
+            return Some(k.clone());
+        }
+        // Wildcard: registered pattern "*.suffix" matches a single leftmost
+        // label only (RFC 6125). `*.example.com` matches `app.example.com`
+        // but NOT `a.b.example.com` or `.example.com`.
+        if let Some(pos) = host.find('.') {
+            if pos > 0 {
+                let wildcard = format!("*.{}", &host[pos + 1..]);
+                if let Some(k) = g.hosts.get(&wildcard) {
+                    return Some(k.clone());
+                }
+            }
+        }
+        g.default.clone()
+    }
+}
+
 impl ResolvesServerCert for SniCertResolver {
     fn resolve(
         &self,
         client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let host = client_hello
-            .server_name()
-            .map(|s| s.to_lowercase())
-            .unwrap_or_default();
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        // exact
-        if let Some(k) = g.hosts.get(&host) {
-            return Some(k.clone());
-        }
-        // wildcard: registered pattern "*.suffix" matches a single leftmost
-        // label only (RFC 6125). `*.example.com` matches `app.example.com`
-        // but NOT `a.b.example.com`.
-        if let Some(pos) = host.find('.') {
-            let wildcard = format!("*.{}", &host[pos + 1..]);
-            if let Some(k) = g.hosts.get(&wildcard) {
-                return Some(k.clone());
-            }
-        }
-        // try any registered wildcard entry
-        for (kname, k) in &g.hosts {
-            if let Some(suffix) = kname.strip_prefix("*.") {
-                if suffix.is_empty() {
-                    continue;
-                }
-                if host.len() > suffix.len() + 1
-                    && host.ends_with(suffix)
-                    && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
-                {
-                    // single-label leftmost: the portion before the matching
-                    // suffix+dot must contain no further dots.
-                    let label_end = host.len() - suffix.len() - 1;
-                    let label = &host[..label_end];
-                    if !label.is_empty() && !label.contains('.') {
-                        return Some(k.clone());
-                    }
-                }
-            }
-        }
-        g.default.clone()
+        self.resolve_for_host(client_hello.server_name().unwrap_or_default())
     }
 }
 

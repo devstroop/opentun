@@ -72,6 +72,36 @@ export function useOriginData() {
           ? (reloadRes.value as Record<string, unknown>)
           : null;
 
+      let connections: ConnectionRow[] = [];
+      if (connsRes.status === "fulfilled") {
+        const arr = asArray<ConnectionRow>(connsRes.value, [
+          "connections",
+          "ha_connections",
+          "items",
+        ]);
+        if (arr.length > 0) {
+          connections = arr;
+        } else if (connsRes.value && typeof connsRes.value === "object") {
+          connections = Object.entries(
+            connsRes.value as Record<string, unknown>,
+          ).map(([idx, val]) => ({
+            index: Number(idx),
+            id: `ha-${idx}`,
+            state: typeof val === "string" ? val : JSON.stringify(val),
+          }));
+        }
+      }
+
+      const reloadStatus = reloadObj
+        ? reloadObj.status || reloadObj.state
+          ? String(reloadObj.status ?? reloadObj.state)
+          : `v${String(reloadObj.applied_version ?? 0)}${
+              reloadObj.reload_count !== undefined
+                ? ` (${String(reloadObj.reload_count)} reloads)`
+                : ""
+            }`
+        : "idle";
+
       setSnapshot({
         healthy: healthRes.status === "fulfilled",
         ready: readyRes.status === "fulfilled",
@@ -79,19 +109,14 @@ export function useOriginData() {
           ingressRes.status === "fulfilled"
             ? asArray<RouteRow>(ingressRes.value, ["rules", "ingress", "routes", "items"])
             : [],
-        connections:
-          connsRes.status === "fulfilled"
-            ? asArray<ConnectionRow>(connsRes.value, ["connections", "ha_connections", "items"])
-            : [],
+        connections,
         hostDetails:
           hostRes.status === "fulfilled" &&
           hostRes.value &&
           typeof hostRes.value === "object"
             ? (hostRes.value as Record<string, unknown>)
             : null,
-        reloadStatus: reloadObj
-          ? String(reloadObj.status ?? reloadObj.state ?? "idle")
-          : "idle",
+        reloadStatus,
       });
 
       const allFailed =

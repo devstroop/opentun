@@ -3,6 +3,7 @@ import {
   AppShell,
   Button,
   Card,
+  fetchJson,
   LogViewer,
   StatusPill,
   Tabs,
@@ -17,12 +18,45 @@ export function App() {
   const [tab, setTab] = useState<OriginTab>("overview");
   const [dark, setDark] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
+  const [logLevel, setLogLevel] = useState("");
+  const [logTarget, setLogTarget] = useState("");
+  const [logSearch, setLogSearch] = useState("");
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const { token, authRequired, loading, error, snapshot, signIn, refresh } =
     useOriginData();
   const { logs, wsState, paused, togglePaused, clearLogs } = useOriginLogs(
     tab === "logs",
     token,
+    { level: logLevel, target: logTarget, search: logSearch },
   );
+
+  const downloadDiagnostics = async () => {
+    setDiagBusy(true);
+    setDiagError(null);
+    try {
+      const bundle = await fetchJson<unknown>(
+        "/diagnostics/bundle",
+        {},
+        token ? { token } : {},
+      );
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "opentun-origin-diagnostics.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setDiagError(
+        err instanceof Error ? err.message : "Failed to download diagnostic bundle.",
+      );
+    } finally {
+      setDiagBusy(false);
+    }
+  };
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
@@ -50,6 +84,13 @@ export function App() {
           </Button>
           <Button size="sm" onClick={refresh} disabled={loading}>
             {loading ? "Refreshing…" : "Refresh"}
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => void downloadDiagnostics()}
+            disabled={diagBusy}
+          >
+            {diagBusy ? "Bundling…" : "Diagnostics"}
           </Button>
         </div>
       }
@@ -88,11 +129,18 @@ export function App() {
         </Card>
       ) : null}
 
-      {error ? (
+      {error || diagError ? (
         <Card>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-            <span style={{ color: "var(--ot-err-text)", fontWeight: 500 }}>{error}</span>
-            <Button size="sm" onClick={refresh}>
+            <span style={{ color: "var(--ot-err-text)", fontWeight: 500 }}>
+              {diagError || error}
+            </span>
+            <Button
+              size="sm"
+              onClick={() =>
+                diagError ? void downloadDiagnostics() : refresh()
+              }
+            >
               Retry
             </Button>
           </div>
@@ -128,6 +176,44 @@ export function App() {
             </div>
           }
         >
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              flexWrap: "wrap",
+              marginBottom: 12,
+            }}
+          >
+            <select
+              aria-label="Log level filter"
+              className="ot-input"
+              value={logLevel}
+              onChange={(e) => setLogLevel(e.target.value)}
+              style={{ maxWidth: 140 }}
+            >
+              <option value="">All levels</option>
+              <option value="error">ERROR</option>
+              <option value="warn">WARN</option>
+              <option value="info">INFO</option>
+              <option value="debug">DEBUG</option>
+            </select>
+            <input
+              aria-label="Log target filter"
+              className="ot-input ot-input--mono"
+              placeholder="Target (e.g. opentun::proxy)"
+              value={logTarget}
+              onChange={(e) => setLogTarget(e.target.value)}
+              style={{ maxWidth: 240 }}
+            />
+            <input
+              aria-label="Log text search"
+              className="ot-input"
+              placeholder="Search message…"
+              value={logSearch}
+              onChange={(e) => setLogSearch(e.target.value)}
+              style={{ maxWidth: 240 }}
+            />
+          </div>
           <LogViewer
             lines={logs}
             emptyLabel={

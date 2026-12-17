@@ -1,0 +1,625 @@
+/* Opentun Design System v2 — synced with opentun-v2-design.fig */
+
+:root {
+  /* Semantic surfaces (Light — default) */
+  --ot-surface-page: #ffffff;
+  --ot-surface-subtle: #f9fafb;
+  --ot-surface-band: #f7f7f8;
+  --ot-surface-card: #ffffff;
+
+  /* Typography inks (WCAG AA verified >= 4.5:1) */
+  --ot-ink-primary: #1d1f20;
+  --ot-ink-heading: #313538;
+  --ot-ink-secondary: #4b5563;
+  --ot-ink-muted: #5c6470;
+
+  /* Borders */
+  --ot-border-hairline: #e5e7eb;
+  --ot-border-strong: #d1d5db;
+
+  /* Brand */
+  --ot-brand: #0051c3;
+  --ot-brand-hover: #003d99;
+  --ot-brand-soft: #eff6ff;
+
+  /* Status tokens */
+  --ot-ok-bg: #ecfdf5;
+  --ot-ok-text: #047857;
+  --ot-ok-dot: #059669;
+
+  --ot-warn-bg: #fffbeb;
+  --ot-warn-text: #b45309;
+  --ot-warn-dot: #d97706;
+
+  --ot-err-bg: #fef2f2;
+  --ot-err-text: #b91c1c;
+  --ot-err-dot: #dc2626;
+
+  /* Spacing scale (4px grid) */
+  --ot-space-1: 4px;
+  --ot-space-2: 8px;
+  --ot-space-3: 12px;
+  --ot-space-4: 16px;
+  --ot-space-6: 24px;
+
+  /* Radius scale (unified Foundations + Edge Tokens) */
+  --ot-radius-sm: 4px;
+  --ot-radius-md: 8px;
+  --ot-radius-lg: 12px;
+  --ot-radius-pill: 9999px;
+
+  /* Elevation */
+  --ot-shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --ot-shadow-elevated: 0 4px 20px rgba(0, 0, 0, 0.04);
+
+  /* Typography */
+  --ot-font: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --ot-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Backward-compatible aliases */
+  --ot-bg: var(--ot-surface-subtle);
+  --ot-surface: var(--ot-surface-card);
+  --ot-surface-alt: var(--ot-surface-band);
+  --ot-border: var(--ot-border-hairline);
+  --ot-text: var(--ot-ink-primary);
+  --ot-muted: var(--ot-ink-muted);
+  --ot-accent: var(--ot-brand);
+  --ot-ok: var(--ot-ok-text);
+  --ot-warn: var(--ot-warn-text);
+  --ot-err: var(--ot-err-text);
+  --ot-radius: var(--ot-radius-md);
+}
+
+/* Night-Shift Dark Mode (Control Overview & optional surfaces) */
+[data-theme="dark"] {
+  --ot-surface-page: #0f1115;
+  --ot-surface-subtle: #14171d;
+  --ot-surface-band: #1a1e26;
+  --ot-surface-card: #161920;
+
+  --ot-ink-primary: #f3f4f6;
+  --ot-ink-heading: #f9fafb;
+  --ot-ink-secondary: #d1d5db;
+  --ot-ink-muted: #9ca3af;
+
+  --ot-border-hairline: #272c36;
+  --ot-border-strong: #3a4150;
+
+  --ot-brand: #3b82f6;
+  --ot-brand-hover: #60a5fa;
+  --ot-brand-soft: rgba(59, 130, 246, 0.14);
+
+  --ot-ok-bg: rgba(16, 185, 129, 0.14);
+  --ot-ok-text: #34d399;
+  --ot-ok-dot: #10b981;
+
+  --ot-warn-bg: rgba(245, 158, 11, 0.14);
+  --ot-warn-text: #fbbf24;
+  --ot-warn-dot: #f59e0b;
+
+  --ot-err-bg: rgba(239, 68, 68, 0.14);
+  --ot-err-text: #f87171;
+  --ot-err-dot: #ef4444;
+
+  --ot-shadow-card: none;
+  --ot-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--ot-surface-subtle);
+  color: var(--ot-ink-primary);
+  font-family: var(--ot-font);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Single-column shell (Origin & focused views) */
+.ot-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--ot-surface-subtle);
+}
+
+.ot-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ot-space-4);
+  min-height: 60px;
+  padding: 0 var(--ot-space-6);
+  border-bottom: 1px solid var(--ot-border-hairline);
+  background: var(--ot-surface-page);
+}
+
+.ot-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--ot-space-3);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ot-brand-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--ot-brand);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.ot-brand-subtitle {
+  color: var(--ot-ink-muted);
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.ot-main {
+  width: 100%;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: var(--ot-space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ot-space-4);
+  flex: 1;
+}
+
+/* Sidebar shell (Control & Client consoles) */
+.ot-workspace {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  background: var(--ot-surface-subtle);
+}
+
+.ot-sidebar {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: var(--ot-surface-page);
+  border-right: 1px solid var(--ot-border-hairline);
+  padding: var(--ot-space-4);
+  gap: var(--ot-space-4);
+}
+
+.ot-sidebar-top {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ot-space-4);
+}
+
+.ot-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ot-nav-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ot-ink-muted);
+  padding: var(--ot-space-2) var(--ot-space-2) var(--ot-space-1);
+}
+
+.ot-nav-item {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ot-space-2);
+  padding: var(--ot-space-2) var(--ot-space-3);
+  border-radius: var(--ot-radius-sm);
+  color: var(--ot-ink-secondary);
+  font-family: var(--ot-font);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ot-nav-item:hover {
+  background: var(--ot-surface-band);
+  color: var(--ot-ink-primary);
+}
+
+.ot-nav-item--active {
+  background: var(--ot-brand-soft);
+  color: var(--ot-brand);
+  font-weight: 600;
+}
+
+.ot-nav-count {
+  font-family: var(--ot-mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: var(--ot-radius-pill);
+  background: var(--ot-surface-band);
+  color: var(--ot-ink-muted);
+}
+
+.ot-nav-item--active .ot-nav-count {
+  background: var(--ot-surface-page);
+  color: var(--ot-brand);
+}
+
+.ot-sidebar-footer {
+  border-top: 1px solid var(--ot-border-hairline);
+  padding-top: var(--ot-space-3);
+  font-size: 12px;
+  color: var(--ot-ink-muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ot-space-1);
+}
+
+.ot-workspace-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ot-topbar {
+  min-height: 60px;
+  padding: 0 var(--ot-space-6);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ot-space-4);
+  background: var(--ot-surface-page);
+  border-bottom: 1px solid var(--ot-border-hairline);
+}
+
+.ot-topbar-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ot-ink-primary);
+}
+
+.ot-content {
+  padding: var(--ot-space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ot-space-4);
+  flex: 1;
+}
+
+/* Cards */
+.ot-card {
+  background: var(--ot-surface-card);
+  border: 1px solid var(--ot-border-hairline);
+  border-radius: var(--ot-radius-md);
+  padding: var(--ot-space-4);
+  box-shadow: var(--ot-shadow-card);
+}
+
+.ot-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ot-space-3);
+  margin-bottom: var(--ot-space-3);
+}
+
+.ot-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ot-ink-primary);
+}
+
+/* KPI Strip */
+.ot-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--ot-space-4);
+}
+
+.ot-kpi-card {
+  background: var(--ot-surface-card);
+  border: 1px solid var(--ot-border-hairline);
+  border-radius: var(--ot-radius-md);
+  padding: var(--ot-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ot-space-1);
+}
+
+.ot-kpi-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ot-ink-muted);
+}
+
+.ot-kpi-value {
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ot-ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ot-kpi-meta {
+  font-size: 12px;
+  color: var(--ot-ink-muted);
+}
+
+/* Badges & Status Pills */
+.ot-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--ot-radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid transparent;
+  background: var(--ot-surface-band);
+  color: var(--ot-ink-secondary);
+}
+
+.ot-badge--ok {
+  background: var(--ot-ok-bg);
+  color: var(--ot-ok-text);
+}
+
+.ot-badge--warn {
+  background: var(--ot-warn-bg);
+  color: var(--ot-warn-text);
+}
+
+.ot-badge--err {
+  background: var(--ot-err-bg);
+  color: var(--ot-err-text);
+}
+
+.ot-badge--info {
+  background: var(--ot-brand-soft);
+  color: var(--ot-brand);
+}
+
+.ot-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ot-radius-pill);
+  flex-shrink: 0;
+}
+
+.ot-badge--ok .ot-status-dot { background: var(--ot-ok-dot); }
+.ot-badge--warn .ot-status-dot { background: var(--ot-warn-dot); }
+.ot-badge--err .ot-status-dot { background: var(--ot-err-dot); }
+.ot-badge--info .ot-status-dot { background: var(--ot-brand); }
+
+/* Buttons */
+.ot-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ot-space-2);
+  border: 1px solid var(--ot-border-strong);
+  background: var(--ot-surface-page);
+  color: var(--ot-ink-primary);
+  border-radius: var(--ot-radius-sm);
+  padding: 6px 12px;
+  min-height: 32px;
+  font-family: var(--ot-font);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ot-btn:hover:not(:disabled) {
+  background: var(--ot-surface-band);
+}
+
+.ot-btn--sm {
+  padding: 4px 10px;
+  min-height: 28px;
+  font-size: 12px;
+}
+
+.ot-btn--primary {
+  background: var(--ot-brand);
+  border-color: var(--ot-brand);
+  color: #ffffff;
+}
+
+.ot-btn--primary:hover:not(:disabled) {
+  background: var(--ot-brand-hover);
+  border-color: var(--ot-brand-hover);
+}
+
+.ot-btn--danger {
+  background: var(--ot-err-bg);
+  border-color: var(--ot-border-hairline);
+  color: var(--ot-err-text);
+}
+
+.ot-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Form controls */
+.ot-input {
+  width: 100%;
+  min-height: 38px;
+  padding: 0 var(--ot-space-3);
+  border-radius: var(--ot-radius-sm);
+  border: 1px solid var(--ot-border-strong);
+  background: var(--ot-surface-page);
+  color: var(--ot-ink-primary);
+  font-family: var(--ot-font);
+  font-size: 13px;
+}
+
+.ot-input--mono {
+  font-family: var(--ot-mono);
+}
+
+.ot-input:focus {
+  outline: 2px solid var(--ot-brand-soft);
+  border-color: var(--ot-brand);
+}
+
+/* Tabs */
+.ot-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--ot-radius-md);
+  background: var(--ot-surface-band);
+  border: 1px solid var(--ot-border-hairline);
+}
+
+.ot-tab {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 6px 14px;
+  border-radius: var(--ot-radius-sm);
+  font-family: var(--ot-font);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ot-ink-secondary);
+  cursor: pointer;
+}
+
+.ot-tab--active {
+  background: var(--ot-surface-page);
+  color: var(--ot-ink-primary);
+  box-shadow: var(--ot-shadow-card);
+}
+
+/* Data table */
+.ot-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.ot-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.ot-table th,
+.ot-table td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ot-border-hairline);
+  vertical-align: middle;
+}
+
+.ot-table th {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ot-ink-muted);
+  background: var(--ot-surface-band);
+}
+
+.ot-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.ot-mono {
+  font-family: var(--ot-mono);
+  font-size: 12px;
+}
+
+/* Logs */
+.ot-logs {
+  font-family: var(--ot-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  background: #0f1115;
+  color: #e5e7eb;
+  border: 1px solid var(--ot-border-hairline);
+  border-radius: var(--ot-radius-md);
+  padding: var(--ot-space-3) var(--ot-space-4);
+  max-height: 400px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Empty state */
+.ot-empty {
+  padding: var(--ot-space-6);
+  text-align: center;
+  color: var(--ot-ink-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--ot-space-2);
+}
+
+/* Trace footer (Edge & status surfaces) */
+.ot-trace-footer {
+  min-height: 48px;
+  padding: 0 var(--ot-space-6);
+  border-top: 1px solid var(--ot-border-hairline);
+  background: var(--ot-surface-band);
+  color: var(--ot-ink-muted);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ot-space-4);
+  flex-wrap: wrap;
+}
+
+.ot-trace-items {
+  display: flex;
+  align-items: center;
+  gap: var(--ot-space-4);
+  font-family: var(--ot-mono);
+}
+
+/* Responsive */
+@media (max-width: 840px) {
+  .ot-workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .ot-sidebar {
+    border-right: 0;
+    border-bottom: 1px solid var(--ot-border-hairline);
+  }
+
+  .ot-header,
+  .ot-topbar,
+  .ot-content,
+  .ot-main,
+  .ot-trace-footer {
+    padding-left: var(--ot-space-4);
+    padding-right: var(--ot-space-4);
+  }
+}

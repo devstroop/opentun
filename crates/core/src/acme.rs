@@ -2138,6 +2138,13 @@ fn write_private_file(path: &std::path::Path, data: &[u8]) -> anyhow::Result<()>
             .mode(0o600)
             .open(path)?;
         f.write_all(data)?;
+        f.flush()?;
+        // Ensure permissions are tightened even when overwriting an existing file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
     #[cfg(not(unix))]

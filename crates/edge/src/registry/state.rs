@@ -111,6 +111,10 @@ pub struct EdgeState {
     pub admin_registry: opentun_control::admin::Registry,
     /// Multi-PoP mesh state.
     pub mesh: Arc<crate::mesh::Mesh>,
+    /// Active authenticated mesh transport runtime (when enabled).
+    pub mesh_runtime: Arc<arc_swap::ArcSwapOption<crate::mesh::MeshRuntime>>,
+    /// Configured maximum cross-PoP forwarding hops.
+    pub mesh_max_hops: Arc<std::sync::atomic::AtomicU8>,
     /// Peer list (PoP endpoints).
     pub peers: Arc<std::sync::Mutex<Vec<crate::mesh::Peer>>>,
     /// Anycast address for this edge.
@@ -267,6 +271,10 @@ impl EdgeState {
             edge_registry: shared_edge_registry,
             admin_registry,
             mesh,
+            mesh_runtime: Arc::new(arc_swap::ArcSwapOption::empty()),
+            mesh_max_hops: Arc::new(std::sync::atomic::AtomicU8::new(
+                opentun_core::mesh::DEFAULT_MAX_HOPS,
+            )),
             peers,
             anycast_address,
             anycast_addr,
@@ -489,6 +497,10 @@ impl EdgeState {
             *state.anycast_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
             state.mesh.set_anycast_address(a.clone());
         }
+        state.mesh_max_hops.store(
+            config.resolved_mesh_max_hops(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         state
     }
 

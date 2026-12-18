@@ -754,3 +754,221 @@ pub fn load_persisted_state(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_edge(id: &str, pop: &str, url: &str, enabled: bool) -> EdgeRecord {
+        EdgeRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            pop_id: pop.to_string(),
+            admin_url: url.to_string(),
+            admin_token: Some("tok".to_string()),
+            ca_pem: None,
+            source: "manual".to_string(),
+            enabled,
+            created_at_epoch_secs: 100,
+        }
+    }
+
+    #[test]
+    fn normalize_and_validate_helpers() {
+        assert_eq!(normalize_edge_id("  Pop_One.EU "), "pop_one-eu");
+        assert_eq!(normalize_edge_id("---"), "");
+
+        assert_eq!(
+            normalize_admin_url("10.0.0.1:9090/"),
+            Some("https://10.0.0.1:9090".to_string())
+        );
+        assert_eq!(
+            normalize_admin_url("http://127.0.0.1:9090/"),
+            Some("http://127.0.0.1:9090".to_string())
+        );
+        assert_eq!(normalize_admin_url("   "), None);
+
+        assert!(validate_ca_pem(Some("not a pem")).is_err());
+        assert!(validate_ca_pem(None).is_ok());
+    }
+
+    #[test]
+    fn edge_directory_crud_and_snapshot_version() {
+        let dir = EdgeDirectory::new();
+        assert_eq!(dir.current_snapshot_version(), 1);
+        dir.set_snapshot_version(5);
+        assert_eq!(dir.current_snapshot_version(), 5);
+        assert_eq!(dir.next_snapshot_version(), 5);
+        assert_eq!(dir.current_snapshot_version(), 6);
+
+        let e1 = dir
+            .create_unique(mk_edge("Edge.1", "pop-1", "edge1.internal:9090", true))
+            .unwrap();
+        assert_eq!(e1.record.id, "edge-1");
+        assert_eq!(e1.record.admin_url, "edge1.internal:9090");
+        assert_eq!(e1.runtime.status, "pending");
+        assert!(dir.contains_id("edge-1"));
+
+        // Duplicate normalized ID rejected by create_unique
+        assert!(dir
+            .create_unique(mk_edge("edge-1", "pop-1", "edge1.internal:9090", true))
+            .is_err());
+
+        // Update via upsert preserves created_at and updates fields
+        let updated = dir.upsert(mk_edge(
+            "edge-1",
+            "pop-1",
+            "https://edge1.internal:9443",
+            false,
+        ));
+        assert_eq!(updated.record.created_at_epoch_secs, 100);
+        assert!(!updated.record.enabled);
+        assert_eq!(updated.runtime.status, "disabled");
+
+        // Remove
+        assert!(dir.remove("edge-1").is_some());
+        assert!(!dir.contains_id("edge-1"));
+    }
+
+    #[test]
+    fn aggregated_tunnels_and_connections_skip_non_live_edges() {
+        let dir = EdgeDirectory::new();
+        dir.upsert(mk_edge("e-online", "pop-a", "https://a:9090", true));
+        dir.upsert(mk_edge("e-unreach", "pop-b", "https://b:9090", true));
+        dir.upsert(mk_edge("e-disabled", "pop-c", "https://c:9090", false));
+
+        let mut rt_online = EdgeRuntimeStatus {
+            status: "online".to_string(),
+            tunnels: vec![serde_json::json!({"tunnel_id": "t1", "status": "active"})],
+            connections: vec![serde_json::json!({"id": "c1", "tunnel_id": "t1"})],
+            ..Default::default()
+        };
+        dir.update_runtime("e-online", rt_online.clone());
+
+        rt_online.status = "unreachable".to_string();
+        dir.update_runtime("e-unreach", rt_online);
+
+        let tuns = dir.aggregated_tunnels();
+        assert_eq!(tuns.len(), 1);
+        assert_eq!(tuns[0]["tunnel_id"], "t1");
+
+        let conns = dir.aggregated_connections();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0]["id"], "c1");
+    }
+
+    #[test]
+    fn register_detected_peers_dedups_and_marks_disabled() {
+        let dir = EdgeDirectory::new();
+        dir.upsert(mk_edge("e1", "pop-1", "https://10.0.0.1:9090", true));
+
+        let peers = vec![
+            serde_json::json!({"pop_id": "pop-1", "addr": "https://10.0.0.1:9090"}),
+            serde_json::json!({"pop_id": "pop-2", "addr": "10.0.0.2:9090", "region": "eu-west"}),
+            serde_json::json!({"pop_id": "pop-2", "addr": "10.0.0.2:9090"}),
+        ];
+        dir.register_detected_peers(&peers);
+        let list = dir.list();
+        assert_eq!(list.len(), 2);
+        let p2 = dir.get("pop-2").unwrap();
+        assert!(!p2.record.enabled);
+        assert_eq!(p2.record.source, "detected");
+        assert_eq!(p2.runtime.status, "disabled");
+    }
+
+    #[test]
+    fn save_and_load_persisted_state_round_trips() {
+        let path =
+            std::env::temp_dir().join(format!("opentun-control-state-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let reg = super::super::registry::Registry::new();
+        let es = crate::ControlState::new();
+        let tid = [0x33u8; 16];
+        reg.register_provisioned_tunnel(tid, "tun-1".into(), "acme".into(), "ot_orig_1");
+        es.hostname_to_tunnel.insert("api.acme.test".into(), tid);
+
+        let dir = EdgeDirectory::new();
+        dir.set_snapshot_version(42);
+        dir.upsert(mk_edge("edge-a", "pop-a", "https://a.internal:9090", true));
+
+        save_persisted_state(&path, &reg, Some(&es), &dir).unwrap();
+
+        let reg2 = super::super::registry::Registry::new();
+        let es2 = crate::ControlState::new();
+        let dir2 = EdgeDirectory::new();
+        load_persisted_state(&path, &reg2, Some(&es2), &dir2).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(dir2.current_snapshot_version(), 42);
+        assert!(dir2.contains_id("edge-a"));
+        assert_eq!(reg2.provisioned_tunnels().len(), 1);
+        assert_eq!(
+            es2.hostname_to_tunnel.get("api.acme.test").map(|v| *v),
+            Some(tid)
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_and_sync_edge_handles_disabled_and_live_mock_edge() {
+        let mut entry = EdgeEntry {
+            record: mk_edge("e-dis", "pop-d", "https://127.0.0.1:1", false),
+            runtime: EdgeRuntimeStatus::default(),
+        };
+        let rt_dis = poll_and_sync_edge(&entry, None).await;
+        assert_eq!(rt_dis.status, "disabled");
+
+        // Spin up a minimal mock edge admin server
+        let app = axum::Router::new()
+            .route(
+                "/admin/status",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "pop_id": "pop-m",
+                        "tunnel_count": 1,
+                        "connection_count": 2,
+                        "draining": false,
+                        "applied_snapshot_version": 5
+                    }))
+                }),
+            )
+            .route(
+                "/admin/tunnels",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!([{"tunnel_id": "t1"}]))
+                }),
+            )
+            .route(
+                "/admin/connections",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([{"id": "c1"}])) }),
+            )
+            .route(
+                "/admin/peers",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({ "peers": [] })) }),
+            )
+            .route(
+                "/admin/snapshot",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({ "ok": true, "applied_version": 5 }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        entry.record.enabled = true;
+        entry.record.admin_url = format!("http://{addr}");
+        let snap = opentun_proto::EdgeSnapshot {
+            version: 5,
+            ..Default::default()
+        };
+        let rt = poll_and_sync_edge(&entry, Some(&snap)).await;
+        assert_eq!(rt.status, "online");
+        assert!(rt.last_error.is_none());
+        assert_eq!(rt.tunnels.len(), 1);
+        assert_eq!(rt.connections.len(), 1);
+        assert_eq!(rt.applied_snapshot_version, Some(5));
+    }
+}

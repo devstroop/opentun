@@ -1,6 +1,7 @@
 #![allow(deprecated, clippy::while_let_loop)]
 //! Control plane for opentun: admin API, tenant/token authority, OIDC/RBAC/ACME, audit log, K8s sync.
 pub mod admin;
+pub mod dns_acme;
 pub mod k8s;
 pub mod policy;
 pub mod ui;
@@ -75,6 +76,9 @@ pub struct ControlState {
     pub hostname_tenants: Arc<DashMap<String, String>>,
     pub tenant_hostname_to_tunnel: Arc<DashMap<String, TenantHostMap>>,
     pub connection_tenants: Arc<DashMap<[u8; 16], String>>,
+    pub cert_store: Arc<dns_acme::ControlCertStore>,
+    #[cfg(feature = "acme")]
+    pub dns_manager: Arc<arc_swap::ArcSwapOption<dns_acme::ControlDnsManager>>,
 }
 
 impl ControlState {
@@ -85,7 +89,20 @@ impl ControlState {
             hostname_tenants: Arc::new(DashMap::new()),
             tenant_hostname_to_tunnel: Arc::new(DashMap::new()),
             connection_tenants: Arc::new(DashMap::new()),
+            cert_store: Arc::new(dns_acme::ControlCertStore::new()),
+            #[cfg(feature = "acme")]
+            dns_manager: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
+    }
+
+    #[cfg(feature = "acme")]
+    pub fn set_dns_manager(&self, manager: Arc<dns_acme::ControlDnsManager>) {
+        self.dns_manager.store(Some(manager));
+    }
+
+    #[cfg(feature = "acme")]
+    pub fn dns_manager(&self) -> Option<Arc<dns_acme::ControlDnsManager>> {
+        self.dns_manager.load_full()
     }
 }
 

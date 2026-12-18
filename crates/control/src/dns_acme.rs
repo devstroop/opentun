@@ -382,6 +382,13 @@ impl ControlCertStore {
                 !e.domains.iter().any(|d| norm_domains.contains(d))
             }
         });
+        if let Some(pd) = &g.primary_domains {
+            if norm_domains.is_empty() {
+                g.primary_domains = None;
+            } else if pd.iter().any(|d| norm_domains.contains(d)) {
+                g.primary_domains = Some(norm_domains);
+            }
+        }
         g.entries.push(entry);
     }
 

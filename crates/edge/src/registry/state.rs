@@ -141,6 +141,8 @@ pub struct EdgeState {
     /// DNS names currently installed into `eyeball_resolver` from Control
     /// `EdgeSnapshot.certs`, tracked so retired certs can be atomically removed.
     pub control_synced_cert_hosts: Arc<Mutex<Vec<String>>>,
+    /// Whether Control `EdgeSnapshot.certs` currently owns the eyeball default certificate.
+    pub control_synced_cert_default: Arc<std::sync::atomic::AtomicBool>,
     /// Opt-in dynamic public port pool range (start, end) for no-hostname/raw-TCP tunnels.
     pub public_port_range: Option<(u16, u16)>,
     /// Allocated dynamic public ports: port -> tunnel id.
@@ -290,6 +292,7 @@ impl EdgeState {
             snapshot_guard: std::sync::Arc::new(opentun_core::SnapshotVersionGuard::default()),
             control_synced_hosts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             control_synced_cert_hosts: Arc::new(Mutex::new(Vec::new())),
+            control_synced_cert_default: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             public_port_range: None,
             public_port_allocations: Arc::new(DashMap::new()),
             public_port_for_tunnel,

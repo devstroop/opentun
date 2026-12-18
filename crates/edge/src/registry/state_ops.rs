@@ -650,15 +650,21 @@ impl EdgeState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
+        let had_control_default = self
+            .control_synced_cert_default
+            .load(std::sync::atomic::Ordering::SeqCst);
+
         let Some(bundle) = bundle else {
-            if !synced_cert_hosts.is_empty() {
+            if !synced_cert_hosts.is_empty() || had_control_default {
                 self.eyeball_resolver.replace_hosts_and_default(
                     &synced_cert_hosts,
                     Vec::new(),
                     None,
-                    true,
+                    had_control_default,
                 );
                 synced_cert_hosts.clear();
+                self.control_synced_cert_default
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 tracing::info!(
                     version = snap.version.max(snap.snapshot_version),
                     "retired all control-synced eyeball TLS certificates from empty snapshot bundle"
@@ -735,13 +741,16 @@ impl EdgeState {
             .iter()
             .flat_map(|(names, _)| names.iter().map(|n| n.to_lowercase()))
             .collect();
+        let has_default = default_key.is_some();
         self.eyeball_resolver.replace_hosts_and_default(
             &synced_cert_hosts,
             parsed_entries,
             default_key,
-            false,
+            had_control_default && !has_default,
         );
         *synced_cert_hosts = new_hosts;
+        self.control_synced_cert_default
+            .store(has_default, std::sync::atomic::Ordering::SeqCst);
 
         if loaded > 0 {
             tracing::info!(

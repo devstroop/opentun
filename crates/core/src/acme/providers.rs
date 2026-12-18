@@ -406,6 +406,7 @@ impl CloudflareDnsProvider {
             }
         }
         let base = self.base_url.trim_end_matches('/');
+        let mut last_transport_err: Option<String> = None;
         for c in &candidates {
             let encoded = percent_encode(c);
             let url = format!("{base}/zones?name={encoded}&status=active");
@@ -419,10 +420,8 @@ impl CloudflareDnsProvider {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    if let Some(z) = &self.zone_id {
-                        return Ok(z.clone());
-                    }
-                    return Err(DnsError(e.to_string()));
+                    last_transport_err = Some(e.to_string());
+                    continue;
                 }
             };
             if !resp.status().is_success() {
@@ -449,6 +448,9 @@ impl CloudflareDnsProvider {
         }
         if let Some(z) = &self.zone_id {
             return Ok(z.clone());
+        }
+        if let Some(err) = last_transport_err {
+            return Err(DnsError(err));
         }
         Err(DnsError("cloudflare zone_id not configured".into()))
     }

@@ -2170,4 +2170,168 @@ mod tests {
         assert!(summary.is_degraded());
         assert!(summary.is_partitioned());
     }
+
+    #[cfg(feature = "dev-tls")]
+    #[tokio::test]
+    async fn server_handles_ping_gossip_conflict_loop_and_pool_eviction() {
+        opentun_core::tls::install_crypto();
+        let state = Arc::new(EdgeState::new());
+        let auth = MeshAuthConfig::dev_with_token(Some("tok".into()));
+        let server_rt = Arc::new(MeshRuntime::new(auth.clone(), 2, Duration::from_secs(5)));
+        let shutdown = opentun_core::CancellationToken::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _srv = server_rt.spawn_server(listener, state.clone(), shutdown.clone());
+        let addr_str = addr.to_string();
+
+        let client_rt = MeshRuntime::new(auth.clone(), 2, Duration::from_secs(5));
+
+        // 1. GossipProbe with wrong token -> 401
+        let (gen1, mut s1) = client_rt
+            .pool
+            .open_stream_with_gen(&addr_str)
+            .await
+            .unwrap();
+        assert_eq!(client_rt.pool.pooled_count(), 1);
+        write_mesh_frame(
+            &mut s1,
+            &MeshRequest::GossipProbe {
+                auth: MeshAuth {
+                    token: Some("wrong".into()),
+                },
+                pop_id: "pop-b".into(),
+                region: None,
+                mesh_addr: None,
+                load: 0,
+                tunnels: vec![],
+                hostnames: BTreeMap::new(),
+                peers: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let r1: MeshResponse = read_mesh_frame(&mut s1).await.unwrap();
+        assert!(matches!(r1, MeshResponse::Error { code: 401, .. }));
+
+        // 2. GossipProbe with valid token (reuses pooled Yamux session) -> registers pop-b & returns GossipAck
+        let (gen2, mut s2) = client_rt
+            .pool
+            .open_stream_with_gen(&addr_str)
+            .await
+            .unwrap();
+        assert_eq!(gen1, gen2);
+        write_mesh_frame(
+            &mut s2,
+            &MeshRequest::GossipProbe {
+                auth: auth.outbound_auth(),
+                pop_id: "pop-b".into(),
+                region: Some("eu".into()),
+                mesh_addr: Some("10.0.0.9:7844".into()),
+                load: 1,
+                tunnels: vec!["t1".into()],
+                hostnames: BTreeMap::new(),
+                peers: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let r2: MeshResponse = read_mesh_frame(&mut s2).await.unwrap();
+        assert!(matches!(r2, MeshResponse::GossipAck { .. }));
+
+        // 3. GossipProbe with conflicting address for pop-b -> 403
+        let mut s4 = client_rt.pool.open_stream(&addr_str).await.unwrap();
+        write_mesh_frame(
+            &mut s4,
+            &MeshRequest::GossipProbe {
+                auth: auth.outbound_auth(),
+                pop_id: "pop-b".into(),
+                region: None,
+                mesh_addr: Some("10.0.0.10:7844".into()),
+                load: 0,
+                tunnels: vec![],
+                hostnames: BTreeMap::new(),
+                peers: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let r4: MeshResponse = read_mesh_frame(&mut s4).await.unwrap();
+        assert!(matches!(r4, MeshResponse::Error { code: 403, .. }));
+
+        // 4. Inbound ForwardHttp & ForwardTcp with looped guard -> 508
+        let mut looped = MeshForwardGuard::new(2);
+        looped.visited.push(state.pop_location());
+
+        let mut s5 = client_rt.pool.open_stream(&addr_str).await.unwrap();
+        write_mesh_frame(
+            &mut s5,
+            &MeshRequest::ForwardHttp {
+                auth: auth.outbound_auth(),
+                guard: looped.clone(),
+                tunnel_id: None,
+                host: "app.example.com".into(),
+                forwarded_proto: "https".into(),
+                method: "GET".into(),
+                uri: "/".into(),
+                headers: vec![],
+                body: vec![],
+                is_upgrade: false,
+            },
+        )
+        .await
+        .unwrap();
+        let r5: MeshResponse = read_mesh_frame(&mut s5).await.unwrap();
+        assert!(matches!(r5, MeshResponse::Error { code: 508, .. }));
+
+        let mut s6 = client_rt.pool.open_stream(&addr_str).await.unwrap();
+        write_mesh_frame(
+            &mut s6,
+            &MeshRequest::ForwardTcp {
+                auth: auth.outbound_auth(),
+                guard: looped.clone(),
+                tunnel_id: None,
+                routing_key: None,
+                target_host: "127.0.0.1".into(),
+                target_port: 80,
+                raw_stream: true,
+            },
+        )
+        .await
+        .unwrap();
+        let r6: MeshResponse = read_mesh_frame(&mut s6).await.unwrap();
+        assert!(matches!(r6, MeshResponse::Error { code: 508, .. }));
+
+        // 5. Outbound LoopDetected on forward_http & forward_tcp
+        assert!(matches!(
+            client_rt
+                .forward_http(
+                    &state,
+                    None,
+                    "app.example.com",
+                    "https",
+                    "GET",
+                    "/",
+                    vec![],
+                    vec![],
+                    false,
+                    &looped,
+                )
+                .await,
+            Err(MeshForwardError::LoopDetected(_))
+        ));
+        assert!(matches!(
+            client_rt
+                .forward_tcp(&state, None, None, "127.0.0.1".into(), 80, true, &looped)
+                .await,
+            Err(MeshForwardError::LoopDetected(_))
+        ));
+
+        // 6. evict_generation with wrong gen keeps entry, matching gen removes it
+        client_rt.pool.evict_generation(&addr_str, gen1 + 99);
+        assert_eq!(client_rt.pool.pooled_count(), 1);
+        client_rt.pool.evict_generation(&addr_str, gen1);
+        assert_eq!(client_rt.pool.pooled_count(), 0);
+
+        shutdown.cancel();
+    }
 }

@@ -77,6 +77,7 @@ pub struct ControlState {
     pub tenant_hostname_to_tunnel: Arc<DashMap<String, TenantHostMap>>,
     pub connection_tenants: Arc<DashMap<[u8; 16], String>>,
     pub cert_store: Arc<dns_acme::ControlCertStore>,
+    pub(crate) hostname_reconcile_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "acme")]
     pub dns_manager: Arc<arc_swap::ArcSwapOption<dns_acme::ControlDnsManager>>,
 }
@@ -90,6 +91,7 @@ impl ControlState {
             tenant_hostname_to_tunnel: Arc::new(DashMap::new()),
             connection_tenants: Arc::new(DashMap::new()),
             cert_store: Arc::new(dns_acme::ControlCertStore::new()),
+            hostname_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(feature = "acme")]
             dns_manager: Arc::new(arc_swap::ArcSwapOption::empty()),
         }

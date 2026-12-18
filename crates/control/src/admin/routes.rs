@@ -914,6 +914,7 @@ pub(super) async fn update_hostname_mappings(
     };
     let body = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
     let updates = parse_hostname_mapping_updates(&body);
+    let _reconcile_guard = es.hostname_reconcile_lock.lock().await;
     #[cfg(feature = "acme")]
     let before_hosts: std::collections::HashSet<String> = es
         .hostname_to_tunnel
@@ -952,6 +953,7 @@ pub(super) async fn update_hostname_mappings(
         Some(format!("applied={applied}")),
     );
     persist_control_state_if_configured(&state);
+    drop(_reconcile_guard);
 
     #[cfg(feature = "acme")]
     if let Some(report) = dns_report {

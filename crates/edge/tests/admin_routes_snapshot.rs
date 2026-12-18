@@ -44,7 +44,9 @@ async fn admin_rest_routes_smoke() {
     let client = reqwest::Client::new();
 
     // Basic health/version endpoints.
-    for path in ["/ping", "/health", "/healthz", "/ready", "/readyz", "/version"] {
+    for path in [
+        "/ping", "/health", "/healthz", "/ready", "/readyz", "/version",
+    ] {
         let resp = client
             .get(format!("{}{}", base, path))
             .send()
@@ -107,7 +109,11 @@ async fn admin_rest_routes_smoke() {
     }
 
     // Deprecated /admin/* aliases still return JSON with Deprecation header.
-    for path in ["/admin/tunnels", "/admin/registry", "/admin/diagnostics/bundle"] {
+    for path in [
+        "/admin/tunnels",
+        "/admin/registry",
+        "/admin/diagnostics/bundle",
+    ] {
         let resp = client
             .get(format!("{}{}", base, path))
             .send()

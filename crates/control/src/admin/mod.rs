@@ -160,10 +160,7 @@ fn control_api_routes() -> Router {
         .route("/tenants", get(list_tenants_admin))
         .route("/usage", get(list_usage_admin))
         .route("/registry", get(registry_status))
-        .route(
-            "/cordon",
-            get(get_cordon_handler).post(post_cordon_handler),
-        )
+        .route("/cordon", get(get_cordon_handler).post(post_cordon_handler))
         .route("/audit", get(list_audit_handler))
         .route("/diagnostics/bundle", get(diagnostic_bundle_handler))
         .route("/ws", get(admin_ws))

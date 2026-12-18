@@ -1541,7 +1541,9 @@ async fn canonical_api_v1_spa_routes_and_deprecated_admin_aliases() {
             .status(),
         StatusCode::OK
     );
-    assert!(edge_state.hostname_to_tunnel.contains_key("v1.acme.internal"));
+    assert!(edge_state
+        .hostname_to_tunnel
+        .contains_key("v1.acme.internal"));
 
     // 4. Deprecated /admin/* aliases remain functional and include Deprecation + Link headers.
     for (legacy, expected_replacement) in [

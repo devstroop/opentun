@@ -56,6 +56,12 @@ pub struct Args {
     always_use_https: bool,
     #[arg(long, default_value = "", aliases = ["admin-token", "token"])]
     admin_token: String,
+    #[arg(long, aliases = ["admin-cert-path"])]
+    admin_cert: Option<String>,
+    #[arg(long, aliases = ["admin-key-path"])]
+    admin_key: Option<String>,
+    #[arg(long, aliases = ["admin-ca-path"])]
+    admin_ca: Option<String>,
     // Control-sync (outbound to opentun-control)
     #[arg(long, aliases = ["control-sync-endpoint", "control-sync-addr", "control-endpoint", "control-url", "sync-endpoint"])]
     control_sync_endpoint: Option<String>,
@@ -328,23 +334,101 @@ pub async fn run_with_shutdown(
     }
     let state = std::sync::Arc::new(state);
 
-    // Local health / admin surface (/healthz, /readyz, /metrics, /admin/hostname-mappings).
+    // Local health / admin surface (/healthz, /readyz, /metrics, /admin/*).
     let health_state = state.clone();
     let health_token = if args.admin_token.trim().is_empty() {
         None
     } else {
         Some(args.admin_token.clone())
     };
+    let health_pop_id = args
+        .pop_id
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.pop_id.clone()));
+    let health_signing_key = args
+        .control_sync_signing_key
+        .as_deref()
+        .map(|s| {
+            opentun_core::auth::hex_decode_32(s.trim())
+                .map(|b| b.to_vec())
+                .unwrap_or_else(|| s.trim().as_bytes().to_vec())
+        })
+        .unwrap_or_default();
+    let admin_cert = args.admin_cert.clone();
+    let admin_key = args.admin_key.clone();
+    let admin_ca = args.admin_ca.clone();
     let shutdown_health = shutdown.clone();
     let health_handle = tokio::spawn(async move {
-        let app = health::router_with_token_and_loopback(
+        let app = health::router_with_options(
             Some(health_state),
-            health_token,
-            admin_addr.ip().is_loopback(),
+            health::EdgeAdminOptions {
+                admin_token: health_token,
+                allow_unauth_loopback: admin_addr.ip().is_loopback(),
+                pop_id: health_pop_id,
+                signing_key: health_signing_key,
+            },
         );
+        let tls_cfg = match (admin_cert.as_deref(), admin_key.as_deref()) {
+            (Some(cert), Some(key)) => {
+                let read_pem = |p: &str| {
+                    if p.contains("-----BEGIN") {
+                        Ok(p.to_string())
+                    } else {
+                        std::fs::read_to_string(p)
+                    }
+                };
+                let res = (|| -> anyhow::Result<Arc<rustls::ServerConfig>> {
+                    if let Some(ca) = admin_ca.as_deref() {
+                        let cert_pem = read_pem(cert)?;
+                        let key_pem = read_pem(key)?;
+                        let ca_pem = read_pem(ca)?;
+                        opentun_core::tls::control_sync_mtls_server_config(
+                            &ca_pem, &cert_pem, &key_pem,
+                        )
+                    } else {
+                        opentun_core::tls::prod_server_config(
+                            std::path::Path::new(cert),
+                            std::path::Path::new(key),
+                            None,
+                        )
+                    }
+                })();
+                match res {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        tracing::error!(%e, "failed to load admin TLS config");
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
         match tokio::net::TcpListener::bind(admin_addr).await {
             Ok(listener) => {
-                if let Err(e) = axum::serve(listener, app)
+                if let Some(tls_cfg) = tls_cfg {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+                    loop {
+                        tokio::select! {
+                            _ = shutdown_health.cancelled() => break,
+                            res = listener.accept() => {
+                                let Ok((stream, _)) = res else { continue; };
+                                let acceptor = acceptor.clone();
+                                let app = app.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(tls) = acceptor.accept(stream).await {
+                                        let io = hyper_util::rt::TokioIo::new(tls);
+                                        let svc = hyper_util::service::TowerToHyperService::new(app);
+                                        let _ = hyper_util::server::conn::auto::Builder::new(
+                                            hyper_util::rt::TokioExecutor::new(),
+                                        )
+                                        .serve_connection(io, svc)
+                                        .await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                } else if let Err(e) = axum::serve(listener, app)
                     .with_graceful_shutdown(async move { shutdown_health.cancelled().await })
                     .await
                 {

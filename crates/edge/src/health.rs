@@ -2,13 +2,25 @@
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use crate::registry::EdgeState;
+
+static EDGE_STARTED: OnceLock<Instant> = OnceLock::new();
+
+#[derive(Clone, Default)]
+pub struct EdgeAdminOptions {
+    pub admin_token: Option<String>,
+    pub allow_unauth_loopback: bool,
+    pub pop_id: Option<String>,
+    pub signing_key: Vec<u8>,
+}
 
 pub fn router(state: Option<Arc<EdgeState>>) -> Router {
     router_with_token(state, None)
@@ -23,18 +35,64 @@ pub fn router_with_token_and_loopback(
     admin_token: Option<String>,
     allow_unauth_loopback: bool,
 ) -> Router {
+    router_with_options(
+        state,
+        EdgeAdminOptions {
+            admin_token,
+            allow_unauth_loopback,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions) -> Router {
+    let _ = EDGE_STARTED.get_or_init(Instant::now);
     let st = state.clone();
     let st_status = state.clone();
-    let tok = admin_token.filter(|t| !t.trim().is_empty());
+    let tok = opts.admin_token.filter(|t| !t.trim().is_empty());
+    let allow_loopback = opts.allow_unauth_loopback;
+    let pop_id = opts
+        .pop_id
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "local".to_string());
+    let signing_key = opts.signing_key;
+
     let make_map_handler = || {
         let st = state.clone();
         let tok = tok.clone();
         move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
             let st = st.clone();
             let tok = tok.clone();
-            async move { handle_hostname_mappings(st, tok, allow_unauth_loopback, headers, body).await }
+            async move { handle_hostname_mappings(st, tok, allow_loopback, headers, body).await }
         }
     };
+
+    let st_admin_status = state.clone();
+    let tok_status = tok.clone();
+    let pop_status = pop_id.clone();
+
+    let st_tunnels = state.clone();
+    let tok_tunnels = tok.clone();
+    let pop_tunnels = pop_id.clone();
+
+    let st_conns = state.clone();
+    let tok_conns = tok.clone();
+    let pop_conns = pop_id.clone();
+
+    let st_peers = state.clone();
+    let tok_peers = tok.clone();
+
+    let st_snap = state.clone();
+    let tok_snap = tok.clone();
+    let pop_snap = pop_id.clone();
+    let key_snap = signing_key.clone();
+
+    let st_cordon = state.clone();
+    let tok_cordon = tok.clone();
+
+    let st_drain = state.clone();
+    let tok_drain = tok.clone();
+
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route(
@@ -73,12 +131,395 @@ pub fn router_with_token_and_loopback(
             }),
         )
         .route(
+            "/admin/status",
+            get(move |headers: HeaderMap| {
+                let st = st_admin_status.clone();
+                let tok = tok_status.clone();
+                let pop = pop_status.clone();
+                async move {
+                    if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(build_edge_status(st.as_deref(), &pop)).into_response()
+                }
+            }),
+        )
+        .route(
+            "/admin/tunnels",
+            get(move |headers: HeaderMap| {
+                let st = st_tunnels.clone();
+                let tok = tok_tunnels.clone();
+                let pop = pop_tunnels.clone();
+                async move {
+                    if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(build_edge_tunnels(st.as_deref(), &pop)).into_response()
+                }
+            }),
+        )
+        .route(
+            "/admin/connections",
+            get(move |headers: HeaderMap| {
+                let st = st_conns.clone();
+                let tok = tok_conns.clone();
+                let pop = pop_conns.clone();
+                async move {
+                    if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(build_edge_connections(st.as_deref(), &pop)).into_response()
+                }
+            }),
+        )
+        .route(
+            "/admin/peers",
+            get(move |headers: HeaderMap| {
+                let st = st_peers.clone();
+                let tok = tok_peers.clone();
+                async move {
+                    if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let peers: Vec<serde_json::Value> = st
+                        .as_deref()
+                        .map(|es| {
+                            es.peers_vec()
+                                .into_iter()
+                                .map(|p| {
+                                    let healthy = p.effective_health();
+                                    let latency = p.effective_latency();
+                                    let pop = if p.pop_id.is_empty() { p.pop } else { p.pop_id };
+                                    let addr = if p.url.is_empty() { p.addr } else { p.url };
+                                    json!({
+                                        "id": p.id,
+                                        "pop_id": pop,
+                                        "region": p.region,
+                                        "addr": addr,
+                                        "healthy": healthy,
+                                        "latency_ms": latency,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Json(json!({ "peers": peers })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/admin/snapshot",
+            post(
+                move |headers: HeaderMap, Json(snap): Json<opentun_proto::EdgeSnapshot>| {
+                    let st = st_snap.clone();
+                    let tok = tok_snap.clone();
+                    let pop = pop_snap.clone();
+                    let key = key_snap.clone();
+                    async move {
+                        if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        handle_snapshot_push(st.as_deref(), &pop, &key, allow_loopback, snap)
+                    }
+                },
+            ),
+        )
+        .route(
+            "/admin/cordon",
+            post(
+                move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
+                    let st = st_cordon.clone();
+                    let tok = tok_cordon.clone();
+                    async move {
+                        if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let Some(es) = st else {
+                            return Json(json!({ "ok": true, "cordoned": false })).into_response();
+                        };
+                        let desired = body
+                            .as_ref()
+                            .and_then(|b| b.0.get("cordoned").and_then(|v| v.as_bool()))
+                            .unwrap_or_else(|| !es.is_cordoned());
+                        es.set_cordoned(desired);
+                        Json(json!({ "ok": true, "cordoned": es.is_cordoned() })).into_response()
+                    }
+                },
+            ),
+        )
+        .route(
+            "/admin/drain",
+            post(
+                move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
+                    let st = st_drain.clone();
+                    let tok = tok_drain.clone();
+                    async move {
+                        if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let Some(es) = st else {
+                            return Json(json!({ "ok": true, "draining": [] })).into_response();
+                        };
+                        let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+                        if let Some(tid) = payload.get("tunnel_id").and_then(|v| v.as_str()) {
+                            let drain = payload
+                                .get("draining")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            if drain {
+                                es.drain_tunnel(tid);
+                            } else {
+                                es.undrain_tunnel(tid);
+                            }
+                        } else {
+                            let drain = payload
+                                .get("draining")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            es.set_cordoned(drain);
+                            for t in es.admin_registry.snapshot() {
+                                if drain {
+                                    es.drain_tunnel(t.tunnel_id.as_str());
+                                } else {
+                                    es.undrain_tunnel(t.tunnel_id.as_str());
+                                }
+                            }
+                        }
+                        Json(json!({
+                            "ok": true,
+                            "cordoned": es.is_cordoned(),
+                            "draining": es.draining_tunnels(),
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
+        )
+        .route(
             "/admin/hostname-mappings",
             axum::routing::post(make_map_handler())
                 .put(make_map_handler())
                 .patch(make_map_handler())
                 .delete(make_map_handler()),
         )
+}
+
+fn is_authorized(
+    admin_token: Option<&str>,
+    allow_unauth_loopback: bool,
+    headers: &HeaderMap,
+) -> bool {
+    if let Some(expected) = admin_token {
+        let auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            })
+            .or_else(|| headers.get("x-admin-token").and_then(|v| v.to_str().ok()));
+        auth.map(|a| opentun_core::auth::ct_eq_str(a, expected))
+            .unwrap_or(false)
+    } else {
+        allow_unauth_loopback
+    }
+}
+
+fn build_edge_status(es: Option<&EdgeState>, pop_id: &str) -> serde_json::Value {
+    let uptime = EDGE_STARTED.get_or_init(Instant::now).elapsed().as_secs();
+    let Some(es) = es else {
+        return json!({
+            "ok": true,
+            "pop_id": pop_id,
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_seconds": uptime,
+            "applied_snapshot_version": 0,
+            "cordoned": false,
+            "draining": [],
+            "tunnels": 0,
+            "connections": 0,
+            "peers": 0,
+        });
+    };
+    let active = es.admin_registry.snapshot();
+    let mut tunnel_ids: HashSet<String> = active
+        .iter()
+        .map(|t| t.tunnel_id.to_ascii_lowercase())
+        .collect();
+    for entry in es.connections.iter() {
+        tunnel_ids.insert(opentun_control::admin::hex_encode(entry.key()));
+    }
+    for entry in es.conns.iter() {
+        tunnel_ids.insert(opentun_control::admin::hex_encode(entry.key()));
+    }
+    let conn_count: usize = active.iter().map(|t| t.connections.len()).sum();
+    let draining = es.draining_tunnels();
+    json!({
+        "ok": true,
+        "pop_id": pop_id,
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_seconds": uptime,
+        "applied_snapshot_version": es.snapshot_guard.last(),
+        "cordoned": es.is_cordoned(),
+        "draining": draining,
+        "tunnels": tunnel_ids.len(),
+        "connections": conn_count.max(es.connections.len()).max(es.conns.len()),
+        "peers": es.peers_vec().len(),
+    })
+}
+
+fn build_edge_tunnels(es: Option<&EdgeState>, pop_id: &str) -> Vec<serde_json::Value> {
+    let Some(es) = es else {
+        return Vec::new();
+    };
+    let draining_set: HashSet<String> = es
+        .draining_tunnels()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut hosts_by_tid: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in es.hostname_to_tunnel.iter() {
+        let tid = opentun_control::admin::hex_encode(entry.value());
+        hosts_by_tid
+            .entry(tid)
+            .or_default()
+            .push(entry.key().clone());
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for t in es.admin_registry.snapshot() {
+        let tid_lower = t.tunnel_id.to_ascii_lowercase();
+        seen.insert(tid_lower.clone());
+        let draining = draining_set.contains(&tid_lower);
+        let status = if draining { "draining" } else { "active" };
+        let hosts = hosts_by_tid.remove(&tid_lower).unwrap_or_default();
+        let tenant = t
+            .connections
+            .first()
+            .map(|c| c.tenant.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let remote_peer = t
+            .connections
+            .first()
+            .map(|c| c.remote.clone())
+            .filter(|s| !s.is_empty());
+        out.push(json!({
+            "id": tid_lower,
+            "tunnel_id": tid_lower,
+            "tenant": tenant,
+            "pop_id": pop_id,
+            "connection_count": t.connections.len(),
+            "remote_peer": remote_peer,
+            "public_endpoint": t.public_endpoint,
+            "assigned_port": t.assigned_port,
+            "hostnames": hosts,
+            "draining": draining,
+            "status": status,
+        }));
+    }
+    for entry in es.connections.iter() {
+        let tid = opentun_control::admin::hex_encode(entry.key());
+        if !seen.insert(tid.clone()) {
+            continue;
+        }
+        let draining = draining_set.contains(&tid);
+        let tenant = es
+            .connection_tenants
+            .get(entry.key())
+            .map(|v| v.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let hosts = hosts_by_tid.remove(&tid).unwrap_or_default();
+        out.push(json!({
+            "id": tid,
+            "tunnel_id": tid,
+            "tenant": tenant,
+            "pop_id": pop_id,
+            "connection_count": 1,
+            "remote_peer": null,
+            "public_endpoint": null,
+            "assigned_port": null,
+            "hostnames": hosts,
+            "draining": draining,
+            "status": if draining { "draining" } else { "active" },
+        }));
+    }
+    out
+}
+
+fn build_edge_connections(es: Option<&EdgeState>, pop_id: &str) -> Vec<serde_json::Value> {
+    let Some(es) = es else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in es.admin_registry.snapshot() {
+        let tid = t.tunnel_id.to_ascii_lowercase();
+        for c in &t.connections {
+            let tenant = if c.tenant.is_empty() {
+                "default"
+            } else {
+                &c.tenant
+            };
+            out.push(json!({
+                "id": format!("{pop_id}:{tid}:{}", c.conn_uuid),
+                "tunnel_id": tid,
+                "tenant": tenant,
+                "pop_id": pop_id,
+                "peer": c.remote,
+                "remote": c.remote,
+                "connection_count": 1,
+            }));
+        }
+    }
+    out
+}
+
+fn handle_snapshot_push(
+    es: Option<&EdgeState>,
+    pop_id: &str,
+    signing_key: &[u8],
+    allow_loopback: bool,
+    snap: opentun_proto::EdgeSnapshot,
+) -> axum::response::Response {
+    let Some(es) = es else {
+        return Json(json!({ "ok": true, "pop_id": pop_id, "applied_version": 0 })).into_response();
+    };
+    let version = if snap.version != 0 {
+        snap.version
+    } else {
+        snap.snapshot_version
+    };
+    if signing_key.is_empty() {
+        if !allow_loopback {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "snapshot signing key required for non-loopback admin listener" })),
+            )
+                .into_response();
+        }
+        tracing::warn!("accepting unsigned snapshot on loopback admin listener");
+        if let Err(e) = es.snapshot_guard.accept(version) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        es.sync_provisioned_from_snapshot(&snap);
+        es.snapshot.store(Arc::new(snap));
+    } else if let Err(e) = es.apply_control_snapshot(snap, signing_key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "pop_id": pop_id,
+        "applied_version": es.snapshot_guard.last(),
+    }))
+    .into_response()
 }
 
 async fn handle_hostname_mappings(
@@ -88,22 +529,7 @@ async fn handle_hostname_mappings(
     headers: HeaderMap,
     body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
-    if let Some(expected) = admin_token.as_deref() {
-        let auth = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| {
-                s.strip_prefix("Bearer ")
-                    .or_else(|| s.strip_prefix("bearer "))
-            })
-            .or_else(|| headers.get("x-admin-token").and_then(|v| v.to_str().ok()));
-        let ok = auth
-            .map(|a| opentun_core::auth::ct_eq_str(a, expected))
-            .unwrap_or(false);
-        if !ok {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-    } else if !allow_unauth_loopback {
+    if !is_authorized(admin_token.as_deref(), allow_unauth_loopback, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(es) = state else {
@@ -382,5 +808,120 @@ mod tests {
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
         assert!(state.hostname_to_tunnel.contains_key("app.example.com"));
+    }
+
+    #[tokio::test]
+    async fn edge_admin_status_snapshot_cordon_drain_and_tunnels() {
+        let state = Arc::new(EdgeState::new());
+        let tid = [0x42u8; 16];
+        let tid_hex = opentun_control::admin::hex_encode(&tid);
+        state.registry.register_with_uuid(tid, 0);
+        state.admin_registry.register_connection(
+            tid,
+            opentun_control::admin::ConnectionInfo {
+                conn_uuid: "conn-1".to_string(),
+                tunnel_id: tid_hex.clone(),
+                account_tag: "acme".to_string(),
+                tenant_id: "acme".to_string(),
+                tenant: "acme".to_string(),
+                account_id: "acme".to_string(),
+                account: "acme".to_string(),
+                remote: "127.0.0.1:45000".to_string(),
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let signing_key = vec![0x11u8; 32];
+        let app = router_with_options(
+            Some(state.clone()),
+            EdgeAdminOptions {
+                admin_token: Some("edge-tok".to_string()),
+                allow_unauth_loopback: false,
+                pop_id: Some("pop-test".to_string()),
+                signing_key: signing_key.clone(),
+            },
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let mut snap = opentun_proto::EdgeSnapshot {
+            version: 7,
+            snapshot_version: 7,
+            routes: vec![opentun_proto::RouteMapping {
+                host: "svc.example.com".to_string(),
+                hostname: "svc.example.com".to_string(),
+                tunnel_id: tid,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sig = opentun_core::sign_snapshot(&snap, &signing_key).unwrap();
+        snap.signature = sig.clone();
+        snap.sig = sig;
+        let push = client
+            .post(format!("http://{addr}/admin/snapshot"))
+            .bearer_auth("edge-tok")
+            .json(&snap)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(push.status(), StatusCode::OK);
+        let push_json: serde_json::Value = push.json().await.unwrap();
+        assert_eq!(push_json["applied_version"], 7);
+        assert_eq!(push_json["pop_id"], "pop-test");
+
+        let status: serde_json::Value = client
+            .get(format!("http://{addr}/admin/status"))
+            .bearer_auth("edge-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["pop_id"], "pop-test");
+        assert_eq!(status["applied_snapshot_version"], 7);
+        assert_eq!(status["tunnels"], 1);
+
+        let tunnels: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/admin/tunnels"))
+            .bearer_auth("edge-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tunnels.len(), 1);
+        assert_eq!(tunnels[0]["tunnel_id"], tid_hex);
+        assert_eq!(tunnels[0]["pop_id"], "pop-test");
+
+        let cordon: serde_json::Value = client
+            .post(format!("http://{addr}/admin/cordon"))
+            .bearer_auth("edge-tok")
+            .json(&serde_json::json!({ "cordoned": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cordon["cordoned"], true);
+        assert!(state.is_cordoned());
+
+        let drain: serde_json::Value = client
+            .post(format!("http://{addr}/admin/drain"))
+            .bearer_auth("edge-tok")
+            .json(&serde_json::json!({ "tunnel_id": tid_hex, "draining": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(drain["ok"], true);
+        assert!(state.is_tunnel_draining(tid_hex.as_str()));
     }
 }

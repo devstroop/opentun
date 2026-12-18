@@ -18,6 +18,7 @@ fn make_state() -> Arc<AdminState> {
         edge_state: None,
         edge_addr: None,
         listen_addr: None,
+        edges: opentun_control::admin::EdgeDirectory::new(),
     })
 }
 

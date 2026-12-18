@@ -879,5 +879,32 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
         .hostname_to_tunnel
         .contains_key("bad.acme.internal"));
 
+    let tunnels_resp = send_http(
+        addr,
+        "GET /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(tunnels_resp.starts_with("HTTP/1.1 200"), "{tunnels_resp}");
+    assert!(tunnels_resp.contains(&tid_hex), "{tunnels_resp}");
+
+    let tenants_resp = send_http(
+        addr,
+        "GET /admin/tenants HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(tenants_resp.starts_with("HTTP/1.1 200"), "{tenants_resp}");
+    assert!(tenants_resp.contains("\"tunnels\":1"), "{tenants_resp}");
+
+    let audit_resp = send_http(
+        addr,
+        "GET /admin/audit HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(audit_resp.starts_with("HTTP/1.1 200"), "{audit_resp}");
+    assert!(
+        audit_resp.contains("hostname_mappings.update"),
+        "{audit_resp}"
+    );
+
     srv.abort();
 }

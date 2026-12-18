@@ -11,6 +11,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+type CertIssuedCallback = Arc<dyn Fn(&str, &str, &[String]) + Send + Sync>;
+type IssuedCertPem = (String, String, Vec<String>);
+
 /// ACME provisioner feeding a [`CertResolver`] with hot-reload.
 pub struct AcmeProvisioner {
     config: AcmeConfig,
@@ -20,6 +23,8 @@ pub struct AcmeProvisioner {
     dns01: Arc<Mutex<HashMap<String, Dns01Challenge>>>,
     dns_provider: Arc<Mutex<Option<Arc<dyn DnsProvider>>>>,
     account_thumbprint: Mutex<Option<String>>,
+    last_issued_pem: Arc<Mutex<Option<IssuedCertPem>>>,
+    on_cert_issued: Arc<Mutex<Option<CertIssuedCallback>>>,
 }
 
 impl AcmeProvisioner {
@@ -33,6 +38,8 @@ impl AcmeProvisioner {
             dns01: Arc::new(Mutex::new(HashMap::new())),
             dns_provider: Arc::new(Mutex::new(provider)),
             account_thumbprint: Mutex::new(None),
+            last_issued_pem: Arc::new(Mutex::new(None)),
+            on_cert_issued: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -91,6 +98,26 @@ impl AcmeProvisioner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// Register a callback invoked whenever a certificate is installed via
+    /// [`AcmeProvisioner::install_cert`] (including after ACME DNS-01 issuance).
+    pub fn set_on_cert_issued<F>(&self, cb: F)
+    where
+        F: Fn(&str, &str, &[String]) + Send + Sync + 'static,
+    {
+        *self
+            .on_cert_issued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
+    }
+
+    /// Return the most recently installed PEM certificate, private key, and domain names.
+    pub fn last_issued_cert_pem(&self) -> Option<(String, String, Vec<String>)> {
+        self.last_issued_pem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -491,7 +518,21 @@ impl AcmeProvisioner {
         key_pem: &str,
         names: &[String],
     ) -> anyhow::Result<()> {
-        self.resolver.load_cert_pem(cert_pem, key_pem, names)
+        self.resolver.load_cert_pem(cert_pem, key_pem, names)?;
+        *self
+            .last_issued_pem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((cert_pem.to_string(), key_pem.to_string(), names.to_vec()));
+        let cb = self
+            .on_cert_issued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb(cert_pem, key_pem, names);
+        }
+        Ok(())
     }
 
     /// Alias for install_cert.
@@ -551,31 +592,24 @@ impl AcmeProvisioner {
         }
     }
 
-    /// Return whether a new certificate should be issued/renewed from ACME.
-    pub fn cert_needs_renewal(&self) -> bool {
-        let Some((cert_path, key_path)) = self.output_cert_key_paths() else {
-            return true;
-        };
-        if !cert_path.exists() || !key_path.exists() {
-            return true;
-        }
-        let sans = crate::tls::extract_cert_dns_names_from_path(&cert_path);
-        for d in &self.config.domains {
-            let norm = d.trim().to_ascii_lowercase();
-            if !norm.is_empty() && !sans.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
-                return true;
-            }
-        }
-        let Ok(pem) = std::fs::read(&cert_path) else {
-            return true;
-        };
-        let mut reader = std::io::BufReader::new(pem.as_slice());
+    fn pem_needs_renewal(&self, pem: &[u8], fallback_names: &[String]) -> bool {
+        let mut reader = std::io::BufReader::new(pem);
         let Ok(certs) = rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>() else {
             return true;
         };
         let Some(leaf) = certs.first() else {
             return true;
         };
+        let mut sans = crate::tls::extract_cert_dns_names(leaf.as_ref());
+        if sans.is_empty() {
+            sans = fallback_names.to_vec();
+        }
+        for d in &self.config.domains {
+            let norm = d.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !sans.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                return true;
+            }
+        }
         let Some(not_after) = parse_cert_not_after_unix(leaf.as_ref()) else {
             return true;
         };
@@ -587,6 +621,21 @@ impl AcmeProvisioner {
             .unwrap_or(i64::MAX)
             .saturating_mul(86400);
         not_after <= now.saturating_add(renew_window_secs)
+    }
+
+    /// Return whether a new certificate should be issued/renewed from ACME.
+    pub fn cert_needs_renewal(&self) -> bool {
+        if let Some((cert_path, key_path)) = self.output_cert_key_paths() {
+            if cert_path.exists() && key_path.exists() {
+                if let Ok(pem) = std::fs::read(&cert_path) {
+                    return self.pem_needs_renewal(&pem, &[]);
+                }
+            }
+        }
+        if let Some((cert_pem, _key_pem, names)) = self.last_issued_cert_pem() {
+            return self.pem_needs_renewal(cert_pem.as_bytes(), &names);
+        }
+        true
     }
 
     fn output_cert_key_paths(&self) -> Option<(PathBuf, PathBuf)> {

@@ -264,10 +264,7 @@ impl Default for SniCertResolver {
 }
 
 impl SniCertResolver {
-    pub(crate) fn resolve_for_host(
-        &self,
-        server_name: &str,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+    pub fn resolve_for_host(&self, server_name: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let host = server_name.to_lowercase();
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if let Some(k) = g.hosts.get(&host) {

@@ -1007,6 +1007,124 @@ fn resolve_eyeball_addr(
     Ok(Some(s.parse()?))
 }
 
+fn resolve_signing_key(raw: &str) -> Vec<u8> {
+    let raw_trim = raw.trim();
+    if raw_trim.is_empty() {
+        return Vec::new();
+    }
+    let is_hex = |v: &str| {
+        !v.is_empty() && v.len().is_multiple_of(2) && v.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let s = if is_hex(raw_trim) {
+        raw_trim.to_string()
+    } else if std::path::Path::new(raw_trim).is_file() {
+        match std::fs::read_to_string(raw_trim) {
+            Ok(content) => content.trim().to_string(),
+            Err(e) => {
+                tracing::warn!(path = raw_trim, %e, "failed to read signing key file; failing closed");
+                return Vec::new();
+            }
+        }
+    } else {
+        raw_trim.to_string()
+    };
+    if is_hex(&s) {
+        (0..s.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+            .collect()
+    } else {
+        s.into_bytes()
+    }
+}
+
+fn read_pem(p: &str) -> std::io::Result<String> {
+    if p.contains("-----BEGIN") {
+        Ok(p.to_string())
+    } else {
+        std::fs::read_to_string(p)
+    }
+}
+
 pub async fn run_binary(args: Args) -> anyhow::Result<()> {
     run(args).await
+}
+
+#[cfg(test)]
+mod runtime_unit_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_signing_key_handles_hex_raw_file_and_dir() {
+        assert_eq!(resolve_signing_key(""), Vec::<u8>::new());
+        assert_eq!(
+            resolve_signing_key("  deadbeef  "),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(resolve_signing_key("my-raw-secret"), b"my-raw-secret");
+
+        let dir = std::env::temp_dir().join(format!("opentun-edge-rt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Directory path must not abort startup; treated as literal bytes rather than failing.
+        assert_eq!(
+            resolve_signing_key(dir.to_str().unwrap()),
+            dir.to_str().unwrap().as_bytes()
+        );
+
+        // Unreadable / non-UTF-8 file fails closed to empty key without aborting startup.
+        let bad_file = dir.join("bad.key");
+        std::fs::write(&bad_file, [0xffu8, 0xfe, 0xfd]).unwrap();
+        assert_eq!(
+            resolve_signing_key(bad_file.to_str().unwrap()),
+            Vec::<u8>::new()
+        );
+
+        let hex_file = dir.join("key.hex");
+        std::fs::write(&hex_file, "  cafebabe \n").unwrap();
+        assert_eq!(
+            resolve_signing_key(hex_file.to_str().unwrap()),
+            vec![0xca, 0xfe, 0xba, 0xbe]
+        );
+
+        let raw_file = dir.join("key.txt");
+        std::fs::write(&raw_file, "plain-key-value\n").unwrap();
+        assert_eq!(
+            resolve_signing_key(raw_file.to_str().unwrap()),
+            b"plain-key-value"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pem_supports_inline_and_file() {
+        let inline = "-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----";
+        assert_eq!(read_pem(inline).unwrap(), inline);
+
+        let file =
+            std::env::temp_dir().join(format!("opentun-edge-pem-{}.pem", std::process::id()));
+        std::fs::write(&file, inline).unwrap();
+        assert_eq!(read_pem(file.to_str().unwrap()).unwrap(), inline);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn resolve_eyeball_addr_handles_defaults_and_disabled() {
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            resolve_eyeball_addr(None, None, ip, 8443).unwrap(),
+            Some("127.0.0.1:8443".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_eyeball_addr(Some("off"), None, ip, 8443).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_eyeball_addr(None, Some("disabled"), ip, 8443).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_eyeball_addr(Some("0.0.0.0:9443"), None, ip, 8443).unwrap(),
+            Some("0.0.0.0:9443".parse().unwrap())
+        );
+    }
 }

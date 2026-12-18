@@ -125,4 +125,5 @@ Pass `--ca` (or `--pinned-cert`) for the CA that signed the edge's `:7844` Origi
 ## 5. Verify
 
 - On the control host, check `http://127.0.0.1:17840/healthz` and query `/admin/tunnels` with `Authorization: Bearer <admin-token>` (required when `--admin-token` is set).
-- On each edge PoP, check `http://127.0.0.1:17842/healthz` (and `/readyz` / `/status`), and request `/cdn-cgi/trace` over HTTPS on each regional hostname to confirm its `--pop-id` and cross-PoP forwarding.
+- On each edge PoP, check `http://127.0.0.1:17842/healthz` (and `/readyz` / `/status`), and request `/cdn-cgi/trace` over HTTPS on each regional hostname to confirm the responding `--pop-id`.
+- To verify cross-PoP forwarding, send an HTTPS request to a published tunnel hostname on one PoP while its `opentun-origin` is connected only to a different PoP.

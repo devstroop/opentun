@@ -18,10 +18,8 @@ export interface TunnelRow {
 
 export interface ConnectionRow {
   id?: string;
-  conn_uuid?: string;
   tunnel_id?: string;
   peer?: string;
-  remote?: string;
   transport?: string;
   state?: string;
 }

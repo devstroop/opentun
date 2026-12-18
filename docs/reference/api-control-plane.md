@@ -39,7 +39,7 @@ Most `/api/v1/*` endpoints require an admin token (see `--admin-token`). Loopbac
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/v1/hostname-mappings` | List registered hostname-to-tunnel mappings. |
-| POST/PUT/PATCH/DELETE | `/api/v1/hostname-mappings` | Upsert, replace, or remove hostname mappings (also used by the k8s controller). |
+| POST/PUT/PATCH/DELETE | `/api/v1/hostname-mappings` | Upsert, replace, or remove hostname mappings. |
 
 ### Edges (PoP management)
 
@@ -74,4 +74,4 @@ Most `/api/v1/*` endpoints require an admin token (see `--admin-token`). Loopbac
 
 ## Deprecated aliases
 
-All `/api/v1/*` endpoints are temporarily mirrored under `/admin/*` (plus `/admin/local_configuration`) for backward compatibility. Requests to `/admin/*` emit a server warning log and include `Deprecation: true` and `Link: </api/v1/...>; rel="successor-version"` response headers. Migrate clients to `/api/v1/*` before `/admin/*` is removed in a future release.
+All `/api/v1/*` endpoints are temporarily mirrored under `/admin/*` (plus `/admin/local_configuration`) for backward compatibility (including the k8s controller's `/admin/hostname-mappings` pushes until migrated). Successful (`2xx`) and WebSocket upgrade (`101`) responses from `/admin/*` emit a server warning log and include `Deprecation: true` and `Link: </api/v1/...>; rel="successor-version"` response headers; error responses (`401`, `404`, etc.) do not. Migrate clients to `/api/v1/*` before `/admin/*` is removed in a future release.

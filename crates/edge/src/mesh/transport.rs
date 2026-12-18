@@ -1927,3 +1927,48 @@ async fn send_proto_envelope<T: serde::Serialize>(
     framed.send(Bytes::from(frame)).await.map_err(|_| ())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_inbound_auth_supports_token_or_mtls_and_rejects_wrong_token() {
+        let cfg = MeshAuthConfig {
+            token: Some("mesh-secret".to_string()),
+            token_hash: None,
+            uses_mtls: true,
+            tls_server: opentun_core::tls::dev_server_config(),
+            tls_client: opentun_core::tls::dev_client_config(),
+            server_name: None,
+        };
+        assert!(cfg.verify_inbound_auth(&MeshAuth { token: None }, true));
+        assert!(cfg.verify_inbound_auth(
+            &MeshAuth {
+                token: Some("mesh-secret".to_string())
+            },
+            false
+        ));
+        assert!(!cfg.verify_inbound_auth(
+            &MeshAuth {
+                token: Some("wrong".to_string())
+            },
+            true
+        ));
+        assert!(!cfg.verify_inbound_auth(&MeshAuth { token: None }, false));
+        assert_eq!(cfg.outbound_auth().token.as_deref(), Some("mesh-secret"));
+    }
+
+    #[test]
+    fn parse_tunnel_id_hex_validates_length_and_digits() {
+        assert_eq!(
+            parse_tunnel_id_hex("01010101010101010101010101010101"),
+            Some([0x01; 16])
+        );
+        assert_eq!(parse_tunnel_id_hex("too-short"), None);
+        assert_eq!(
+            parse_tunnel_id_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            None
+        );
+    }
+}

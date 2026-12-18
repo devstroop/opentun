@@ -878,3 +878,345 @@ async fn dns_provider_aliases_hook_and_config_debug_coverage() {
     assert!(dbg.contains("[redacted]"));
     assert!(dbg.contains("[redacted-provider]"));
 }
+
+#[tokio::test]
+async fn dns_provider_upsert_and_delete_record_mock_cloudflare_webhook_and_hook() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. MockDnsProvider upsert / update / delete
+    let mock = MockDnsProvider::new();
+    mock.upsert_dns_record("CNAME", "app.opentun.local", "edge.opentun.local", 120)
+        .await
+        .unwrap();
+    assert_eq!(mock.upsert_count(), 1);
+    assert_eq!(
+        mock.dns_records(),
+        vec![(
+            "CNAME".to_string(),
+            "app.opentun.local".to_string(),
+            "edge.opentun.local".to_string(),
+            120
+        )]
+    );
+    mock.upsert_dns_record("CNAME", "app.opentun.local", "edge2.opentun.local", 60)
+        .await
+        .unwrap();
+    assert_eq!(mock.upsert_count(), 2);
+    assert_eq!(
+        mock.dns_records(),
+        vec![(
+            "CNAME".to_string(),
+            "app.opentun.local".to_string(),
+            "edge2.opentun.local".to_string(),
+            60
+        )]
+    );
+    mock.delete_dns_record("CNAME", "app.opentun.local", Some("edge2.opentun.local"))
+        .await
+        .unwrap();
+    assert_eq!(mock.delete_record_count(), 1);
+    assert!(mock.dns_records().is_empty());
+
+    // 2. CloudflareDnsProvider against mock HTTP server (create -> update -> delete)
+    let cf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cf_addr = cf_listener.local_addr().unwrap();
+    let cf_requests = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let cf_reqs_srv = cf_requests.clone();
+    let cf_srv = tokio::spawn(async move {
+        let mut created = false;
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = cf_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            cf_reqs_srv
+                .lock()
+                .unwrap()
+                .push((method.clone(), path.clone()));
+
+            let body = match method.as_str() {
+                "GET" => {
+                    if created {
+                        serde_json::json!({
+                            "success": true,
+                            "result": [{
+                                "id": "rec-42",
+                                "type": "CNAME",
+                                "name": "app.opentun.local",
+                                "content": "edge.opentun.local",
+                                "comment": "managed-by:opentun-control"
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({"success": true, "result": []}).to_string()
+                    }
+                }
+                "POST" => {
+                    created = true;
+                    serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
+                }
+                "PUT" => {
+                    serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
+                }
+                "DELETE" => {
+                    created = false;
+                    serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
+                }
+                _ => serde_json::json!({"success": false}).to_string(),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cf = CloudflareDnsProvider::new("cf-tok")
+        .with_zone_id("zone-1")
+        .with_base_url(format!("http://{cf_addr}"));
+    cf.upsert_dns_record("CNAME", "app.opentun.local", "edge.opentun.local", 120)
+        .await
+        .unwrap();
+    cf.upsert_dns_record("CNAME", "app.opentun.local", "edge2.opentun.local", 60)
+        .await
+        .unwrap();
+    cf.delete_dns_record("CNAME", "app.opentun.local", None)
+        .await
+        .unwrap();
+    cf_srv.abort();
+    let methods: Vec<String> = cf_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    assert_eq!(methods, vec!["GET", "POST", "GET", "PUT", "GET", "DELETE"]);
+
+    // 3. WebhookDnsProvider upsert + delete
+    let wh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let wh_bodies_srv = wh_bodies.clone();
+    let wh_srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = wh_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+                    wh_bodies_srv.lock().unwrap().push(val);
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        }
+    });
+    let wh = WebhookDnsProvider::new(format!("http://{wh_addr}/dns"));
+    wh.upsert_dns_record("A", "api.opentun.local", "203.0.113.10", 300)
+        .await
+        .unwrap();
+    wh.delete_dns_record("A", "api.opentun.local", Some("203.0.113.10"))
+        .await
+        .unwrap();
+    wh_srv.abort();
+    {
+        let recorded = wh_bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0]["action"], "upsert");
+        assert_eq!(recorded[0]["type"], "A");
+        assert_eq!(recorded[0]["name"], "api.opentun.local");
+        assert_eq!(recorded[0]["value"], "203.0.113.10");
+        assert_eq!(recorded[0]["ttl"], 300);
+        assert_eq!(recorded[1]["action"], "delete");
+        assert_eq!(recorded[1]["name"], "api.opentun.local");
+    }
+
+    // 4. HookDnsProvider env vars
+    let hook = HookDnsProvider::new(
+        r#"test "$OPENTUN_DNS_ACTION" = "upsert" && test "$OPENTUN_DNS_TYPE" = "CNAME" && test "$OPENTUN_DNS_NAME" = "web.opentun.local" && test "$OPENTUN_DNS_VALUE" = "edge.opentun.local" && test "$OPENTUN_DNS_TTL" = "120""#,
+    );
+    hook.upsert_dns_record("CNAME", "web.opentun.local", "edge.opentun.local", 120)
+        .await
+        .unwrap();
+    let hook_del = HookDnsProvider::new(
+        r#"test "$OPENTUN_DNS_ACTION" = "delete" && test "$OPENTUN_DNS_TYPE" = "CNAME" && test "$OPENTUN_DNS_NAME" = "web.opentun.local""#,
+    );
+    hook_del
+        .delete_dns_record("CNAME", "web.opentun.local", None)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn acme_provisioner_in_memory_callback_and_renewal_check() {
+    let resolver = Arc::new(CertResolver::new());
+    let p = AcmeProvisioner::new(AcmeConfig::dns01(), resolver.clone());
+    assert!(p.cert_needs_renewal());
+    assert!(p.last_issued_cert_pem().is_none());
+
+    let seen = Arc::new(std::sync::Mutex::new(
+        Vec::<(String, String, Vec<String>)>::new(),
+    ));
+    let seen_cb = seen.clone();
+    p.set_on_cert_issued(move |cert_pem, key_pem, domains| {
+        seen_cb
+            .lock()
+            .unwrap()
+            .push((cert_pem.to_string(), key_pem.to_string(), domains.to_vec()));
+    });
+
+    let cert = rcgen::generate_simple_self_signed(vec!["*.opentun.local".to_string()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    p.install_cert(&cert_pem, &key_pem, &["*.opentun.local".to_string()])
+        .unwrap();
+
+    assert_eq!(
+        p.last_issued_cert_pem(),
+        Some((
+            cert_pem.clone(),
+            key_pem.clone(),
+            vec!["*.opentun.local".to_string()]
+        ))
+    );
+    assert!(!p.cert_needs_renewal());
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, cert_pem);
+    assert_eq!(calls[0].1, key_pem);
+    assert_eq!(calls[0].2, vec!["*.opentun.local".to_string()]);
+
+    // Even when disk cert_path/key_path are configured but absent, an in-memory
+    // installed certificate satisfies cert_needs_renewal() without redundant renewal.
+    let mut disk_cfg = AcmeConfig::dns01();
+    disk_cfg.domains = vec!["*.opentun.local".to_string()];
+    disk_cfg.cert_path = Some(std::env::temp_dir().join("opentun-missing-cert.pem"));
+    disk_cfg.key_path = Some(std::env::temp_dir().join("opentun-missing-key.pem"));
+    let p_disk = AcmeProvisioner::new(disk_cfg, Arc::new(CertResolver::new()));
+    assert!(p_disk.cert_needs_renewal());
+    p_disk
+        .install_cert(&cert_pem, &key_pem, &["*.opentun.local".to_string()])
+        .unwrap();
+    assert!(!p_disk.cert_needs_renewal());
+}
+
+#[tokio::test]
+async fn cloudflare_ownership_guard_and_multi_zone_resolution() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let seen_srv = seen.clone();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..10 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((method.clone(), path.clone()));
+
+            let body = if method == "GET" && path.starts_with("/zones?name=alpha.test") {
+                serde_json::json!({ "success": true, "result": [{ "id": "zone-alpha" }] })
+                    .to_string()
+            } else if method == "GET" && path.starts_with("/zones?name=") {
+                serde_json::json!({ "success": true, "result": [] }).to_string()
+            } else if method == "GET" && path.contains("name=unmanaged.alpha.test") {
+                serde_json::json!({
+                    "success": true,
+                    "result": [{
+                        "id": "rec-ext",
+                        "type": "CNAME",
+                        "name": "unmanaged.alpha.test",
+                        "content": "external.other.net"
+                    }]
+                })
+                .to_string()
+            } else if method == "GET" {
+                serde_json::json!({ "success": true, "result": [] }).to_string()
+            } else {
+                serde_json::json!({ "success": true, "result": { "id": "rec-new" } }).to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // 1. Static zone_map routes different domains to their respective zones.
+    let mut zone_map = std::collections::HashMap::new();
+    zone_map.insert("beta.test".to_string(), "zone-beta".to_string());
+    let cf_mapped = CloudflareDnsProvider::new("tok")
+        .with_zone_map(zone_map)
+        .with_base_url(format!("http://{addr}"));
+    cf_mapped
+        .upsert_dns_record("CNAME", "app.beta.test", "edge.opentun.local", 120)
+        .await
+        .unwrap();
+
+    // 2. Dynamic GET /zones lookup resolves zone-alpha when zone_id is omitted and caches it.
+    let cf_dynamic = CloudflareDnsProvider::new("tok").with_base_url(format!("http://{addr}"));
+    cf_dynamic
+        .upsert_dns_record("CNAME", "app.alpha.test", "edge.opentun.local", 120)
+        .await
+        .unwrap();
+
+    // 3. Ownership guard refuses to overwrite an unmanaged record with different content.
+    let err = cf_dynamic
+        .upsert_dns_record("CNAME", "unmanaged.alpha.test", "edge.opentun.local", 120)
+        .await
+        .unwrap_err();
+    assert!(err.0.contains("not managed by opentun-control"));
+
+    srv.abort();
+    let reqs = seen.lock().unwrap();
+    assert!(reqs
+        .iter()
+        .any(|(m, p)| m == "POST" && p == "/zones/zone-beta/dns_records"));
+    assert!(reqs
+        .iter()
+        .any(|(m, p)| m == "POST" && p == "/zones/zone-alpha/dns_records"));
+    // /zones lookup for alpha.test happened only once (cached on the second call).
+    assert_eq!(
+        reqs.iter()
+            .filter(|(m, p)| m == "GET" && p.starts_with("/zones?name=alpha.test"))
+            .count(),
+        1
+    );
+}

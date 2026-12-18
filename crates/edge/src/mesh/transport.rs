@@ -2332,7 +2332,7 @@ mod tests {
         client_rt.pool.evict_generation(&addr_str, gen1);
         assert_eq!(client_rt.pool.pooled_count(), 0);
 
-        // 7. Unknown host/tunnel with no peers returns 404/502 over mesh stream
+        // 7. Unknown host/tunnel with no peers returns 503 over mesh stream
         let mut s7 = client_rt.pool.open_stream(&addr_str).await.unwrap();
         write_mesh_frame(
             &mut s7,
@@ -2447,6 +2447,59 @@ mod tests {
         let prober_rt = Arc::new(MeshRuntime::new(auth.clone(), 2, Duration::from_millis(10)));
         let prober_handle = prober_rt.spawn_prober(state.clone(), shutdown.clone());
         tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 11. Outbound forward_http & forward_tcp to live mesh server (addr_str) returning 502/503 -> MeshForwardError::Upstream
+        let fresh_client_rt = MeshRuntime::new(auth.clone(), 2, Duration::from_secs(5));
+        let caller_state = Arc::new(EdgeState::new());
+        caller_state.mesh.set_local_id("pop-caller");
+        caller_state
+            .mesh
+            .add_peer(Peer::new("pop-srv", addr_str.clone()));
+        caller_state.mesh.replace_pop_placements(
+            "pop-srv",
+            &[opentun_core::auth::hex_encode(&[0x77u8; 16])],
+            &BTreeMap::from([(
+                "missing-on-srv.example".to_string(),
+                opentun_core::auth::hex_encode(&[0x77u8; 16]),
+            )]),
+        );
+        let http_err = fresh_client_rt
+            .forward_http(
+                &caller_state,
+                None,
+                "missing-on-srv.example",
+                "https",
+                "GET",
+                "/",
+                vec![],
+                vec![],
+                false,
+                &MeshForwardGuard::new(2),
+            )
+            .await;
+        match &http_err {
+            Err(MeshForwardError::Upstream(m)) => {
+                assert!(m.contains("502: no origin available"), "http m={m}")
+            }
+            _ => panic!("expected Upstream, got http_err={:?}", http_err.is_ok()),
+        }
+        let tcp_err = fresh_client_rt
+            .forward_tcp(
+                &caller_state,
+                Some([0x77u8; 16]),
+                None,
+                "127.0.0.1".into(),
+                80,
+                true,
+                &MeshForwardGuard::new(2),
+            )
+            .await;
+        match &tcp_err {
+            Err(MeshForwardError::Upstream(m)) => {
+                assert!(m.contains("502") || m.contains("503"), "tcp m={m}")
+            }
+            _ => panic!("expected Upstream, got tcp_err={:?}", tcp_err.is_ok()),
+        }
 
         shutdown.cancel();
         let _ = prober_handle.await;

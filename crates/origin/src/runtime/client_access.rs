@@ -290,6 +290,7 @@ pub(super) async fn dispatch_client_access_stream(
     target: &str,
     ingress: Option<SharedIngress>,
     shutdown: &opentun_core::CancellationToken,
+    zero_copy: bool,
 ) {
     let Some(ing) = ingress else {
         bridge_raw_tcp_stream(qs, target, shutdown).await;
@@ -354,7 +355,8 @@ pub(super) async fn dispatch_client_access_stream(
                 {
                     let stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin> =
                         Box::new(qs);
-                    crate::proxy::handle_predecoded_http_request(head, stream, ing, false).await;
+                    crate::proxy::handle_predecoded_http_request(head, stream, ing, zero_copy)
+                        .await;
                 } else {
                     let _ = qs.send.finish();
                 }
@@ -484,7 +486,8 @@ pub(super) async fn run_client_access_session(
         let resp_env: Envelope =
             opentun_proto::decode(&payload).map_err(|e| SessionOutcomeErr::Retry(e.into()))?;
         let resp = validate_registration_response(resp_env)?;
-        tracing::info!(?resp, assigned_port = ?resp.assigned_port, "registered");
+        let zero_copy = resp.capabilities & opentun_proto::ZERO_COPY != 0;
+        tracing::info!(?resp, zero_copy, assigned_port = ?resp.assigned_port, "registered");
         backoff.reset();
         drop(send);
         drop(recv);
@@ -520,6 +523,7 @@ pub(super) async fn run_client_access_session(
                                     &target,
                                     stream_ingress,
                                     &stream_shutdown,
+                                    zero_copy,
                                 )
                                 .await;
                             });

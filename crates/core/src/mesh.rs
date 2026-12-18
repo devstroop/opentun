@@ -505,6 +505,7 @@ impl Mesh {
 
     pub fn remove_peer(&self, id: &str) -> bool {
         let removed_pops: Vec<String>;
+        let removed_addrs: Vec<String>;
         let changed = {
             let mut g = self.peers.lock().unwrap_or_else(|e| e.into_inner());
             let before = g.len();
@@ -513,7 +514,13 @@ impl Mesh {
                 .filter(|p| p.matches_id(id))
                 .map(|p| p.canonical_pop_id().to_string())
                 .collect();
-            g.retain(|p| p.id != id && p.name != id && p.pop != id && p.pop_id != id);
+            removed_addrs = g
+                .iter()
+                .filter(|p| p.matches_id(id))
+                .map(|p| p.addr.clone())
+                .filter(|a| !a.is_empty())
+                .collect();
+            g.retain(|p| !p.matches_id(id));
             g.len() != before
         };
         {
@@ -524,6 +531,9 @@ impl Mesh {
             fails.remove(&id.to_ascii_lowercase());
             for pop in &removed_pops {
                 fails.remove(&pop.to_ascii_lowercase());
+            }
+            for addr in &removed_addrs {
+                fails.remove(&addr.to_ascii_lowercase());
             }
         }
         for pop in removed_pops {

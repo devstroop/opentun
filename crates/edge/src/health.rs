@@ -455,8 +455,8 @@ fn build_edge_connections(es: Option<&EdgeState>, pop_id: &str) -> Vec<serde_jso
     let mut seen_tids = HashSet::new();
     for t in es.admin_registry.snapshot() {
         let tid = t.tunnel_id.to_ascii_lowercase();
-        seen_tids.insert(tid.clone());
         for c in &t.connections {
+            seen_tids.insert(tid.clone());
             let tenant = if c.tenant.is_empty() {
                 "default"
             } else {

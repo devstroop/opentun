@@ -772,10 +772,8 @@ fn apply_remote_config(
         // fields from the latest snapshot.
         let mut new_cfg = parsed.clone();
         new_cfg.config_path = cur.config_path.clone();
-        if new_cfg.edge_url.is_empty() {
+        if new_cfg.edge_url.is_empty() && new_cfg.edge_urls.is_empty() {
             new_cfg.edge_url = cur.edge_url.clone();
-        }
-        if new_cfg.edge_urls.is_empty() {
             new_cfg.edge_urls = cur.edge_urls.clone();
         }
         if new_cfg.ha_connections == 0 {
@@ -1617,6 +1615,29 @@ mod connection_validation_tests {
         assert_eq!(st.applied_version, 7);
         assert_eq!(st.reload_count, 1);
         assert!(st.last_error.is_none());
+        drop(st);
+
+        // Remote payload specifying edge_urls replaces prior edge_url rather than merging it.
+        let replace_urls = UpdateConfiguration {
+            version: 8,
+            config: b"edge_urls = ['127.0.0.1:7845']\n".to_vec(),
+        };
+        apply_remote_config(&shared, &replace_urls, None, None, None).unwrap();
+        assert_eq!(
+            shared.load().effective_edge_urls(),
+            vec!["127.0.0.1:7845".to_string()]
+        );
+
+        // Remote payload specifying edge_url replaces prior edge_urls rather than merging them.
+        let replace_url = UpdateConfiguration {
+            version: 9,
+            config: b"edge_url = '127.0.0.1:7846'\n".to_vec(),
+        };
+        apply_remote_config(&shared, &replace_url, None, None, None).unwrap();
+        assert_eq!(
+            shared.load().effective_edge_urls(),
+            vec!["127.0.0.1:7846".to_string()]
+        );
     }
 
     #[tokio::test]

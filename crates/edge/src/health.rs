@@ -1016,4 +1016,143 @@ mod tests {
             .unwrap();
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
     }
+
+    struct DummyTransport;
+
+    impl opentun_core::TunnelTransport for DummyTransport {
+        fn open_bi<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            (
+                                Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                                (),
+                            ),
+                            opentun_core::transport::TransportError,
+                        >,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+        }
+
+        fn accept_bi<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            (
+                                Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+                                (),
+                            ),
+                            opentun_core::transport::TransportError,
+                        >,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+        }
+
+        fn send_datagram<'life0, 'async_trait>(
+            &'life0 self,
+            _data: bytes::Bytes,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), opentun_core::transport::TransportError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv_datagram<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<bytes::Bytes, opentun_core::transport::TransportError>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Err(opentun_core::transport::TransportError::Closed) })
+        }
+
+        fn close<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _reason: &'life1 str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {})
+        }
+    }
+
+    #[test]
+    fn build_edge_connections_falls_back_when_registry_tunnel_has_no_connections() {
+        assert!(build_edge_connections(None, "pop-1").is_empty());
+
+        let state = EdgeState::new();
+        let other_tid: [u8; 16] = [0xcd; 16];
+        let other_hex = opentun_control::admin::hex_encode(&other_tid);
+        let tid_bytes: [u8; 16] = [0xab; 16];
+        let tid_hex = opentun_control::admin::hex_encode(&tid_bytes);
+        // Register another tunnel in admin_registry so snapshot() is non-empty,
+        // while tid_bytes is only present in es.connections.
+        state.admin_registry.register_connection(
+            other_tid,
+            opentun_control::admin::ConnectionInfo {
+                conn_uuid: "c0".to_string(),
+                tunnel_id: other_hex,
+                account_tag: "other".to_string(),
+                tenant_id: "other".to_string(),
+                tenant: "other".to_string(),
+                account_id: "other".to_string(),
+                account: "other".to_string(),
+                remote: "1.2.3.4:5678".to_string(),
+            },
+        );
+        // Live connection in es.connections for tid_bytes.
+        state
+            .connections
+            .insert(tid_bytes, Arc::new(DummyTransport));
+        state
+            .connection_tenants
+            .insert(tid_bytes, "acme".to_string());
+
+        let conns = build_edge_connections(Some(&state), "pop-1");
+        assert_eq!(conns.len(), 2);
+        let fallback = conns
+            .iter()
+            .find(|c| c["tunnel_id"] == tid_hex)
+            .expect("fallback connection for tid_bytes");
+        assert_eq!(fallback["tenant"], "acme");
+        assert_eq!(fallback["pop_id"], "pop-1");
+    }
 }

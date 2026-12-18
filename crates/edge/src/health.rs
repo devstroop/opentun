@@ -1154,5 +1154,64 @@ mod tests {
             .expect("fallback connection for tid_bytes");
         assert_eq!(fallback["tenant"], "acme");
         assert_eq!(fallback["pop_id"], "pop-1");
+
+        // Also cover build_edge_tunnels with hostname mapping + draining + None state.
+        assert!(build_edge_tunnels(None, "pop-1").is_empty());
+        state
+            .hostname_to_tunnel
+            .insert("app.acme.test".into(), tid_bytes);
+        state.drain_tunnel(tid_hex.as_str());
+        let tunnels = build_edge_tunnels(Some(&state), "pop-1");
+        assert_eq!(tunnels.len(), 2);
+        let draining_tun = tunnels
+            .iter()
+            .find(|t| t["tunnel_id"] == tid_hex)
+            .expect("tid_bytes in build_edge_tunnels");
+        assert_eq!(draining_tun["status"], "draining");
+        assert_eq!(draining_tun["draining"], true);
+        assert_eq!(
+            draining_tun["hostnames"],
+            serde_json::json!(["app.acme.test"])
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_snapshot_push_covers_none_signed_bad_sig_and_stale() {
+        // None state returns ok with applied_version 0
+        let resp_none = handle_snapshot_push(
+            None,
+            "pop-0",
+            b"",
+            true,
+            opentun_proto::EdgeSnapshot::default(),
+        );
+        assert_eq!(resp_none.status(), StatusCode::OK);
+
+        // Signed snapshot with valid key succeeds; bad signature fails 400
+        let state = EdgeState::new();
+        let signing_key = b"edge-secret-key";
+        let mut snap = opentun_proto::EdgeSnapshot {
+            version: 10,
+            ..Default::default()
+        };
+        let sig = opentun_core::sign_snapshot(&snap, signing_key).unwrap();
+        snap.signature = sig.clone();
+        snap.sig = sig;
+        let ok_resp = handle_snapshot_push(Some(&state), "pop-1", signing_key, false, snap.clone());
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let mut bad_snap = snap;
+        bad_snap.version = 11;
+        bad_snap.signature = vec![0u8; 32];
+        let bad_resp = handle_snapshot_push(Some(&state), "pop-1", signing_key, false, bad_snap);
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Loopback unsigned stale version returns 409 CONFLICT
+        let stale_snap = opentun_proto::EdgeSnapshot {
+            snapshot_version: 5,
+            ..Default::default()
+        };
+        let stale_resp = handle_snapshot_push(Some(&state), "pop-1", b"", true, stale_snap);
+        assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
     }
 }

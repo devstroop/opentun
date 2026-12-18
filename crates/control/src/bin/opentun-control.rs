@@ -58,6 +58,46 @@ struct Args {
     #[arg(long, aliases = ["edge-admin-token", "edge-token", "admin-token-edge", "edge-admin-password"])]
     edge_admin_token: Option<String>,
 
+    // Control-plane DNS record reconciliation
+    #[arg(long, aliases = ["dns-provider-type"])]
+    dns_provider: Option<String>,
+    #[arg(long, aliases = ["dns-target"])]
+    dns_edge_target: Option<String>,
+    #[arg(long, default_value = "auto")]
+    dns_record_type: String,
+    #[arg(long, default_value_t = 120)]
+    dns_ttl: u32,
+    #[arg(long, aliases = ["cloudflare-api-token"])]
+    dns_cloudflare_api_token: Option<String>,
+    #[arg(long, aliases = ["cloudflare-zone-id"])]
+    dns_cloudflare_zone_id: Option<String>,
+    #[arg(long, aliases = ["dns-webhook"])]
+    dns_webhook_url: Option<String>,
+    #[arg(long)]
+    dns_webhook_method: Option<String>,
+    #[arg(long, aliases = ["dns-exec-hook"])]
+    dns_hook_command: Option<String>,
+    #[arg(long, aliases = ["dns-zone"])]
+    dns_zone_suffix: Option<String>,
+
+    // Centralized ACME DNS-01 provisioning (distributes certs via EdgeSnapshot.certs)
+    #[arg(long, default_value_t = false)]
+    acme_enabled: bool,
+    #[arg(long)]
+    acme_email: Option<String>,
+    #[arg(long)]
+    acme_directory_url: Option<String>,
+    #[arg(long = "acme-domain", alias = "acme-domains")]
+    acme_domain: Vec<String>,
+    #[arg(long, default_value_t = false)]
+    acme_accept_tos: bool,
+    #[arg(long)]
+    acme_cert_dir: Option<String>,
+    #[arg(long)]
+    acme_account_key_path: Option<String>,
+    #[arg(long)]
+    acme_renew_before_days: Option<u64>,
+
     // Observability
     #[arg(long, default_value = "", aliases = ["log-format"])]
     log_format: String,

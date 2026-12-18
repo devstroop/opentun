@@ -657,14 +657,17 @@ export function App() {
           if (!confirmAction) return;
           const act = confirmAction;
           void (async () => {
+            let ok = false;
             if (act.kind === "drain") {
-              await drainTunnel(act.id);
+              ok = await drainTunnel(act.id);
             } else if (act.kind === "unmap") {
-              await removeMapping(act.host);
+              ok = await removeMapping(act.host);
             } else if (act.kind === "cordon") {
-              await toggleCordon();
+              ok = await toggleCordon(act.targetCordoned);
             }
-            setConfirmAction(null);
+            if (ok) {
+              setConfirmAction(null);
+            }
           })();
         }}
         title={
@@ -691,22 +694,32 @@ export function App() {
             : "danger"
         }
         description={
-          confirmAction?.kind === "drain" ? (
-            <>
-              Drain tunnel <span className="ot-mono">{shortId(confirmAction.id)}</span>? New
-              registrations for this tunnel will be rejected while active streams finish.
-            </>
-          ) : confirmAction?.kind === "unmap" ? (
-            <>
-              Remove hostname mapping for{" "}
-              <span className="ot-mono">{confirmAction.host}</span>? Edge PoPs will stop
-              routing traffic for this host after sync.
-            </>
-          ) : confirmAction?.kind === "cordon" && !confirmAction.targetCordoned ? (
-            "Lift the control plane cordon? Origin tunnel registrations will resume."
-          ) : (
-            "Cordon the control plane? New origin tunnel registrations will be paused until the cordon is lifted."
-          )
+          <>
+            {confirmAction?.kind === "drain" ? (
+              <>
+                Drain tunnel <span className="ot-mono">{shortId(confirmAction.id)}</span>? New
+                registrations for this tunnel will be rejected while active streams finish.
+              </>
+            ) : confirmAction?.kind === "unmap" ? (
+              <>
+                Remove hostname mapping for{" "}
+                <span className="ot-mono">{confirmAction.host}</span>? Edge PoPs will stop
+                routing traffic for this host after sync.
+              </>
+            ) : confirmAction?.kind === "cordon" && !confirmAction.targetCordoned ? (
+              "Lift the control plane cordon? Origin tunnel registrations will resume."
+            ) : (
+              "Cordon the control plane? New origin tunnel registrations will be paused until the cordon is lifted."
+            )}
+            {error ? (
+              <div
+                role="alert"
+                style={{ color: "var(--ot-err-text)", fontSize: 13, marginTop: 10 }}
+              >
+                {error}
+              </div>
+            ) : null}
+          </>
         }
       />
     </SidebarShell>

@@ -345,15 +345,35 @@ pub async fn run_with_shutdown(
         .pop_id
         .clone()
         .or_else(|| cfg.as_ref().and_then(|c| c.pop_id.clone()));
-    let health_signing_key = args
-        .control_sync_signing_key
-        .as_deref()
-        .map(|s| {
-            opentun_core::auth::hex_decode_32(s.trim())
-                .map(|b| b.to_vec())
-                .unwrap_or_else(|| s.trim().as_bytes().to_vec())
-        })
-        .unwrap_or_default();
+    let health_signing_key = match args.control_sync_signing_key.as_deref() {
+        Some(raw) => {
+            let raw_trim = raw.trim();
+            let is_hex = |v: &str| {
+                !v.is_empty()
+                    && v.len().is_multiple_of(2)
+                    && v.bytes().all(|b| b.is_ascii_hexdigit())
+            };
+            let s = if is_hex(raw_trim) {
+                raw_trim.to_string()
+            } else if std::path::Path::new(raw_trim).exists() {
+                std::fs::read_to_string(raw_trim)
+                    .map_err(|e| anyhow::anyhow!("failed to read signing key {raw_trim}: {e}"))?
+                    .trim()
+                    .to_string()
+            } else {
+                raw_trim.to_string()
+            };
+            if is_hex(&s) {
+                (0..s.len())
+                    .step_by(2)
+                    .filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+                    .collect()
+            } else {
+                s.into_bytes()
+            }
+        }
+        None => Vec::new(),
+    };
     let admin_cert = args.admin_cert.clone();
     let admin_key = args.admin_key.clone();
     let admin_ca = args.admin_ca.clone();

@@ -1008,4 +1008,78 @@ mod tests {
         assert_eq!(rt_err.status, "unreachable");
         assert!(rt_err.last_error.is_some());
     }
+
+    #[tokio::test]
+    async fn poll_and_sync_edge_recovers_from_409_conflict_by_refreshing_version() {
+        let snapshots_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let snapshots_seen_srv = snapshots_seen.clone();
+        let app = axum::Router::new().route(
+            "/_edge/v1/sync",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = snapshots_seen_srv.clone();
+                async move {
+                    if let Some(snap) = body.get("snapshot").filter(|v| !v.is_null()) {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let ver = snap.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if ver <= 10 {
+                            return (
+                                axum::http::StatusCode::CONFLICT,
+                                axum::Json(serde_json::json!({
+                                    "ok": false,
+                                    "error": "stale snapshot version",
+                                    "applied_snapshot_version": 10
+                                })),
+                            );
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "status": {
+                                "pop_id": "pop-409",
+                                "version": "0.4.1",
+                                "uptime_seconds": 99,
+                                "cordoned": false,
+                                "draining": [],
+                                "tunnels": 0,
+                                "connections": 0,
+                                "applied_snapshot_version": 10
+                            },
+                            "tunnels": [],
+                            "connections": [],
+                            "peers": []
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Local runtime has no applied_snapshot_version yet, while edge already has v10.
+        let mut entry = EdgeEntry {
+            record: mk_edge("e-409", "pop-409", &format!("http://{addr}"), true),
+            runtime: EdgeRuntimeStatus::default(),
+        };
+        let lagging_snap = opentun_proto::EdgeSnapshot {
+            version: 5,
+            ..Default::default()
+        };
+        let rt = poll_and_sync_edge(&entry, Some(&lagging_snap)).await;
+        assert_eq!(rt.status, "online");
+        assert!(rt.last_error.is_none());
+        assert_eq!(rt.applied_snapshot_version, Some(10));
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Subsequent poll with the same lagging snapshot omits it and avoids 409.
+        entry.runtime = rt;
+        let rt2 = poll_and_sync_edge(&entry, Some(&lagging_snap)).await;
+        assert_eq!(rt2.status, "online");
+        assert_eq!(rt2.applied_snapshot_version, Some(10));
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

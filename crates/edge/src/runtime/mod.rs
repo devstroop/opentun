@@ -345,6 +345,10 @@ pub async fn run_with_shutdown(
         .pop_id
         .clone()
         .or_else(|| cfg.as_ref().and_then(|c| c.pop_id.clone()));
+    let signing_key_configured = args
+        .control_sync_signing_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     let health_signing_key = args
         .control_sync_signing_key
         .as_deref()
@@ -362,6 +366,7 @@ pub async fn run_with_shutdown(
                 allow_unauth_loopback: admin_addr.ip().is_loopback(),
                 pop_id: health_pop_id,
                 signing_key: health_signing_key,
+                require_signed_snapshots: signing_key_configured,
             },
         );
         let tls_cfg = match (

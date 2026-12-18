@@ -1515,7 +1515,7 @@ async fn handle_inbound_http_forward(
             .await
             .is_ok()
             {
-                bridge_mesh_ws(peer_stream, framed).await;
+                bridge_mesh_raw_ws(peer_stream, framed).await;
             }
             return;
         }
@@ -1630,6 +1630,26 @@ async fn handle_inbound_http_forward(
         },
     )
     .await;
+}
+
+/// Bridge raw WebSocket bytes on `peer_stream` to raw bytes on `framed` (used in `zero_copy` mode).
+async fn bridge_mesh_raw_ws(
+    mut peer_stream: Box<dyn AsyncReadWrite + Send + Unpin>,
+    mut framed: Framed<Box<dyn AsyncReadWrite + Send + Unpin>, FrameCodec>,
+) {
+    let buffered = framed.read_buffer_mut().split().freeze();
+    if !buffered.is_empty() {
+        if peer_stream.write_all(&buffered).await.is_err() {
+            let _ = peer_stream.shutdown().await;
+            return;
+        }
+        let _ = peer_stream.flush().await;
+    }
+    if let Err(e) = tokio::io::copy_bidirectional(&mut peer_stream, framed.get_mut()).await {
+        tracing::debug!(%e, "mesh raw ws bridge ended with io error");
+    }
+    let _ = peer_stream.shutdown().await;
+    let _ = framed.get_mut().shutdown().await;
 }
 
 /// Bridge raw WebSocket bytes on `peer_stream` to framed `BodyChunk`/`BodyEnd` envelopes on `framed`.
@@ -2534,5 +2554,35 @@ mod tests {
         };
         let from_cfg = MeshAuthConfig::from_edge_config(&edge_cfg).unwrap();
         assert!(from_cfg.uses_mtls());
+    }
+
+    #[tokio::test]
+    async fn bridge_mesh_raw_ws_forwards_prebuffered_and_bidirectional_bytes() {
+        let (peer_local, mut peer_remote) = tokio::io::duplex(4096);
+        let (origin_local, mut origin_remote) = tokio::io::duplex(4096);
+
+        let peer_box: Box<dyn AsyncReadWrite + Send + Unpin> = Box::new(peer_local);
+        let origin_box: Box<dyn AsyncReadWrite + Send + Unpin> = Box::new(origin_local);
+        let mut framed = Framed::new(origin_box, FrameCodec::new());
+        framed.read_buffer_mut().extend_from_slice(b"prebuf-");
+
+        let bridge_task = tokio::spawn(bridge_mesh_raw_ws(peer_box, framed));
+
+        origin_remote.write_all(b"origin-msg").await.unwrap();
+        origin_remote.flush().await.unwrap();
+        peer_remote.write_all(b"peer-msg").await.unwrap();
+        peer_remote.flush().await.unwrap();
+
+        let mut from_origin = [0u8; 64];
+        let n1 = peer_remote.read(&mut from_origin).await.unwrap();
+        assert!(String::from_utf8_lossy(&from_origin[..n1]).starts_with("prebuf-"));
+
+        let mut from_peer = [0u8; 64];
+        let n2 = origin_remote.read(&mut from_peer).await.unwrap();
+        assert_eq!(&from_peer[..n2], b"peer-msg");
+
+        drop(peer_remote);
+        drop(origin_remote);
+        let _ = bridge_task.await;
     }
 }

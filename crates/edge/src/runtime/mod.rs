@@ -388,8 +388,12 @@ pub async fn run_with_shutdown(
                 signing_key: health_signing_key,
             },
         );
-        let tls_cfg = match (admin_cert.as_deref(), admin_key.as_deref()) {
-            (Some(cert), Some(key)) => {
+        let tls_cfg = match (
+            admin_cert.as_deref(),
+            admin_key.as_deref(),
+            admin_ca.as_deref(),
+        ) {
+            (Some(cert), Some(key), ca_opt) => {
                 let read_pem = |p: &str| {
                     if p.contains("-----BEGIN") {
                         Ok(p.to_string())
@@ -398,19 +402,20 @@ pub async fn run_with_shutdown(
                     }
                 };
                 let res = (|| -> anyhow::Result<Arc<rustls::ServerConfig>> {
-                    if let Some(ca) = admin_ca.as_deref() {
-                        let cert_pem = read_pem(cert)?;
-                        let key_pem = read_pem(key)?;
+                    let cert_pem = read_pem(cert)?;
+                    let key_pem = read_pem(key)?;
+                    if let Some(ca) = ca_opt {
                         let ca_pem = read_pem(ca)?;
                         opentun_core::tls::control_sync_mtls_server_config(
                             &ca_pem, &cert_pem, &key_pem,
                         )
                     } else {
-                        opentun_core::tls::prod_server_config(
-                            std::path::Path::new(cert),
-                            std::path::Path::new(key),
+                        let resolver = opentun_core::tls::CertResolver::new();
+                        resolver.load_pem(&cert_pem, &key_pem, &[])?;
+                        Ok(opentun_core::tls::server_config_with_resolver(
+                            std::sync::Arc::new(resolver),
                             None,
-                        )
+                        ))
                     }
                 })();
                 match res {
@@ -421,7 +426,13 @@ pub async fn run_with_shutdown(
                     }
                 }
             }
-            _ => None,
+            (None, None, None) => None,
+            _ => {
+                tracing::error!(
+                    "partial admin TLS configuration: --admin-cert and --admin-key are both required when configuring admin TLS"
+                );
+                return;
+            }
         };
         match tokio::net::TcpListener::bind(admin_addr).await {
             Ok(listener) => {

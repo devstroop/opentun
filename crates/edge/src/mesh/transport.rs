@@ -160,19 +160,13 @@ impl MeshAuthConfig {
     /// Fails closed (`false`) unless a valid token/hash matches OR mTLS is configured
     /// AND the peer presented a verified client certificate on the TLS session.
     pub fn verify_inbound_auth(&self, auth: &MeshAuth, peer_has_verified_cert: bool) -> bool {
-        if let Some(hash) = &self.token_hash {
-            return auth
-                .token
-                .as_deref()
-                .map(|t| opentun_core::auth::verify_secret_auto(t.as_bytes(), hash))
-                .unwrap_or(false);
-        }
-        if let Some(expected) = &self.token {
-            return auth
-                .token
-                .as_deref()
-                .map(|t| opentun_core::auth::ct_eq_str(t, expected))
-                .unwrap_or(false);
+        if let Some(provided) = auth.token.as_deref() {
+            if let Some(hash) = &self.token_hash {
+                return opentun_core::auth::verify_secret_auto(provided.as_bytes(), hash);
+            }
+            if let Some(expected) = &self.token {
+                return opentun_core::auth::ct_eq_str(provided, expected);
+            }
         }
         self.uses_mtls && peer_has_verified_cert
     }

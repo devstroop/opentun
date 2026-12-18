@@ -1142,7 +1142,7 @@ async fn handle_mesh_stream(
         }
         MeshRequest::ForwardHttp {
             auth,
-            guard,
+            mut guard,
             tunnel_id,
             host,
             forwarded_proto,
@@ -1169,6 +1169,8 @@ async fn handle_mesh_stream(
                 return;
             }
             let local_pop = state.pop_location();
+            // Clamp peer-supplied max_hops to this PoP's configured limit so inbound peers cannot inflate hop budgets.
+            guard.max_hops = guard.max_hops.min(runtime.max_hops);
             if let Err(e) = guard.validate_inbound(&local_pop) {
                 opentun_core::metrics::errors_inc("mesh_loop");
                 tracing::warn!(%host, %e, "rejecting looped mesh HTTP forward");
@@ -1200,7 +1202,7 @@ async fn handle_mesh_stream(
         }
         MeshRequest::ForwardTcp {
             auth,
-            guard,
+            mut guard,
             tunnel_id,
             routing_key,
             target_host,
@@ -1224,6 +1226,8 @@ async fn handle_mesh_stream(
                 return;
             }
             let local_pop = state.pop_location();
+            // Clamp peer-supplied max_hops to this PoP's configured limit so inbound peers cannot inflate hop budgets.
+            guard.max_hops = guard.max_hops.min(runtime.max_hops);
             if let Err(e) = guard.validate_inbound(&local_pop) {
                 opentun_core::metrics::errors_inc("mesh_loop");
                 tracing::warn!(%target_host, target_port, %e, "rejecting looped mesh TCP forward");

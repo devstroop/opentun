@@ -138,6 +138,9 @@ pub struct EdgeState {
     /// Hostnames currently populated from control-plane snapshots (used for
     /// stale-route reconciliation without clobbering origin/admin routes).
     pub control_synced_hosts: Arc<Mutex<std::collections::HashMap<String, [u8; 16]>>>,
+    /// DNS names currently installed into `eyeball_resolver` from Control
+    /// `EdgeSnapshot.certs`, tracked so retired certs can be atomically removed.
+    pub control_synced_cert_hosts: Arc<Mutex<Vec<String>>>,
     /// Opt-in dynamic public port pool range (start, end) for no-hostname/raw-TCP tunnels.
     pub public_port_range: Option<(u16, u16)>,
     /// Allocated dynamic public ports: port -> tunnel id.
@@ -286,6 +289,7 @@ impl EdgeState {
             control_snapshot: shared_snapshot,
             snapshot_guard: std::sync::Arc::new(opentun_core::SnapshotVersionGuard::default()),
             control_synced_hosts: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            control_synced_cert_hosts: Arc::new(Mutex::new(Vec::new())),
             public_port_range: None,
             public_port_allocations: Arc::new(DashMap::new()),
             public_port_for_tunnel,

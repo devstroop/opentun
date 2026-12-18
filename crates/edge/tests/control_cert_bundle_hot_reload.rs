@@ -111,7 +111,64 @@ fn edge_hot_reloads_and_rotates_control_cert_bundle_without_local_cert_files() {
         .expect("primary-only bundle should load into default/SNI resolver");
     assert_eq!(resolved_solo.cert[0].as_ref(), single.cert.der().as_ref());
 
-    // 4. Verify ControlCertEntry round-trip serialization compatibility.
+    // 4. Verify primary fallback cert updates unconditionally even when a prior
+    //    default cert (e.g. dev-tls) existed and multiple bundle.certs entries load.
+    let edge_with_prior = EdgeState::new();
+    let stale_default = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    edge_with_prior
+        .eyeball_resolver
+        .load_pem(
+            &stale_default.cert.pem(),
+            &stale_default.key_pair.serialize_pem(),
+            &["localhost".to_string()],
+        )
+        .unwrap();
+    let snap_v1_prior = make_signed_snapshot(1, store.to_cert_bundle(), signing_key);
+    edge_with_prior
+        .apply_control_snapshot(snap_v1_prior, signing_key)
+        .expect("apply snapshot over pre-existing default");
+    let unmatched_fallback = edge_with_prior
+        .eyeball_resolver
+        .resolve_for_host("")
+        .expect("SNI-less request should resolve to Control's primary cert");
+    assert_eq!(
+        unmatched_fallback.cert[0].as_ref(),
+        wild_v2.cert.der().as_ref(),
+        "Control's designated primary cert must replace any prior default cert"
+    );
+
+    // 5. Verify retiring a certificate removes its SNI entry from Edge, and
+    //    clearing all certs retires the remaining entries and default fallback.
+    assert_eq!(store.remove_cert(&["api.internal.local".to_string()]), 1);
+    let snap_v3 = make_signed_snapshot(3, store.to_cert_bundle(), signing_key);
+    edge.apply_control_snapshot(snap_v3, signing_key)
+        .expect("apply snapshot v3 with retired api cert");
+    assert!(
+        !edge
+            .eyeball_resolver
+            .registered_hosts()
+            .iter()
+            .any(|h| h == "api.internal.local"),
+        "retired cert hostname must be removed from eyeball_resolver"
+    );
+    // Remaining wildcard cert still serves app.opentun.local.
+    let still_wild = edge
+        .eyeball_resolver
+        .resolve_for_host("app.opentun.local")
+        .expect("non-retired wildcard cert must remain");
+    assert_eq!(still_wild.cert[0].as_ref(), wild_v2.cert.der().as_ref());
+
+    store.clear();
+    let snap_v4 = make_signed_snapshot(4, store.to_cert_bundle(), signing_key);
+    edge.apply_control_snapshot(snap_v4, signing_key)
+        .expect("apply empty snapshot v4");
+    assert!(edge.eyeball_resolver.registered_hosts().is_empty());
+    assert!(edge
+        .eyeball_resolver
+        .resolve_for_host("app.opentun.local")
+        .is_none());
+
+    // 6. Verify ControlCertEntry round-trip serialization compatibility.
     let entry = ControlCertEntry {
         domains: vec!["*.opentun.local".to_string()],
         cert_pem: wild_v2.cert.pem(),

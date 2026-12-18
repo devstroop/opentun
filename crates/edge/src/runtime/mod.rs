@@ -607,6 +607,12 @@ pub async fn run_with_shutdown(
         }
     }
 
+    let control_sync_endpoint = args
+        .control_sync_endpoint
+        .clone()
+        .or_else(|| std::env::var("OPENTUN_CONTROL_SYNC_ENDPOINT").ok())
+        .or_else(|| std::env::var("CONTROL_SYNC_ENDPOINT").ok());
+
     if !loaded {
         #[cfg(feature = "dev-tls")]
         {
@@ -620,10 +626,7 @@ pub async fn run_with_shutdown(
         }
         #[cfg(not(feature = "dev-tls"))]
         {
-            if args.control_sync_endpoint.is_none()
-                && std::env::var("OPENTUN_CONTROL_SYNC_ENDPOINT").is_err()
-                && std::env::var("CONTROL_SYNC_ENDPOINT").is_err()
-            {
+            if control_sync_endpoint.is_none() {
                 anyhow::bail!("no TLS certificate configured and dev-tls feature is disabled");
             }
         }
@@ -658,7 +661,17 @@ pub async fn run_with_shutdown(
         }
         #[cfg(not(feature = "dev-tls"))]
         {
-            anyhow::bail!("no TLS certificate configured and dev-tls feature is disabled");
+            if control_sync_endpoint.is_some() {
+                tracing::warn!(
+                    "no local TLS certificate configured; starting with control-sync resolver awaiting EdgeSnapshot.certs"
+                );
+                opentun_core::tls::tunnel_server_config_with_resolver(
+                    eyeball_resolver.clone(),
+                    tls_min_version.as_deref(),
+                )
+            } else {
+                anyhow::bail!("no TLS certificate configured and dev-tls feature is disabled");
+            }
         }
     };
 
@@ -733,11 +746,6 @@ pub async fn run_with_shutdown(
         max_connections.map(|n| std::sync::Arc::new(tokio::sync::Semaphore::new(n)));
 
     // Start control-sync client task (shutdown-aware; never fails the edge).
-    let control_sync_endpoint = args
-        .control_sync_endpoint
-        .clone()
-        .or_else(|| std::env::var("OPENTUN_CONTROL_SYNC_ENDPOINT").ok())
-        .or_else(|| std::env::var("CONTROL_SYNC_ENDPOINT").ok());
     let mut control_sync_handle: Option<tokio::task::JoinHandle<()>> = None;
     if let Some(endpoint) = control_sync_endpoint {
         let signing_key = control_sync_signing_key;

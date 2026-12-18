@@ -34,6 +34,11 @@ struct Args {
     // Audit store
     #[arg(long, aliases = ["audit-store", "audit-store-path", "audit-log", "audit-log-path", "audit_path", "audit-path", "audit_store", "audit_log_path"])]
     audit_store_path: Option<String>,
+    // Persisted control state (tunnels, mappings, edges)
+    #[arg(long, aliases = ["state-file", "state_path", "data-file"])]
+    state_path: Option<PathBuf>,
+    #[arg(long, default_value_t = false, aliases = ["auto-detect-edge"])]
+    auto_detect_edges: bool,
 
     // Optional in-process Kubernetes controller
     #[arg(long, aliases = ["k8s", "enable-k8s", "kubernetes", "run-k8s", "k8s-enabled", "k8s-controller", "enable-k8s-controller", "k8s-controller-enabled", "run-k8s-controller", "kubernetes-controller"])]
@@ -110,6 +115,14 @@ async fn main() -> anyhow::Result<()> {
         admin_public_addr: args.admin_public_addr.clone(),
     };
 
+    let edges = admin::EdgeDirectory::new();
+    edges.set_state_path(args.state_path.clone());
+    if let Some(path) = &args.state_path {
+        if let Err(e) = admin::load_persisted_state(path, &registry, Some(&edge_state), &edges) {
+            tracing::warn!(%e, path = %path.display(), "failed to load persisted control state");
+        }
+    }
+
     let admin_state = Arc::new(admin::AdminState {
         admin_token: admin_cfg.admin_token.clone().filter(|t| !t.is_empty()),
         registry: registry.clone(),
@@ -126,11 +139,102 @@ async fn main() -> anyhow::Result<()> {
             admin_cfg.admin_public_addr.as_deref(),
             admin_addr,
         )),
+        edges: edges.clone(),
     });
 
     let router = admin::build_admin_router(admin_state.clone());
 
     let shutdown = opentun_core::shutdown::signal_token();
+
+    // Outbound edge poll + snapshot push loop
+    let outbound_signing_key =
+        normalize_signing_key(args.sync_signing_key.clone().unwrap_or_default());
+    let outbound_edges = edges.clone();
+    let outbound_registry = registry.clone();
+    let outbound_edge_state = edge_state.clone();
+    let outbound_shutdown = shutdown.clone();
+    let auto_detect = args.auto_detect_edges;
+    let _outbound_edge_task = tokio::spawn(async move {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+        let prev_errors: Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                _ = outbound_shutdown.cancelled() => break,
+                _ = ticker.tick() => {}
+                _ = outbound_edges.sync_notify.notified() => {}
+            }
+            let list = outbound_edges.list();
+            {
+                let active_ids: std::collections::HashSet<&str> =
+                    list.iter().map(|e| e.record.id.as_str()).collect();
+                prev_errors
+                    .lock()
+                    .await
+                    .retain(|id, _| active_ids.contains(id.as_str()));
+            }
+            if list.is_empty() {
+                continue;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let version = outbound_edges.next_snapshot_version();
+            let snap = Arc::new(build_control_snapshot(
+                version,
+                now,
+                &outbound_registry,
+                &outbound_edge_state,
+                &outbound_signing_key,
+            ));
+            let mut join_set = tokio::task::JoinSet::new();
+            for entry in list {
+                let snap = snap.clone();
+                let outbound_edges = outbound_edges.clone();
+                let sem = semaphore.clone();
+                let prev_errors = prev_errors.clone();
+                join_set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    let runtime = admin::poll_and_sync_edge(&entry, Some(&snap)).await;
+                    {
+                        let mut errs = prev_errors.lock().await;
+                        if let Some(err) = runtime.last_error.as_deref() {
+                            let changed =
+                                errs.get(&entry.record.id).map(String::as_str) != Some(err);
+                            if changed {
+                                errs.insert(entry.record.id.clone(), err.to_string());
+                                tracing::warn!(
+                                    edge_id = %entry.record.id,
+                                    pop_id = %entry.record.pop_id,
+                                    error = %err,
+                                    "outbound edge poll/sync failed"
+                                );
+                            }
+                        } else if errs.remove(&entry.record.id).is_some() {
+                            tracing::info!(
+                                edge_id = %entry.record.id,
+                                pop_id = %entry.record.pop_id,
+                                "outbound edge poll/sync recovered"
+                            );
+                        }
+                    }
+                    if auto_detect && !runtime.peers.is_empty() {
+                        outbound_edges.register_detected_peers(&runtime.peers);
+                    }
+                    outbound_edges.update_runtime(&entry.record.id, runtime);
+                });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Err(e) = res {
+                    tracing::warn!(%e, "outbound edge poll task failed");
+                }
+            }
+        }
+    });
 
     // Admin server task
     let listener = TcpListener::bind(admin_addr).await?;

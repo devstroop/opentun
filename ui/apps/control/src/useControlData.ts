@@ -13,6 +13,43 @@ import {
 
 const TOKEN_KEY = "opentun_control_token";
 
+function deepEqual(
+  a: unknown,
+  b: unknown,
+  seen = new WeakMap<object, WeakSet<object>>(),
+): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") {
+    return false;
+  }
+  const objA = a as object;
+  const objB = b as object;
+  let visitedForA = seen.get(objA);
+  if (visitedForA?.has(objB)) return true;
+  if (!visitedForA) {
+    visitedForA = new WeakSet<object>();
+    seen.set(objA, visitedForA);
+  }
+  visitedForA.add(objB);
+
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    return a.every((item, idx) => deepEqual(item, b[idx], seen));
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every(
+    (k) =>
+      Object.prototype.hasOwnProperty.call(recB, k) &&
+      deepEqual(recA[k], recB[k], seen),
+  );
+}
+
 export function useControlData() {
   const [token, setToken] = useState<string>(
     () => sessionStorage.getItem(TOKEN_KEY) ?? "",
@@ -36,10 +73,12 @@ export function useControlData() {
     cordon: { cordoned: false },
   });
 
-  const loadData = useCallback(async (activeToken: string) => {
+  const loadData = useCallback(async (activeToken: string, silent = false) => {
     const reqSeq = ++requestSeqRef.current;
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const opts = activeToken ? { token: activeToken } : {};
 
     try {
@@ -85,14 +124,68 @@ export function useControlData() {
           ? (cordonRes.value as Record<string, unknown>)
           : {};
 
-      setSnapshot({
+      const normalizedTunnels: TunnelRow[] = asArray<Record<string, unknown>>(
+        tunnelsRaw,
+        ["tunnels", "items", "data"],
+      ).map((raw, idx) => {
+        const rawConns = raw.connections;
+        const connList = Array.isArray(rawConns)
+          ? (rawConns as Record<string, unknown>[])
+          : null;
+        const firstPeer =
+          connList && connList.length > 0 && typeof connList[0]?.remote === "string"
+            ? connList[0].remote
+            : undefined;
+        return {
+          id: String(raw.id ?? raw.tunnel_id ?? `unknown-${idx}`),
+          name: typeof raw.name === "string" ? raw.name : undefined,
+          tenant: typeof raw.tenant === "string" ? raw.tenant : undefined,
+          connections: connList
+            ? connList.length
+            : typeof raw.connection_count === "number"
+              ? raw.connection_count
+              : typeof rawConns === "number"
+                ? rawConns
+                : 0,
+          remote_peer:
+            typeof raw.remote_peer === "string" ? raw.remote_peer : firstPeer,
+          status: typeof raw.status === "string" ? raw.status : undefined,
+          draining: Boolean(raw.draining),
+        };
+      });
+
+      const normalizedConnections: ConnectionRow[] =
+        connsRes.status === "fulfilled"
+          ? asArray<Record<string, unknown>>(connsRes.value, [
+              "connections",
+              "items",
+              "data",
+            ]).map((raw) => ({
+              id:
+                typeof raw.id === "string"
+                  ? raw.id
+                  : typeof raw.conn_uuid === "string"
+                    ? raw.conn_uuid
+                    : undefined,
+              tunnel_id:
+                typeof raw.tunnel_id === "string" ? raw.tunnel_id : undefined,
+              peer:
+                typeof raw.peer === "string"
+                  ? raw.peer
+                  : typeof raw.remote === "string"
+                    ? raw.remote
+                    : undefined,
+              transport:
+                typeof raw.transport === "string" ? raw.transport : undefined,
+              state: typeof raw.state === "string" ? raw.state : undefined,
+            }))
+          : [];
+
+      const nextSnapshot: ControlSnapshot = {
         version: versionVal,
         healthy: healthRes.status === "fulfilled",
-        tunnels: asArray<TunnelRow>(tunnelsRaw, ["tunnels", "items", "data"]),
-        connections:
-          connsRes.status === "fulfilled"
-            ? asArray<ConnectionRow>(connsRes.value, ["connections", "items", "data"])
-            : [],
+        tunnels: normalizedTunnels,
+        connections: normalizedConnections,
         mappings:
           mappingsRes.status === "fulfilled"
             ? asArray<HostnameMappingRow>(mappingsRes.value, ["mappings", "items", "data"])
@@ -110,7 +203,9 @@ export function useControlData() {
           reason:
             typeof cordonObj.reason === "string" ? cordonObj.reason : undefined,
         },
-      });
+      };
+      setSnapshot((prev) => (deepEqual(prev, nextSnapshot) ? prev : nextSnapshot));
+      setError(null);
     } catch (err) {
       if (reqSeq !== requestSeqRef.current || signedOutRef.current) {
         return;
@@ -144,7 +239,7 @@ export function useControlData() {
       return;
     }
     const timer = window.setInterval(() => {
-      void loadData(token);
+      void loadData(token, true);
     }, 5000);
     return () => window.clearInterval(timer);
   }, [loadData, token, signedOut, authRequired]);

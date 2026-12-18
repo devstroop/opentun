@@ -8,6 +8,7 @@ export type NavSection =
 
 export interface TunnelRow {
   id: string;
+  name?: string;
   tenant?: string;
   connections?: number;
   remote_peer?: string;
@@ -17,8 +18,10 @@ export interface TunnelRow {
 
 export interface ConnectionRow {
   id?: string;
+  conn_uuid?: string;
   tunnel_id?: string;
   peer?: string;
+  remote?: string;
   transport?: string;
   state?: string;
 }
@@ -34,9 +37,11 @@ export interface TenantRow {
 export interface AuditRow {
   id?: string | number;
   timestamp?: string;
+  timestamp_secs?: number;
   action?: string;
   actor?: string;
   target?: string;
+  detail?: string;
   result?: string;
 }
 
@@ -103,4 +108,16 @@ export function tunnelTone(row: TunnelRow): "ok" | "warn" | "err" {
 export function tunnelLabel(row: TunnelRow): string {
   if (row.draining) return "Draining";
   return row.status || "Connected";
+}
+
+export function formatAuditTime(row: AuditRow): string {
+  if (row.timestamp) return row.timestamp;
+  if (
+    typeof row.timestamp_secs === "number" &&
+    Number.isFinite(row.timestamp_secs) &&
+    row.timestamp_secs > 0
+  ) {
+    return new Date(row.timestamp_secs * 1000).toISOString().replace("T", " ").slice(0, 19);
+  }
+  return "—";
 }

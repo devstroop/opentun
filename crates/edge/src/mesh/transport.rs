@@ -10,7 +10,8 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use opentun_core::mesh::{
-    normalize_max_hops, MeshForwardGuard, Peer, DEFAULT_PLACEMENT_TTL_SECS,
+    normalize_max_hops, MeshForwardGuard, Peer, DEFAULT_FAILURE_THRESHOLD,
+    DEFAULT_PLACEMENT_TTL_SECS,
 };
 use opentun_core::transport::yamux::YamuxTransport;
 use opentun_core::transport::{AsyncReadWrite, TunnelTransport};
@@ -179,8 +180,9 @@ impl MeshAuthConfig {
 
 /// Outbound connection pool maintaining persistent TLS/mTLS + Yamux sessions per peer.
 pub struct MeshClientPool {
-    conns: DashMap<String, Arc<YamuxTransport>>,
+    conns: DashMap<String, (u64, Arc<YamuxTransport>)>,
     connect_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    next_gen: std::sync::atomic::AtomicU64,
     tls_client: Arc<rustls::ClientConfig>,
     server_name: Option<String>,
 }
@@ -190,6 +192,7 @@ impl MeshClientPool {
         Self {
             conns: DashMap::new(),
             connect_locks: DashMap::new(),
+            next_gen: std::sync::atomic::AtomicU64::new(1),
             tls_client,
             server_name,
         }
@@ -200,7 +203,10 @@ impl MeshClientPool {
             return name.clone();
         }
         let stripped = opentun_core::strip_port(addr.trim());
-        if stripped == "127.0.0.1" || stripped == "::1" || stripped == "[::1]" || stripped.is_empty()
+        if stripped == "127.0.0.1"
+            || stripped == "::1"
+            || stripped == "[::1]"
+            || stripped.is_empty()
         {
             "localhost".to_string()
         } else {
@@ -224,18 +230,15 @@ impl MeshClientPool {
         Ok((arc, stream))
     }
 
-    /// Open a bidirectional Yamux stream to `addr`, reusing a pooled session when available.
+    /// Open a bidirectional Yamux stream to `addr` along with its session generation counter.
     ///
-    /// Note: lookup, eviction, and reconnect are serialized under the per-address lock, but
-    /// the underlying session can still fail after the lock is released (standard pooling
-    /// TOCTOU). Callers must handle stream I/O errors by calling `evict` and
-    /// `record_peer_failure` before retrying/failing over.
-    pub async fn open_stream(
+    /// Lookup, eviction, and reconnect are serialized under the per-address lock. If the
+    /// returned stream fails later due to a post-return TOCTOU disconnect, callers should pass
+    /// the generation to [`evict_generation`] so stale failures never evict a newer session.
+    pub async fn open_stream_with_gen(
         &self,
         addr: &str,
-    ) -> anyhow::Result<Box<dyn AsyncReadWrite + Send + Unpin>> {
-        // Serialize lookup, eviction, and reconnect per peer address so concurrent
-        // callers cannot race between a failed check and stale removal/re-insertion.
+    ) -> anyhow::Result<(u64, Box<dyn AsyncReadWrite + Send + Unpin>)> {
         let lock = self
             .connect_locks
             .entry(addr.to_string())

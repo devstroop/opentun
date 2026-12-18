@@ -14,17 +14,31 @@ import {
 } from "@opentun/ui";
 import { AuthGate } from "./AuthGate";
 import { AuditTable, TunnelsTable } from "./ControlTables";
-import { shortId, type CreatedTunnelResult, type NavSection } from "./types";
+import {
+  shortId,
+  type CreatedTunnelResult,
+  type EdgeDetail,
+  type EdgeRow,
+  type NavSection,
+} from "./types";
 import { useControlData } from "./useControlData";
 
 const TITLES: Record<NavSection, string> = {
   overview: "Control Overview",
   tunnels: "Tunnels & Connections",
+  edges: "Edge PoPs",
   routing: "Hostname Routing",
   tenants: "Tenants & Usage",
   audit: "Audit Log",
   system: "Cordon & Node Health",
 };
+
+function edgeTone(status: string): "ok" | "warn" | "err" {
+  const s = status.toLowerCase();
+  if (s === "online") return "ok";
+  if (s === "draining" || s === "cordoned" || s === "pending") return "warn";
+  return "err";
+}
 
 export function App() {
   const [section, setSection] = useState<NavSection>("overview");
@@ -37,10 +51,21 @@ export function App() {
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [mapHost, setMapHost] = useState("");
   const [mapTid, setMapTid] = useState("");
+  const [edgeModalOpen, setEdgeModalOpen] = useState(false);
+  const [editingEdge, setEditingEdge] = useState<EdgeRow | null>(null);
+  const [edgeName, setEdgeName] = useState("");
+  const [edgePopId, setEdgePopId] = useState("");
+  const [edgeAdminUrl, setEdgeAdminUrl] = useState("");
+  const [edgeAdminToken, setEdgeAdminToken] = useState("");
+  const [edgeEnabled, setEdgeEnabled] = useState(true);
+  const [edgeDetail, setEdgeDetail] = useState<EdgeDetail | null>(null);
   const [confirmAction, setConfirmAction] = useState<
     | { kind: "drain"; id: string }
     | { kind: "unmap"; host: string }
     | { kind: "cordon"; targetCordoned: boolean }
+    | { kind: "delete-edge"; id: string; name: string }
+    | { kind: "cordon-edge"; id: string; name: string; targetCordoned: boolean }
+    | { kind: "drain-edge"; id: string; name: string; targetDraining: boolean }
     | null
   >(null);
 
@@ -81,6 +106,7 @@ export function App() {
     authRequired,
     loading,
     error,
+    clearError,
     busyId,
     snapshot,
     refresh,
@@ -91,6 +117,11 @@ export function App() {
     toggleCordon,
     upsertMapping,
     removeMapping,
+    createEdge,
+    updateEdge,
+    deleteEdge,
+    getEdgeDetail,
+    edgeAction,
     downloadDiagnostics,
   } = useControlData();
 
@@ -114,6 +145,7 @@ export function App() {
       items: [
         { id: "overview", label: "Overview" },
         { id: "tunnels", label: "Tunnels", count: snapshot.tunnels.length },
+        { id: "edges", label: "Edges", count: snapshot.edges.length },
         { id: "routing", label: "Hostname Routing" },
       ],
     },
@@ -272,6 +304,11 @@ export function App() {
                   render: (r) => <span className="ot-mono">{shortId(r.tunnel_id)}</span>,
                 },
                 {
+                  key: "pop_id",
+                  header: "PoP",
+                  render: (r) => <span className="ot-mono">{r.pop_id || "—"}</span>,
+                },
+                {
                   key: "peer",
                   header: "Peer",
                   render: (r) => <span className="ot-mono">{r.peer || "—"}</span>,
@@ -290,6 +327,148 @@ export function App() {
             />
           </Card>
         </>
+      ) : null}
+
+      {section === "edges" ? (
+        <Card
+          title="Registered Edge PoPs"
+          action={
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                clearError();
+                setEditingEdge(null);
+                setEdgeName("");
+                setEdgePopId("");
+                setEdgeAdminUrl("");
+                setEdgeAdminToken("");
+                setEdgeEnabled(true);
+                setEdgeModalOpen(true);
+              }}
+            >
+              Add Edge
+            </Button>
+          }
+        >
+          <DataTable
+            rows={snapshot.edges}
+            emptyLabel={loading ? "Loading edges..." : "No edge PoPs registered yet"}
+            columns={[
+              {
+                key: "name",
+                header: "Edge",
+                render: (r) => (
+                  <div>
+                    <div style={{ fontWeight: 500 }}>{r.name}</div>
+                    <div className="ot-mono" style={{ fontSize: 11, opacity: 0.7 }}>
+                      {r.id}
+                    </div>
+                  </div>
+                ),
+              },
+              {
+                key: "pop_id",
+                header: "PoP",
+                render: (r) => <span className="ot-mono">{r.pop_id}</span>,
+              },
+              {
+                key: "admin_url",
+                header: "Admin URL",
+                render: (r) => <span className="ot-mono">{r.admin_url}</span>,
+              },
+              {
+                key: "version",
+                header: "Version",
+                render: (r) => <span className="ot-mono">{r.version || "—"}</span>,
+              },
+              {
+                key: "tunnels",
+                header: "Tunnels / Conns",
+                render: (r) => (
+                  <span className="ot-mono">
+                    {r.tunnel_count ?? 0} / {r.connection_count ?? 0}
+                  </span>
+                ),
+              },
+              {
+                key: "status",
+                header: "Status",
+                render: (r) => <StatusPill tone={edgeTone(r.status)}>{r.status}</StatusPill>,
+              },
+              {
+                key: "actions",
+                header: "Actions",
+                render: (r) => (
+                  <div className="ot-row-actions">
+                    <Button
+                      size="sm"
+                      disabled={busyId === `edge-detail:${r.id}`}
+                      onClick={() => {
+                        clearError();
+                        void getEdgeDetail(r.id).then((d) => {
+                          if (d) setEdgeDetail(d);
+                        });
+                      }}
+                    >
+                      Detail
+                    </Button>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        clearError();
+                        setEditingEdge(r);
+                        setEdgeName(r.name);
+                        setEdgePopId(r.pop_id);
+                        setEdgeAdminUrl(r.admin_url);
+                        setEdgeAdminToken("");
+                        setEdgeEnabled(r.enabled);
+                        setEdgeModalOpen(true);
+                      }}
+                    >
+                      Edit
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={!r.enabled || busyId === `edge:${r.id}`}
+                      onClick={() => void edgeAction(r.id, "sync")}
+                    >
+                      Sync
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={!r.enabled || busyId === `edge:${r.id}`}
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: "cordon-edge",
+                          id: r.id,
+                          name: r.name,
+                          targetCordoned: !r.cordoned,
+                        })
+                      }
+                    >
+                      {r.cordoned ? "Uncordon" : "Cordon"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busyId === `edge:${r.id}`}
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: "delete-edge",
+                          id: r.id,
+                          name: r.name,
+                        })
+                      }
+                    >
+                      Delete
+                    </Button>
+                  </div>
+                ),
+              },
+            ]}
+          />
+        </Card>
       ) : null}
 
       {section === "routing" ? (
@@ -641,6 +820,217 @@ export function App() {
         </form>
       </Dialog>
 
+      <Dialog
+        open={edgeModalOpen}
+        onClose={() => {
+          clearError();
+          setEdgeModalOpen(false);
+        }}
+        title={editingEdge ? `Edit Edge: ${editingEdge.name}` : "Add Edge PoP"}
+        footer={
+          <>
+            <Button onClick={() => setEdgeModalOpen(false)}>Cancel</Button>
+            <Button
+              variant="primary"
+              disabled={
+                !edgeName.trim() ||
+                !edgeAdminUrl.trim() ||
+                busyId === "create-edge" ||
+                (editingEdge ? busyId === `edge:${editingEdge.id}` : false)
+              }
+              onClick={() => {
+                void (async () => {
+                  const ok = editingEdge
+                    ? await updateEdge(editingEdge.id, {
+                        name: edgeName.trim(),
+                        pop_id: edgePopId.trim() || undefined,
+                        admin_url: edgeAdminUrl.trim(),
+                        admin_token: edgeAdminToken.trim() || undefined,
+                        enabled: edgeEnabled,
+                      })
+                    : await createEdge({
+                        name: edgeName.trim(),
+                        pop_id: edgePopId.trim() || undefined,
+                        admin_url: edgeAdminUrl.trim(),
+                        admin_token: edgeAdminToken.trim() || undefined,
+                        enabled: edgeEnabled,
+                      });
+                  if (ok) {
+                    setEdgeModalOpen(false);
+                  }
+                })();
+              }}
+            >
+              {editingEdge ? "Save Changes" : "Add Edge"}
+            </Button>
+          </>
+        }
+      >
+        <form
+          className="ot-dialog-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+          }}
+        >
+          <div className="ot-field">
+            <label htmlFor="edge-name">Name</label>
+            <input
+              id="edge-name"
+              placeholder="e.g. bom-edge"
+              value={edgeName}
+              onChange={(e) => setEdgeName(e.target.value)}
+            />
+          </div>
+          <div className="ot-field">
+            <label htmlFor="edge-pop">PoP ID</label>
+            <input
+              id="edge-pop"
+              placeholder="e.g. bom2 (optional, defaults to name)"
+              value={edgePopId}
+              onChange={(e) => setEdgePopId(e.target.value)}
+            />
+          </div>
+          <div className="ot-field">
+            <label htmlFor="edge-url">Admin URL</label>
+            <input
+              id="edge-url"
+              placeholder="https://edge-admin.internal or http://127.0.0.1:17842"
+              value={edgeAdminUrl}
+              onChange={(e) => setEdgeAdminUrl(e.target.value)}
+            />
+          </div>
+          <div className="ot-field">
+            <label htmlFor="edge-token">
+              {editingEdge ? "Admin Token (leave blank to keep existing)" : "Admin Token"}
+            </label>
+            <input
+              id="edge-token"
+              type="password"
+              placeholder="Edge --admin-token bearer secret"
+              value={edgeAdminToken}
+              onChange={(e) => setEdgeAdminToken(e.target.value)}
+            />
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={edgeEnabled}
+              onChange={(e) => setEdgeEnabled(e.target.checked)}
+            />
+            Enabled for outbound snapshot sync and health polling
+          </label>
+          {error ? (
+            <div role="alert" style={{ color: "var(--ot-err-text)", fontSize: 13 }}>
+              {error}
+            </div>
+          ) : null}
+        </form>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(edgeDetail)}
+        onClose={() => {
+          clearError();
+          setEdgeDetail(null);
+        }}
+        title={edgeDetail ? `Edge Detail: ${edgeDetail.name}` : "Edge Detail"}
+        footer={
+          edgeDetail ? (
+            <>
+              <Button
+                disabled={!edgeDetail.enabled || busyId === `edge:${edgeDetail.id}`}
+                onClick={() => {
+                  void edgeAction(edgeDetail.id, "discover").then((ok) => {
+                    if (ok) {
+                      void getEdgeDetail(edgeDetail.id).then((d) => {
+                        if (d) setEdgeDetail(d);
+                      });
+                    }
+                  });
+                }}
+              >
+                Discover Peers
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  void getEdgeDetail(edgeDetail.id).then((d) => {
+                    if (d) setEdgeDetail(d);
+                  });
+                }}
+              >
+                Refresh
+              </Button>
+              <Button onClick={() => setEdgeDetail(null)}>Close</Button>
+            </>
+          ) : null
+        }
+      >
+        {edgeDetail ? (
+          <div style={{ display: "grid", gap: 12, fontSize: 13 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "140px 1fr", gap: 6 }}>
+              <span style={{ opacity: 0.7 }}>Status</span>
+              <span>
+                <StatusPill tone={edgeTone(edgeDetail.status)}>{edgeDetail.status}</StatusPill>
+              </span>
+              <span style={{ opacity: 0.7 }}>PoP ID</span>
+              <span className="ot-mono">{edgeDetail.pop_id}</span>
+              <span style={{ opacity: 0.7 }}>Admin URL</span>
+              <span className="ot-mono">{edgeDetail.admin_url}</span>
+              <span style={{ opacity: 0.7 }}>Version</span>
+              <span className="ot-mono">{edgeDetail.version || "—"}</span>
+              <span style={{ opacity: 0.7 }}>Snapshot Version</span>
+              <span className="ot-mono">{edgeDetail.applied_snapshot_version ?? "—"}</span>
+              <span style={{ opacity: 0.7 }}>Tunnels / Conns</span>
+              <span className="ot-mono">
+                {edgeDetail.tunnel_count ?? 0} / {edgeDetail.connection_count ?? 0}
+              </span>
+            </div>
+            {edgeDetail.last_error ? (
+              <div role="alert" style={{ color: "var(--ot-err-text)" }}>
+                Last error: {edgeDetail.last_error}
+              </div>
+            ) : null}
+            {error ? (
+              <div role="alert" style={{ color: "var(--ot-err-text)" }}>
+                {error}
+              </div>
+            ) : null}
+            <div>
+              <strong style={{ display: "block", marginBottom: 6 }}>
+                Live Connections ({edgeDetail.connections?.length ?? 0})
+              </strong>
+              <DataTable
+                rows={(edgeDetail.connections ?? []).slice(0, 50).map((c, idx) => ({
+                  id: String(c.id ?? idx),
+                  tunnel_id: typeof c.tunnel_id === "string" ? c.tunnel_id : undefined,
+                  peer: typeof c.peer === "string" ? c.peer : undefined,
+                  pop_id: typeof c.pop_id === "string" ? c.pop_id : undefined,
+                }))}
+                emptyLabel="No active origin connections on this edge"
+                columns={[
+                  {
+                    key: "tunnel_id",
+                    header: "Tunnel",
+                    render: (r) => <span className="ot-mono">{shortId(r.tunnel_id)}</span>,
+                  },
+                  {
+                    key: "peer",
+                    header: "Peer",
+                    render: (r) => <span className="ot-mono">{r.peer || "—"}</span>,
+                  },
+                  {
+                    key: "pop_id",
+                    header: "PoP",
+                    render: (r) => <span className="ot-mono">{r.pop_id || "—"}</span>,
+                  },
+                ]}
+              />
+            </div>
+          </div>
+        ) : null}
+      </Dialog>
+
       <ConfirmDialog
         open={confirmAction !== null}
         busy={
@@ -650,7 +1040,9 @@ export function App() {
               ? busyId === `unmap:${confirmAction.host}`
               : confirmAction?.kind === "cordon"
                 ? busyId === "cordon"
-                : false
+                : confirmAction
+                  ? busyId === `edge:${confirmAction.id}`
+                  : false
         }
         onClose={() => setConfirmAction(null)}
         onConfirm={() => {
@@ -664,6 +1056,12 @@ export function App() {
               ok = await removeMapping(act.host);
             } else if (act.kind === "cordon") {
               ok = await toggleCordon(act.targetCordoned);
+            } else if (act.kind === "delete-edge") {
+              ok = await deleteEdge(act.id);
+            } else if (act.kind === "cordon-edge") {
+              ok = await edgeAction(act.id, "cordon", { cordoned: act.targetCordoned });
+            } else if (act.kind === "drain-edge") {
+              ok = await edgeAction(act.id, "drain", { draining: act.targetDraining });
             }
             if (ok) {
               setConfirmAction(null);
@@ -675,21 +1073,38 @@ export function App() {
             ? "Drain Tunnel"
             : confirmAction?.kind === "unmap"
               ? "Remove Hostname Mapping"
-              : confirmAction?.kind === "cordon" && !confirmAction.targetCordoned
-                ? "Lift Control Plane Cordon"
-                : "Cordon Control Plane"
+              : confirmAction?.kind === "delete-edge"
+                ? "Delete Edge PoP"
+                : confirmAction?.kind === "cordon-edge"
+                  ? confirmAction.targetCordoned
+                    ? "Cordon Edge PoP"
+                    : "Uncordon Edge PoP"
+                  : confirmAction?.kind === "drain-edge"
+                    ? "Drain Edge PoP"
+                    : confirmAction?.kind === "cordon" && !confirmAction.targetCordoned
+                      ? "Lift Control Plane Cordon"
+                      : "Cordon Control Plane"
         }
         confirmLabel={
           confirmAction?.kind === "drain"
             ? "Drain Tunnel"
             : confirmAction?.kind === "unmap"
               ? "Remove Mapping"
-              : confirmAction?.kind === "cordon" && !confirmAction.targetCordoned
-                ? "Lift Cordon"
-                : "Cordon Node"
+              : confirmAction?.kind === "delete-edge"
+                ? "Delete Edge"
+                : confirmAction?.kind === "cordon-edge"
+                  ? confirmAction.targetCordoned
+                    ? "Cordon Edge"
+                    : "Uncordon Edge"
+                  : confirmAction?.kind === "drain-edge"
+                    ? "Drain Edge"
+                    : confirmAction?.kind === "cordon" && !confirmAction.targetCordoned
+                      ? "Lift Cordon"
+                      : "Cordon Node"
         }
         variant={
-          confirmAction?.kind === "cordon" && !confirmAction.targetCordoned
+          (confirmAction?.kind === "cordon" && !confirmAction.targetCordoned) ||
+          (confirmAction?.kind === "cordon-edge" && !confirmAction.targetCordoned)
             ? "primary"
             : "danger"
         }
@@ -705,6 +1120,20 @@ export function App() {
                 Remove hostname mapping for{" "}
                 <span className="ot-mono">{confirmAction.host}</span>? Edge PoPs will stop
                 routing traffic for this host after sync.
+              </>
+            ) : confirmAction?.kind === "delete-edge" ? (
+              <>
+                Remove edge <span className="ot-mono">{confirmAction.name}</span> from Control?
+                Control will stop syncing snapshots and polling this edge.
+              </>
+            ) : confirmAction?.kind === "cordon-edge" ? (
+              <>
+                {confirmAction.targetCordoned ? "Cordon" : "Uncordon"} edge{" "}
+                <span className="ot-mono">{confirmAction.name}</span>?
+              </>
+            ) : confirmAction?.kind === "drain-edge" ? (
+              <>
+                Drain edge <span className="ot-mono">{confirmAction.name}</span>?
               </>
             ) : confirmAction?.kind === "cordon" && !confirmAction.targetCordoned ? (
               "Lift the control plane cordon? Origin tunnel registrations will resume."

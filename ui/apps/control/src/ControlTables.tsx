@@ -40,6 +40,13 @@ export function TunnelsTable({
           render: (r) => <span className="ot-mono">{r.connections ?? 0}</span>,
         },
         {
+          key: "pops",
+          header: "PoPs",
+          render: (r) => (
+            <span className="ot-mono">{r.pops && r.pops.length > 0 ? r.pops.join(", ") : "—"}</span>
+          ),
+        },
+        {
           key: "remote_peer",
           header: "Remote Peer",
           render: (r) => <span className="ot-mono">{r.remote_peer || "—"}</span>,

@@ -5,7 +5,7 @@ mod tests;
 pub mod websocket;
 
 use oidc::*;
-use websocket::bridge_ws_edge;
+use websocket::{bridge_ws_edge, bridge_ws_raw_stream};
 
 pub(crate) use public_ports::allocate_and_bind_public_port;
 
@@ -681,61 +681,29 @@ pub(super) async fn handle_request_inner(
         || parts.headers.contains_key(hyper::header::TRANSFER_ENCODING)
         || !collected.is_empty();
 
-    let (tunnel_id, conn_opt) = if let Some(tid) = fixed_tunnel_id {
-        (tid, state.connections.get(&tid).map(|c| c.value().clone()))
-    } else {
-        match crate::router::resolve_transport_for_host(&state, &host) {
-            Some((t, c)) => (t, c),
-            None => {
-                return Ok(error_response_for_req(
-                    &state,
-                    &req_headers,
-                    StatusCode::NOT_FOUND,
-                    &host,
-                ))
-            }
-        }
-    };
-    if state.is_tunnel_draining_bytes(tunnel_id) {
+    // Parse cross-PoP loop/hop guard headers (X-Opentun-Hops / X-Opentun-Visited).
+    let mesh_guard = opentun_core::mesh::MeshForwardGuard::from_headers(
+        req_headers
+            .get(opentun_core::mesh::HEADER_MESH_HOPS)
+            .and_then(|v| v.to_str().ok()),
+        req_headers
+            .get(opentun_core::mesh::HEADER_MESH_VISITED)
+            .and_then(|v| v.to_str().ok()),
+        state.mesh_max_hops(),
+    );
+    if (mesh_guard.hops > 0 || !mesh_guard.visited.is_empty())
+        && mesh_guard.validate_inbound(&state.pop_location()).is_err()
+    {
         return Ok(error_response_for_req(
             &state,
             &req_headers,
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::LOOP_DETECTED,
             &host,
         ));
     }
-    let conn = match conn_opt {
-        Some(c) => c,
-        None => {
-            return Ok(error_response_for_req(
-                &state,
-                &req_headers,
-                StatusCode::BAD_GATEWAY,
-                &host,
-            ))
-        }
-    };
 
-    let zero_copy = state
-        .conn_capabilities
-        .get(&tunnel_id)
-        .map(|c| *c.value() & opentun_proto::ZERO_COPY != 0)
-        .unwrap_or(false);
-
-    let (stream, _) = match conn.open_bi().await {
-        Ok(s) => s,
-        Err(_) => {
-            return Ok(error_response_for_req(
-                &state,
-                &req_headers,
-                StatusCode::BAD_GATEWAY,
-                &host,
-            ))
-        }
-    };
-    let mut framed = Framed::new(stream, FrameCodec::new());
-
-    // Sanitize and inject downstream identity / proxy headers.
+    // Sanitize and inject downstream identity / proxy headers once so both
+    // local origin and cross-PoP mesh forwarding share identical headers.
     let mut headers: Vec<(String, Vec<u8>)> = parts
         .headers
         .iter()
@@ -805,6 +773,134 @@ pub(super) async fn handle_request_inner(
                 .contains("upgrade"))
             || k.eq_ignore_ascii_case("upgrade")
     });
+
+    let resolved_local = if let Some(tid) = fixed_tunnel_id {
+        Some((tid, state.connections.get(&tid).map(|c| c.value().clone())))
+    } else {
+        crate::router::resolve_transport_for_host(&state, &host)
+    };
+    if let Some((tid, _)) = &resolved_local {
+        if state.is_tunnel_draining_bytes(*tid) {
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                &host,
+            ));
+        }
+    }
+
+    // If no local origin connection exists for this tunnel/host, attempt
+    // authenticated cross-PoP forwarding via the mesh runtime.
+    let (tunnel_id, conn) = match resolved_local {
+        Some((tid, Some(c))) => (tid, c),
+        other => {
+            let tid_hint = other.as_ref().map(|(tid, _)| *tid);
+            if let Some(mesh_rt) = state.mesh_runtime() {
+                match mesh_rt
+                    .forward_http(
+                        &state,
+                        tid_hint,
+                        &host,
+                        forwarded_proto,
+                        parts.method.as_str(),
+                        &parts.uri.to_string(),
+                        headers.clone(),
+                        collected.to_vec(),
+                        is_upgrade_request,
+                        &mesh_guard,
+                    )
+                    .await
+                {
+                    Ok(crate::mesh::MeshHttpForwardOutcome::Response {
+                        status,
+                        headers: peer_headers,
+                        body: peer_body,
+                    }) => {
+                        let mut resp_headers = HeaderMap::new();
+                        for (k, v) in peer_headers {
+                            if let Ok(name) = hyper::header::HeaderName::from_bytes(k.as_bytes()) {
+                                if let Ok(val) = hyper::header::HeaderValue::from_bytes(&v) {
+                                    resp_headers.append(name, val);
+                                }
+                            }
+                        }
+                        let mut resp = Response::new(
+                            Full::new(Bytes::from(peer_body))
+                                .map_err(|never| match never {})
+                                .boxed(),
+                        );
+                        *resp.status_mut() =
+                            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                        *resp.headers_mut() = resp_headers;
+                        return Ok(resp);
+                    }
+                    Ok(crate::mesh::MeshHttpForwardOutcome::Upgraded {
+                        headers: peer_headers,
+                        peer_stream,
+                    }) => {
+                        let mut resp_headers = HeaderMap::new();
+                        for (k, v) in peer_headers {
+                            if let Ok(name) = hyper::header::HeaderName::from_bytes(k.as_bytes()) {
+                                if let Ok(val) = hyper::header::HeaderValue::from_bytes(&v) {
+                                    resp_headers.append(name, val);
+                                }
+                            }
+                        }
+                        let mut resp = Response::new(
+                            Full::new(Bytes::new())
+                                .map_err(|never| match never {})
+                                .boxed(),
+                        );
+                        *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+                        *resp.headers_mut() = resp_headers;
+                        tokio::spawn(async move {
+                            let upgraded = match on_upgrade.await {
+                                Ok(u) => u,
+                                Err(_) => return,
+                            };
+                            bridge_ws_raw_stream(upgraded, peer_stream).await;
+                        });
+                        return Ok(resp);
+                    }
+                    Err(crate::mesh::MeshForwardError::LoopDetected(_)) => {
+                        return Ok(error_response_for_req(
+                            &state,
+                            &req_headers,
+                            StatusCode::LOOP_DETECTED,
+                            &host,
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            let status = if other.is_some() {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            return Ok(error_response_for_req(&state, &req_headers, status, &host));
+        }
+    };
+
+    let zero_copy = state
+        .conn_capabilities
+        .get(&tunnel_id)
+        .map(|c| *c.value() & opentun_proto::ZERO_COPY != 0)
+        .unwrap_or(false);
+
+    let (stream, _) = match conn.open_bi().await {
+        Ok(s) => s,
+        Err(_) => {
+            return Ok(error_response_for_req(
+                &state,
+                &req_headers,
+                StatusCode::BAD_GATEWAY,
+                &host,
+            ))
+        }
+    };
+    let mut framed = Framed::new(stream, FrameCodec::new());
     let http_head = HttpRequestHead {
         method: parts.method.to_string(),
         uri: parts.uri.to_string(),

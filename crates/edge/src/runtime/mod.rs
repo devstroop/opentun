@@ -370,13 +370,6 @@ pub async fn run_with_shutdown(
             admin_ca.as_deref(),
         ) {
             (Some(cert), Some(key), ca_opt) => {
-                let read_pem = |p: &str| {
-                    if p.contains("-----BEGIN") {
-                        Ok(p.to_string())
-                    } else {
-                        std::fs::read_to_string(p)
-                    }
-                };
                 let res = (|| -> anyhow::Result<Arc<rustls::ServerConfig>> {
                     let cert_pem = read_pem(cert)?;
                     let key_pem = read_pem(key)?;

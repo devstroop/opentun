@@ -306,7 +306,12 @@ impl EdgeDirectory {
     pub fn aggregated_tunnels(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for entry in self.entries.iter() {
-            if !entry.record.enabled {
+            if !entry.record.enabled
+                || matches!(
+                    entry.runtime.status.as_str(),
+                    "unreachable" | "disabled" | "pending"
+                )
+            {
                 continue;
             }
             for t in &entry.runtime.tunnels {
@@ -320,7 +325,12 @@ impl EdgeDirectory {
     pub fn aggregated_connections(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for entry in self.entries.iter() {
-            if !entry.record.enabled {
+            if !entry.record.enabled
+                || matches!(
+                    entry.runtime.status.as_str(),
+                    "unreachable" | "disabled" | "pending"
+                )
+            {
                 continue;
             }
             for c in &entry.runtime.connections {

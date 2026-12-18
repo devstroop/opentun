@@ -376,15 +376,14 @@ pub async fn run_with_shutdown(
         .pop_id
         .clone()
         .or_else(|| cfg.as_ref().and_then(|c| c.pop_id.clone()));
-    let signing_key_configured = args
-        .control_sync_signing_key
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let health_signing_key = args
-        .control_sync_signing_key
-        .as_deref()
-        .map(resolve_signing_key)
-        .unwrap_or_default();
+    let env_signing_key = std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY").ok();
+    let env_signing_key_hex = std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY_HEX").ok();
+    let (signing_key_configured, health_signing_key) = resolve_configured_signing_key(
+        args.control_sync_signing_key.as_deref(),
+        env_signing_key.as_deref(),
+        env_signing_key_hex.as_deref(),
+    );
+    let control_sync_signing_key = health_signing_key.clone();
     let admin_cert = args.admin_cert.clone();
     let admin_key = args.admin_key.clone();
     let admin_ca = args.admin_ca.clone();
@@ -730,25 +729,7 @@ pub async fn run_with_shutdown(
         .or_else(|| std::env::var("CONTROL_SYNC_ENDPOINT").ok());
     let mut control_sync_handle: Option<tokio::task::JoinHandle<()>> = None;
     if let Some(endpoint) = control_sync_endpoint {
-        let mut signing_key = args
-            .control_sync_signing_key
-            .as_deref()
-            .map(resolve_signing_key)
-            .or_else(|| {
-                std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY")
-                    .ok()
-                    .map(|v| resolve_signing_key(&v))
-            })
-            .unwrap_or_default();
-        // Also accept hex-encoded keys.
-        if signing_key.is_empty() {
-            if let Ok(hex) = std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY_HEX") {
-                signing_key = (0..hex.len())
-                    .step_by(2)
-                    .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                    .collect();
-            }
-        }
+        let signing_key = control_sync_signing_key;
         let allow_unsigned = args.allow_unsigned_snapshots
             || dev_mode
             || std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1")
@@ -1077,6 +1058,29 @@ fn resolve_eyeball_addr(
     Ok(Some(s.parse()?))
 }
 
+fn resolve_configured_signing_key(
+    cli: Option<&str>,
+    env_raw: Option<&str>,
+    env_hex: Option<&str>,
+) -> (bool, Vec<u8>) {
+    if let Some(raw) = cli.or(env_raw).map(str::trim).filter(|s| !s.is_empty()) {
+        return (true, resolve_signing_key(raw));
+    }
+    if let Some(hex) = env_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_hex = hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        let bytes = if valid_hex {
+            (0..hex.len())
+                .step_by(2)
+                .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return (true, bytes);
+    }
+    (false, Vec::new())
+}
+
 fn resolve_signing_key(raw: &str) -> Vec<u8> {
     let raw_trim = raw.trim();
     if raw_trim.is_empty() {
@@ -1195,6 +1199,31 @@ mod runtime_unit_tests {
         assert_eq!(
             resolve_eyeball_addr(Some("0.0.0.0:9443"), None, ip, 8443).unwrap(),
             Some("0.0.0.0:9443".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn resolve_configured_signing_key_supports_cli_and_env_fallbacks() {
+        assert_eq!(
+            resolve_configured_signing_key(None, None, None),
+            (false, vec![])
+        );
+        assert_eq!(
+            resolve_configured_signing_key(Some("deadbeef"), Some("ignored"), Some("aa")),
+            (true, vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            resolve_configured_signing_key(None, Some("env-secret"), Some("aa")),
+            (true, b"env-secret".to_vec())
+        );
+        assert_eq!(
+            resolve_configured_signing_key(None, None, Some("cafebabe")),
+            (true, vec![0xca, 0xfe, 0xba, 0xbe])
+        );
+        // Invalid hex still marks configured=true so caller fails closed instead of allowing unsigned.
+        assert_eq!(
+            resolve_configured_signing_key(None, None, Some("not-hex")),
+            (true, vec![])
         );
     }
 }

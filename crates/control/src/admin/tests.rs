@@ -1407,3 +1407,136 @@ async fn edge_routes_error_paths_update_drain_sync_discover_and_auth() {
     srv.abort();
     edge_srv.abort();
 }
+
+#[cfg(feature = "acme")]
+#[tokio::test]
+async fn admin_hostname_mappings_reconciles_dns_records() {
+    let registry = Registry::new();
+    let edge_state = Arc::new(ControlState::new());
+    let mock_dns = Arc::new(opentun_core::acme::MockDnsProvider::new());
+    let mgr = crate::dns_acme::ControlDnsManager::new(
+        mock_dns.clone(),
+        "edge.opentun.local",
+        crate::dns_acme::ControlDnsRecordType::Auto,
+        120,
+    )
+    .with_managed_zone_suffix(Some("opentun.local".into()));
+    edge_state.set_dns_manager(Arc::new(mgr));
+
+    let state = Arc::new(AdminState {
+        admin_token: Some("ctrl-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: None,
+        listen_addr: None,
+        edges: EdgeDirectory::new(),
+    });
+    let app = build_admin_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let tid_hex = hex_encode(&[0x42u8; 16]);
+
+    // 1. Add two hostnames (one eligible under opentun.local, one outside zone suffix)
+    let r1: serde_json::Value = client
+        .post(format!("http://{addr}/admin/hostname-mappings"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "mappings": [
+                { "host": "app.opentun.local", "tunnel_id": tid_hex },
+                { "host": "other.internal", "tunnel_id": tid_hex }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["ok"], true);
+    assert_eq!(
+        r1["dns_reconcile"]["upserted"],
+        serde_json::json!(["app.opentun.local"])
+    );
+    assert_eq!(
+        mock_dns.dns_records(),
+        vec![(
+            "CNAME".to_string(),
+            "app.opentun.local".to_string(),
+            "edge.opentun.local".to_string(),
+            120
+        )]
+    );
+
+    // 2. Replace with a new hostname: old one deleted, new one created
+    let r2: serde_json::Value = client
+        .post(format!("http://{addr}/admin/hostname-mappings"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "replace": true,
+            "mappings": [
+                { "host": "api.opentun.local", "tunnel_id": tid_hex }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["ok"], true);
+    assert_eq!(
+        r2["dns_reconcile"]["upserted"],
+        serde_json::json!(["api.opentun.local"])
+    );
+    assert_eq!(
+        r2["dns_reconcile"]["deleted"],
+        serde_json::json!(["app.opentun.local"])
+    );
+    assert_eq!(
+        mock_dns.dns_records(),
+        vec![(
+            "CNAME".to_string(),
+            "api.opentun.local".to_string(),
+            "edge.opentun.local".to_string(),
+            120
+        )]
+    );
+
+    // 3. Remove hostname: DNS record cleaned up
+    let r3: serde_json::Value = client
+        .post(format!("http://{addr}/admin/hostname-mappings"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "remove": ["api.opentun.local"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["ok"], true);
+    assert_eq!(
+        r3["dns_reconcile"]["deleted"],
+        serde_json::json!(["api.opentun.local"])
+    );
+    assert!(mock_dns.dns_records().is_empty());
+
+    srv.abort();
+}

@@ -9,3 +9,4 @@ export * from "./DataTable";
 export * from "./EmptyState";
 export * from "./LogViewer";
 export * from "./TraceFooter";
+export * from "./Dialog";

@@ -647,6 +647,7 @@ pub fn save_persisted_state(
     edge_state: Option<&crate::ControlState>,
     edges: &EdgeDirectory,
 ) -> anyhow::Result<()> {
+    let _guard = edges.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut hostname_mappings = Vec::new();
     if let Some(es) = edge_state {
         for entry in es.hostname_to_tunnel.iter() {
@@ -669,18 +670,24 @@ pub fn save_persisted_state(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let _guard = edges.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = path.with_extension("tmp");
     let data = serde_json::to_vec_pretty(&state)?;
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&data)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        f.write_all(&data)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;

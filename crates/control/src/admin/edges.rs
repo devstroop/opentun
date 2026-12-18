@@ -889,40 +889,35 @@ mod tests {
         let rt_dis = poll_and_sync_edge(&entry, None).await;
         assert_eq!(rt_dis.status, "disabled");
 
-        // Spin up a minimal mock edge admin server
-        let app = axum::Router::new()
-            .route(
-                "/admin/status",
-                axum::routing::get(|| async {
+        let snapshots_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let snapshots_seen_srv = snapshots_seen.clone();
+        let app = axum::Router::new().route(
+            "/_edge/v1/sync",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = snapshots_seen_srv.clone();
+                async move {
+                    if body.get("snapshot").is_some_and(|v| !v.is_null()) {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     axum::Json(serde_json::json!({
-                        "pop_id": "pop-m",
-                        "tunnel_count": 1,
-                        "connection_count": 2,
-                        "draining": false,
-                        "applied_snapshot_version": 5
+                        "ok": true,
+                        "status": {
+                            "pop_id": "pop-m",
+                            "version": "0.4.1",
+                            "uptime_seconds": 42,
+                            "cordoned": false,
+                            "draining": [],
+                            "tunnels": 1,
+                            "connections": 1,
+                            "applied_snapshot_version": 5
+                        },
+                        "tunnels": [{"tunnel_id": "t1"}],
+                        "connections": [{"id": "c1"}],
+                        "peers": []
                     }))
-                }),
-            )
-            .route(
-                "/admin/tunnels",
-                axum::routing::get(|| async {
-                    axum::Json(serde_json::json!([{"tunnel_id": "t1"}]))
-                }),
-            )
-            .route(
-                "/admin/connections",
-                axum::routing::get(|| async { axum::Json(serde_json::json!([{"id": "c1"}])) }),
-            )
-            .route(
-                "/admin/peers",
-                axum::routing::get(|| async { axum::Json(serde_json::json!({ "peers": [] })) }),
-            )
-            .route(
-                "/admin/snapshot",
-                axum::routing::post(|| async {
-                    axum::Json(serde_json::json!({ "ok": true, "applied_version": 5 }))
-                }),
-            );
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -941,11 +936,36 @@ mod tests {
         assert_eq!(rt.tunnels.len(), 1);
         assert_eq!(rt.connections.len(), 1);
         assert_eq!(rt.applied_snapshot_version, Some(5));
+        assert!(rt.last_synced_epoch_secs.is_some());
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Re-syncing with the same or older snapshot version omits `snapshot` from the payload
+        entry.runtime = rt;
+        let rt_same = poll_and_sync_edge(&entry, Some(&snap)).await;
+        assert_eq!(rt_same.status, "online");
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let older_snap = opentun_proto::EdgeSnapshot {
+            version: 4,
+            ..Default::default()
+        };
+        let rt_older = poll_and_sync_edge(&entry, Some(&older_snap)).await;
+        assert_eq!(rt_older.status, "online");
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A newer snapshot version attaches `snapshot` again
+        let newer_snap = opentun_proto::EdgeSnapshot {
+            version: 6,
+            ..Default::default()
+        };
+        let rt_newer = poll_and_sync_edge(&entry, Some(&newer_snap)).await;
+        assert_eq!(rt_newer.status, "online");
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // Error path: 500 status & unreachable port
         let err_app = axum::Router::new().route(
-            "/admin/status",
-            axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            "/_edge/v1/sync",
+            axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
         );
         let l_err = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_err = l_err.local_addr().unwrap();

@@ -8,7 +8,7 @@ pub mod runtime;
 pub mod supervisor;
 pub mod ui;
 
-pub use connection::OriginConnection;
+pub use connection::{resolve_edge_targets, OriginConnection, ResolvedEdgeTarget};
 pub use error::*;
 pub use ingress::{
     replace_ingress_table, run_health_checks, spawn_health_checks, CorsConfig, HeaderRewriteConfig,

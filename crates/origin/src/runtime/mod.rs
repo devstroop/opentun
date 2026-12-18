@@ -9,7 +9,7 @@ pub use dial::{dial_transport, filter_supported_candidates, is_supported_transpo
 
 use arc_swap::ArcSwap;
 use args::build_origin_config_from_args;
-use client_access::{prepare_client_access_config, run_client_access_loop};
+use client_access::{prepare_client_access_config, run_client_access_ha};
 use dial::{edge_server_name, is_fallback_scheme, parse_target, register_transport};
 use opentun_core::config::shared_config;
 use opentun_core::shutdown::signal_token;
@@ -84,19 +84,24 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             async move { serve_management_with_shutdown(mgmt_cfg, shutdown_for_mgmt).await },
         );
 
-    if args.edge.starts_with("ws://") || args.edge.starts_with("wss://") {
+    let effective_edges = args.effective_edges();
+    if effective_edges
+        .iter()
+        .any(|e| e.starts_with("ws://") || e.starts_with("wss://"))
+    {
         anyhow::bail!("websocket transport is not supported");
     }
+    let primary_edge = effective_edges[0].clone();
 
     // Fallback transport path (yamux over TCP/TLS) for non-QUIC edge URLs.
-    if is_fallback_scheme(&args.edge) {
-        let (_prefer_quic, addr, server_name) = parse_target(&args.edge)?;
+    if is_fallback_scheme(&primary_edge) {
+        let (_prefer_quic, addr, server_name) = parse_target(&primary_edge)?;
         tracing::info!(%addr, %server_name, "origin starting (fallback)");
 
-        let candidates = opentun_core::transport::transport_order(&args.edge);
+        let candidates = opentun_core::transport::transport_order(&primary_edge);
         let filtered_candidates = filter_supported_candidates(&candidates);
         if filtered_candidates.is_empty() {
-            anyhow::bail!("no supported transport candidates for {}", args.edge);
+            anyhow::bail!("no supported transport candidates for {}", primary_edge);
         }
         let transport: Box<dyn TunnelTransport> =
             opentun_core::transport::racing::race_futures(filtered_candidates, |c| {
@@ -145,16 +150,39 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     if !client_access_mode {
         // Multi-HA / config-managed mode (preserves prior features).
-        let (cfg, watch_path) = build_origin_config_from_args(&args);
+        let (mut cfg, watch_path) = build_origin_config_from_args(&args);
         mgmt_ingress.store(Arc::new(IngressTable::from_config(&cfg)));
-        let server_name = edge_server_name(&args.edge)?;
+        let edge_urls = {
+            let urls = cfg.effective_edge_urls();
+            if urls.is_empty() {
+                effective_edges.clone()
+            } else {
+                urls
+            }
+        };
+        let primary = edge_urls[0].clone();
+        let server_name = edge_server_name(&primary)?;
+        match crate::connection::resolve_edge_targets(&edge_urls, cfg.dev_mode).await {
+            Ok(resolved) => {
+                let min_ha = resolved.len().min(u8::MAX as usize) as u8;
+                if cfg.ha_connections < min_ha {
+                    cfg.ha_connections = min_ha;
+                }
+            }
+            Err(e) if cfg.dev_mode && crate::connection::is_dev_mode_non_loopback_error(&e) => {
+                return Err(e);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "initial edge DNS resolution failed; supervisor will retry");
+            }
+        }
 
         let store = shared_config(cfg);
 
         let supervisor = OriginSupervisor {
             config: store,
             config_path: watch_path,
-            edge_addr: args.edge,
+            edge_addr: primary,
             server_name,
             token: shutdown.clone(),
             tracker: mgmt_tracker.clone(),
@@ -188,7 +216,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Client-access bridge mode.
+    // Client-access bridge mode (multi-edge HA fan-out).
     use rand::RngCore;
     let setup = prepare_client_access_config(&args).await?;
     let tunnel_id = match setup.tunnel_id {
@@ -203,27 +231,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         mgmt_ingress.store(ing.load_full());
     }
     let session_ingress = setup.ingress.as_ref().map(|_| mgmt_ingress.clone());
-    let bind_addr: SocketAddr = if setup.addr.is_ipv6() {
-        "[::]:0".parse()?
-    } else {
-        "0.0.0.0:0".parse()?
-    };
-    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
-    endpoint.set_default_client_config(setup.client_config);
-
-    let backoff =
-        opentun_core::reconnect::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
-    let loop_res = run_client_access_loop(
-        &endpoint,
-        setup.addr,
-        &setup.server_name,
-        &setup.account,
-        &setup.service_token,
+    let loop_res = run_client_access_ha(
+        &setup,
         tunnel_id,
-        &setup.target,
         session_ingress,
         &shutdown,
-        backoff,
+        Duration::from_secs(1),
+        Duration::from_secs(30),
     )
     .await;
     shutdown.cancel();

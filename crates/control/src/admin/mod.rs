@@ -16,8 +16,10 @@ pub use opentun_core::encoding::hex_encode;
 pub use registry::*;
 pub use routes::*;
 
-use axum::extract::Query;
+use axum::extract::{Query, Request};
+use axum::http::header::{HeaderName, HeaderValue, LINK};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Extension;
@@ -130,11 +132,189 @@ pub(super) async fn local_configuration_handler(
     Json(json!({ "local_configurations": cfgs })).into_response()
 }
 
+fn control_api_routes() -> Router {
+    Router::new()
+        .route("/tunnels", get(list_tunnels).post(create_tunnel_handler))
+        .route("/tunnels/{id}/drain", post(drain_tunnel_handler))
+        .route("/connections", get(list_connections))
+        .route("/local-configuration", get(local_configuration_handler))
+        .route(
+            "/hostname-mappings",
+            get(list_hostname_mappings)
+                .post(update_hostname_mappings)
+                .put(update_hostname_mappings)
+                .patch(update_hostname_mappings)
+                .delete(update_hostname_mappings),
+        )
+        .route("/edges", get(list_edges_handler).post(create_edge_handler))
+        .route(
+            "/edges/{id}",
+            get(get_edge_handler)
+                .patch(update_edge_handler)
+                .delete(delete_edge_handler),
+        )
+        .route("/edges/{id}/cordon", post(cordon_edge_handler))
+        .route("/edges/{id}/drain", post(drain_edge_handler))
+        .route("/edges/{id}/sync", post(sync_edge_handler))
+        .route("/edges/{id}/discover", post(discover_edge_peers_handler))
+        .route("/tenants", get(list_tenants_admin))
+        .route("/usage", get(list_usage_admin))
+        .route("/registry", get(registry_status))
+        .route("/cordon", get(get_cordon_handler).post(post_cordon_handler))
+        .route("/audit", get(list_audit_handler))
+        .route("/diagnostics/bundle", get(diagnostic_bundle_handler))
+        .route("/ws", get(admin_ws))
+}
+
+const CONTROL_UI_SPA_PATHS: &[&str] = &[
+    "/ui",
+    "/overview",
+    "/tunnels",
+    "/edges",
+    "/routing",
+    "/tenants",
+    "/audit",
+    "/system",
+];
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const SENSITIVE_QUERY_KEY_SEGMENTS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "apikey",
+    "authorization",
+    "auth",
+    "credential",
+];
+
+/// Strip `AuthQuery` fields (`token`, `access_token`, `admin_token`) and common
+/// credential query parameters so secrets are never echoed into `Link` headers
+/// or deprecation warning logs.
+fn is_sensitive_query_key(raw: &str) -> bool {
+    let mut current = raw.to_string();
+    for _ in 0..8 {
+        let next = percent_decode_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    let normalized: String = current
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let canonical = normalized.replace('-', "_");
+    let segments: Vec<&str> = canonical.split('_').collect();
+    segments
+        .iter()
+        .any(|seg| SENSITIVE_QUERY_KEY_SEGMENTS.contains(seg))
+        || segments.windows(2).any(|w| w == ["api", "key"])
+}
+
+async fn deprecated_admin_alias_middleware(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let raw_path = req.uri().path();
+    let suffix = raw_path.strip_prefix("/admin").unwrap_or(raw_path);
+    let legacy_path = format!("/admin{suffix}");
+    let replacement_path = if suffix == "/local_configuration" {
+        "/api/v1/local-configuration".to_string()
+    } else {
+        format!("/api/v1{suffix}")
+    };
+    let safe_query: Vec<&str> = req
+        .uri()
+        .query()
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| {
+                    let raw_key = pair.split('=').next().unwrap_or("");
+                    !pair.is_empty() && !is_sensitive_query_key(raw_key)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let replacement = if safe_query.is_empty() {
+        replacement_path
+    } else {
+        format!("{replacement_path}?{}", safe_query.join("&"))
+    };
+
+    let mut resp = next.run(req).await;
+    if resp.status().is_success() || resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        tracing::warn!(
+            method = %method,
+            path = %legacy_path,
+            replacement = %replacement,
+            "deprecated /admin/* control API route called; migrate to /api/v1/*"
+        );
+        let headers = resp.headers_mut();
+        headers.insert(
+            HeaderName::from_static("deprecation"),
+            HeaderValue::from_static("true"),
+        );
+        if let Ok(link_val) =
+            HeaderValue::from_str(&format!("<{replacement}>; rel=\"successor-version\""))
+        {
+            headers.insert(LINK, link_val);
+        }
+    }
+    resp
+}
+
 pub fn build_admin_router(state: Arc<AdminState>) -> Router {
     let _ = ADMIN_STARTED.get_or_init(std::time::Instant::now);
-    Router::new()
-        .route("/", get(ui_handler))
-        .route("/ui", get(ui_handler))
+    let deprecated_admin = control_api_routes()
+        .route("/local_configuration", get(local_configuration_handler))
+        .route_layer(middleware::from_fn(deprecated_admin_alias_middleware));
+
+    // Control UI (SPA routes — HTML only, including trailing-slash deep links)
+    let mut router = Router::new().route("/", get(ui_handler));
+    for spa_path in CONTROL_UI_SPA_PATHS {
+        router = router
+            .route(spa_path, get(ui_handler))
+            .route(&format!("{spa_path}/"), get(ui_handler));
+    }
+
+    router
+        // Probes & observability (root)
         .route("/ping", get(ping))
         .route("/health", get(health))
         .route("/healthz", get(health))
@@ -142,85 +322,10 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/readyz", get(ready))
         .route("/version", get(version))
         .route("/metrics", get(metrics_handler))
-        .route(
-            "/admin/tunnels",
-            get(list_tunnels).post(create_tunnel_handler),
-        )
-        .route("/tunnels", get(list_tunnels).post(create_tunnel_handler))
-        .route(
-            "/api/tunnels",
-            get(list_tunnels).post(create_tunnel_handler),
-        )
-        .route(
-            "/api/v1/tunnels",
-            get(list_tunnels).post(create_tunnel_handler),
-        )
-        .route("/admin/tunnels/{id}/drain", post(drain_tunnel_handler))
-        .route("/api/v1/tunnels/{id}/drain", post(drain_tunnel_handler))
-        .route("/admin/connections", get(list_connections))
-        .route("/connections", get(list_connections))
-        .route("/admin/registry", get(registry_status))
-        .route("/registry", get(registry_status))
-        .route("/status", get(registry_status))
-        .route(
-            "/admin/local-configuration",
-            get(local_configuration_handler),
-        )
-        .route(
-            "/admin/local_configuration",
-            get(local_configuration_handler),
-        )
-        .route("/local-configuration", get(local_configuration_handler))
-        .route("/admin/tenants", get(list_tenants_admin))
-        .route("/tenants", get(list_tenants_admin))
-        .route("/api/tenants", get(list_tenants_admin))
-        .route("/api/v1/tenants", get(list_tenants_admin))
-        .route("/admin/usage", get(list_usage_admin))
-        .route("/usage", get(list_usage_admin))
-        .route("/api/usage", get(list_usage_admin))
-        .route("/api/v1/usage", get(list_usage_admin))
-        .route(
-            "/admin/cordon",
-            get(get_cordon_handler).post(post_cordon_handler),
-        )
-        .route(
-            "/api/v1/cordon",
-            get(get_cordon_handler).post(post_cordon_handler),
-        )
-        .route("/admin/audit", get(list_audit_handler))
-        .route("/api/v1/audit", get(list_audit_handler))
-        .route("/diagnostic/bundle", get(diagnostic_bundle_handler))
-        .route("/diagnostics/bundle", get(diagnostic_bundle_handler))
-        .route("/diagnostic_bundle", get(diagnostic_bundle_handler))
-        .route("/diagnostic", get(diagnostic_bundle_handler))
-        .route("/bundle", get(diagnostic_bundle_handler))
-        .route(
-            "/admin/hostname-mappings",
-            get(list_hostname_mappings)
-                .post(update_hostname_mappings)
-                .put(update_hostname_mappings)
-                .patch(update_hostname_mappings)
-                .delete(update_hostname_mappings),
-        )
-        .route(
-            "/admin/edges",
-            get(list_edges_handler).post(create_edge_handler),
-        )
-        .route(
-            "/admin/edges/{id}",
-            get(get_edge_handler)
-                .patch(update_edge_handler)
-                .delete(delete_edge_handler),
-        )
-        .route("/admin/edges/{id}/cordon", post(cordon_edge_handler))
-        .route("/admin/edges/{id}/drain", post(drain_edge_handler))
-        .route("/admin/edges/{id}/sync", post(sync_edge_handler))
-        .route(
-            "/admin/edges/{id}/discover",
-            post(discover_edge_peers_handler),
-        )
-        .route("/admin/ws", get(admin_ws))
-        .route("/ws", get(admin_ws))
+        // Canonical Control API (/api/v1/*)
+        .nest("/api/v1", control_api_routes())
+        // Deprecated /admin/* aliases
+        .nest("/admin", deprecated_admin)
         .layer(Extension(state))
 }
 

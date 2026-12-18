@@ -476,6 +476,53 @@ fn apply_auth(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::Req
     }
 }
 
+fn apply_sync_response(next: &mut EdgeRuntimeStatus, v: &Value, synced_at: Option<u64>) {
+    let st = v.get("status").unwrap_or(v);
+    next.version = st
+        .get("version")
+        .and_then(|x| x.as_str())
+        .map(ToString::to_string);
+    next.uptime_seconds = st.get("uptime_seconds").and_then(|x| x.as_u64());
+    next.applied_snapshot_version = st.get("applied_snapshot_version").and_then(|x| x.as_u64());
+    next.cordoned = st
+        .get("cordoned")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    next.draining = st
+        .get("draining")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    next.tunnel_count = st.get("tunnels").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    next.connection_count = st.get("connections").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    if let Some(arr) = v.get("tunnels").and_then(Value::as_array) {
+        next.tunnel_count = arr.len();
+        next.tunnels = arr.clone();
+    }
+    if let Some(arr) = v.get("connections").and_then(Value::as_array) {
+        next.connection_count = arr.len();
+        next.connections = arr.clone();
+    }
+    if let Some(arr) = v.get("peers").and_then(Value::as_array) {
+        next.peers = arr.clone();
+    }
+    next.status = if !next.draining.is_empty() {
+        "draining".to_string()
+    } else if next.cordoned {
+        "cordoned".to_string()
+    } else {
+        "online".to_string()
+    };
+    if let Some(ts) = synced_at {
+        next.last_synced_epoch_secs = Some(ts);
+    }
+    next.last_error = None;
+}
+
 pub async fn poll_and_sync_edge(
     entry: &EdgeEntry,
     snapshot: Option<&opentun_proto::EdgeSnapshot>,
@@ -505,136 +552,82 @@ pub async fn poll_and_sync_edge(
     let mut next = entry.runtime.clone();
     next.last_checked_epoch_secs = Some(now);
 
-    let mut snapshot_err: Option<String> = None;
-    if let Some(snap) = snapshot {
-        let snap_req = apply_auth(client.post(format!("{base}/admin/snapshot")), token).json(snap);
-        match snap_req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                next.last_synced_epoch_secs = Some(now);
-            }
-            Ok(resp) => {
-                let code = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                snapshot_err = Some(format!("snapshot push HTTP {code}: {body}"));
-            }
-            Err(e) => {
-                next.status = "unreachable".to_string();
-                next.last_error = Some(e.to_string());
-                return next;
-            }
+    let should_attach_snapshot = snapshot.is_some_and(|s| {
+        let ver = if s.version != 0 {
+            s.version
+        } else {
+            s.snapshot_version
+        };
+        match entry.runtime.applied_snapshot_version {
+            Some(applied) => ver > applied,
+            None => true,
         }
-    }
+    });
+    let payload = if should_attach_snapshot {
+        json!({ "snapshot": snapshot })
+    } else {
+        json!({})
+    };
 
-    let status_res = apply_auth(client.get(format!("{base}/admin/status")), token)
+    let sync_url = format!("{base}/_edge/v1/sync");
+    let sync_res = apply_auth(client.post(&sync_url), token)
+        .json(&payload)
         .send()
         .await;
-    match status_res {
-        Ok(resp) if resp.status().is_success() => {
-            let v: Value = match resp.json().await {
-                Ok(val) => val,
-                Err(e) => {
-                    tracing::warn!(edge_id = %entry.record.id, %e, "invalid JSON from edge /admin/status");
+    match sync_res {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(val) => apply_sync_response(&mut next, &val, should_attach_snapshot.then_some(now)),
+            Err(e) => {
+                tracing::warn!(edge_id = %entry.record.id, %e, "invalid JSON from edge /_edge/v1/sync");
+                next.status = "unreachable".to_string();
+                next.last_error = Some(format!("invalid sync JSON: {e}"));
+            }
+        },
+        Ok(resp) if should_attach_snapshot && resp.status() == reqwest::StatusCode::CONFLICT => {
+            // Edge already holds an equal or newer snapshot version; fall back to a
+            // poll-only sync so we refresh `applied_snapshot_version` and live state
+            // instead of falsely marking the edge unreachable and looping on 409.
+            let refresh_res = apply_auth(client.post(&sync_url), token)
+                .json(&json!({}))
+                .send()
+                .await;
+            match refresh_res {
+                Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                    Ok(val) => apply_sync_response(&mut next, &val, None),
+                    Err(e) => {
+                        next.status = "unreachable".to_string();
+                        next.last_error = Some(format!("invalid sync JSON: {e}"));
+                    }
+                },
+                Ok(r) => {
+                    let code = r.status();
+                    let body = r.text().await.unwrap_or_default();
                     next.status = "unreachable".to_string();
-                    next.last_error = Some(format!("invalid status JSON: {e}"));
-                    return next;
+                    next.last_error = Some(if body.is_empty() {
+                        format!("sync HTTP {code}")
+                    } else {
+                        format!("sync HTTP {code}: {body}")
+                    });
                 }
-            };
-            next.version = v
-                .get("version")
-                .and_then(|x| x.as_str())
-                .map(ToString::to_string);
-            next.uptime_seconds = v.get("uptime_seconds").and_then(|x| x.as_u64());
-            next.applied_snapshot_version =
-                v.get("applied_snapshot_version").and_then(|x| x.as_u64());
-            next.cordoned = v.get("cordoned").and_then(|x| x.as_bool()).unwrap_or(false);
-            next.draining = v
-                .get("draining")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|i| i.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            next.tunnel_count = v.get("tunnels").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            next.connection_count =
-                v.get("connections").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            next.status = if !next.draining.is_empty() {
-                "draining".to_string()
-            } else if next.cordoned {
-                "cordoned".to_string()
-            } else {
-                "online".to_string()
-            };
-            next.last_error = snapshot_err;
+                Err(e) => {
+                    next.status = "unreachable".to_string();
+                    next.last_error = Some(e.to_string());
+                }
+            }
         }
         Ok(resp) => {
             let code = resp.status();
+            let body = resp.text().await.unwrap_or_default();
             next.status = "unreachable".to_string();
-            next.last_error = Some(match snapshot_err {
-                Some(s_err) => format!("{s_err}; status HTTP {code}"),
-                None => format!("status HTTP {code}"),
+            next.last_error = Some(if body.is_empty() {
+                format!("sync HTTP {code}")
+            } else {
+                format!("sync HTTP {code}: {body}")
             });
-            return next;
         }
         Err(e) => {
             next.status = "unreachable".to_string();
-            next.last_error = Some(match snapshot_err {
-                Some(s_err) => format!("{s_err}; {e}"),
-                None => e.to_string(),
-            });
-            return next;
-        }
-    }
-
-    if let Ok(resp) = apply_auth(client.get(format!("{base}/admin/tunnels")), token)
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            match resp.json::<Value>().await {
-                Ok(Value::Array(arr)) => {
-                    next.tunnel_count = arr.len();
-                    next.tunnels = arr;
-                }
-                Ok(_) => {
-                    tracing::warn!(edge_id = %entry.record.id, "unexpected non-array JSON from edge /admin/tunnels")
-                }
-                Err(e) => {
-                    tracing::warn!(edge_id = %entry.record.id, %e, "invalid JSON from edge /admin/tunnels")
-                }
-            }
-        }
-    }
-    if let Ok(resp) = apply_auth(client.get(format!("{base}/admin/connections")), token)
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            match resp.json::<Value>().await {
-                Ok(Value::Array(arr)) => {
-                    next.connection_count = arr.len();
-                    next.connections = arr;
-                }
-                Ok(_) => {
-                    tracing::warn!(edge_id = %entry.record.id, "unexpected non-array JSON from edge /admin/connections")
-                }
-                Err(e) => {
-                    tracing::warn!(edge_id = %entry.record.id, %e, "invalid JSON from edge /admin/connections")
-                }
-            }
-        }
-    }
-    if let Ok(resp) = apply_auth(client.get(format!("{base}/admin/peers")), token)
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(arr) = v.get("peers").and_then(|p| p.as_array()) {
-                    next.peers = arr.clone();
-                }
-            }
+            next.last_error = Some(e.to_string());
         }
     }
 
@@ -927,40 +920,35 @@ mod tests {
         let rt_dis = poll_and_sync_edge(&entry, None).await;
         assert_eq!(rt_dis.status, "disabled");
 
-        // Spin up a minimal mock edge admin server
-        let app = axum::Router::new()
-            .route(
-                "/admin/status",
-                axum::routing::get(|| async {
+        let snapshots_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let snapshots_seen_srv = snapshots_seen.clone();
+        let app = axum::Router::new().route(
+            "/_edge/v1/sync",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = snapshots_seen_srv.clone();
+                async move {
+                    if body.get("snapshot").is_some_and(|v| !v.is_null()) {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                     axum::Json(serde_json::json!({
-                        "pop_id": "pop-m",
-                        "tunnel_count": 1,
-                        "connection_count": 2,
-                        "draining": false,
-                        "applied_snapshot_version": 5
+                        "ok": true,
+                        "status": {
+                            "pop_id": "pop-m",
+                            "version": "0.4.1",
+                            "uptime_seconds": 42,
+                            "cordoned": false,
+                            "draining": [],
+                            "tunnels": 1,
+                            "connections": 1,
+                            "applied_snapshot_version": 5
+                        },
+                        "tunnels": [{"tunnel_id": "t1"}],
+                        "connections": [{"id": "c1"}],
+                        "peers": []
                     }))
-                }),
-            )
-            .route(
-                "/admin/tunnels",
-                axum::routing::get(|| async {
-                    axum::Json(serde_json::json!([{"tunnel_id": "t1"}]))
-                }),
-            )
-            .route(
-                "/admin/connections",
-                axum::routing::get(|| async { axum::Json(serde_json::json!([{"id": "c1"}])) }),
-            )
-            .route(
-                "/admin/peers",
-                axum::routing::get(|| async { axum::Json(serde_json::json!({ "peers": [] })) }),
-            )
-            .route(
-                "/admin/snapshot",
-                axum::routing::post(|| async {
-                    axum::Json(serde_json::json!({ "ok": true, "applied_version": 5 }))
-                }),
-            );
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -979,11 +967,36 @@ mod tests {
         assert_eq!(rt.tunnels.len(), 1);
         assert_eq!(rt.connections.len(), 1);
         assert_eq!(rt.applied_snapshot_version, Some(5));
+        assert!(rt.last_synced_epoch_secs.is_some());
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Re-syncing with the same or older snapshot version omits `snapshot` from the payload
+        entry.runtime = rt;
+        let rt_same = poll_and_sync_edge(&entry, Some(&snap)).await;
+        assert_eq!(rt_same.status, "online");
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let older_snap = opentun_proto::EdgeSnapshot {
+            version: 4,
+            ..Default::default()
+        };
+        let rt_older = poll_and_sync_edge(&entry, Some(&older_snap)).await;
+        assert_eq!(rt_older.status, "online");
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A newer snapshot version attaches `snapshot` again
+        let newer_snap = opentun_proto::EdgeSnapshot {
+            version: 6,
+            ..Default::default()
+        };
+        let rt_newer = poll_and_sync_edge(&entry, Some(&newer_snap)).await;
+        assert_eq!(rt_newer.status, "online");
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // Error path: 500 status & unreachable port
         let err_app = axum::Router::new().route(
-            "/admin/status",
-            axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            "/_edge/v1/sync",
+            axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
         );
         let l_err = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_err = l_err.local_addr().unwrap();
@@ -994,5 +1007,79 @@ mod tests {
         let rt_err = poll_and_sync_edge(&entry, None).await;
         assert_eq!(rt_err.status, "unreachable");
         assert!(rt_err.last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn poll_and_sync_edge_recovers_from_409_conflict_by_refreshing_version() {
+        let snapshots_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let snapshots_seen_srv = snapshots_seen.clone();
+        let app = axum::Router::new().route(
+            "/_edge/v1/sync",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = snapshots_seen_srv.clone();
+                async move {
+                    if let Some(snap) = body.get("snapshot").filter(|v| !v.is_null()) {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let ver = snap.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if ver <= 10 {
+                            return (
+                                axum::http::StatusCode::CONFLICT,
+                                axum::Json(serde_json::json!({
+                                    "ok": false,
+                                    "error": "stale snapshot version",
+                                    "applied_snapshot_version": 10
+                                })),
+                            );
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "status": {
+                                "pop_id": "pop-409",
+                                "version": "0.4.1",
+                                "uptime_seconds": 99,
+                                "cordoned": false,
+                                "draining": [],
+                                "tunnels": 0,
+                                "connections": 0,
+                                "applied_snapshot_version": 10
+                            },
+                            "tunnels": [],
+                            "connections": [],
+                            "peers": []
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Local runtime has no applied_snapshot_version yet, while edge already has v10.
+        let mut entry = EdgeEntry {
+            record: mk_edge("e-409", "pop-409", &format!("http://{addr}"), true),
+            runtime: EdgeRuntimeStatus::default(),
+        };
+        let lagging_snap = opentun_proto::EdgeSnapshot {
+            version: 5,
+            ..Default::default()
+        };
+        let rt = poll_and_sync_edge(&entry, Some(&lagging_snap)).await;
+        assert_eq!(rt.status, "online");
+        assert!(rt.last_error.is_none());
+        assert_eq!(rt.applied_snapshot_version, Some(10));
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Subsequent poll with the same lagging snapshot omits it and avoids 409.
+        entry.runtime = rt;
+        let rt2 = poll_and_sync_edge(&entry, Some(&lagging_snap)).await;
+        assert_eq!(rt2.status, "online");
+        assert_eq!(rt2.applied_snapshot_version, Some(10));
+        assert_eq!(snapshots_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

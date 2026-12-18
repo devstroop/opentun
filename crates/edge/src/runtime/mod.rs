@@ -365,7 +365,7 @@ pub async fn run_with_shutdown(
     }
     let state = std::sync::Arc::new(state);
 
-    // Local health / admin surface (/healthz, /readyz, /metrics, /admin/*).
+    // Local health / control-plane agent surface (/healthz, /readyz, /metrics, /_edge/v1/*, plus deprecated /admin/* aliases).
     let health_state = state.clone();
     let health_token = if args.admin_token.trim().is_empty() {
         None

@@ -2,10 +2,12 @@ use clap::Parser;
 use opentun_core::config::{load_toml, OriginConfig};
 use std::path::PathBuf;
 
+pub(super) const DEFAULT_EDGE_ADDR: &str = "127.0.0.1:7844";
+
 #[derive(Parser, Debug)]
 pub struct Args {
-    #[arg(short, long, default_value = "127.0.0.1:7844")]
-    pub(super) edge: String,
+    #[arg(short, long)]
+    pub(super) edge: Vec<String>,
     #[arg(short, long)]
     pub(super) config: Option<PathBuf>,
     // multi-ha / config mode
@@ -59,15 +61,48 @@ pub struct Args {
     pub(super) otlp_endpoint: Option<String>,
 }
 
+impl Args {
+    /// Return trimmed non-empty `--edge` endpoints, defaulting to
+    /// `127.0.0.1:7844` when omitted.
+    pub(super) fn effective_edges(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &self.edge {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|e: &String| e == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            out.push(DEFAULT_EDGE_ADDR.to_string());
+        }
+        out
+    }
+
+    pub(super) fn has_explicit_edges(&self) -> bool {
+        self.edge.iter().any(|s| !s.trim().is_empty())
+    }
+}
+
 pub(super) fn build_origin_config_from_args(args: &Args) -> (OriginConfig, Option<PathBuf>) {
+    let cli_edges = args.effective_edges();
     let (mut cfg, watch_path) = if let Some(path) = &args.config {
         match load_toml::<OriginConfig>(path) {
-            Ok(c) => (c, Some(path.clone())),
+            Ok(mut c) => {
+                if args.has_explicit_edges() {
+                    c.edge_url = cli_edges[0].clone();
+                    c.edge_urls = cli_edges;
+                } else if c.effective_edge_urls().is_empty() {
+                    c.edge_url = DEFAULT_EDGE_ADDR.to_string();
+                    c.edge_urls = vec![DEFAULT_EDGE_ADDR.to_string()];
+                }
+                (c, Some(path.clone()))
+            }
             Err(e) => {
                 tracing::error!(error = %e, path = %path.display(), "failed to parse config file; falling back to CLI defaults (hot-reload disabled)");
                 (
                     OriginConfig {
-                        edge_url: args.edge.clone(),
+                        edge_url: cli_edges[0].clone(),
+                        edge_urls: cli_edges,
                         account_tag: args.account_tag.clone(),
                         tunnel_secret: args.tunnel_secret.clone(),
                         ha_connections: args.ha_connections,
@@ -80,7 +115,8 @@ pub(super) fn build_origin_config_from_args(args: &Args) -> (OriginConfig, Optio
     } else {
         (
             OriginConfig {
-                edge_url: args.edge.clone(),
+                edge_url: cli_edges[0].clone(),
+                edge_urls: cli_edges,
                 account_tag: args.account_tag.clone(),
                 tunnel_secret: args.tunnel_secret.clone(),
                 ha_connections: args.ha_connections,

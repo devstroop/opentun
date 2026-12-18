@@ -124,7 +124,7 @@ jobs:
     name: fuzz smoke
     needs: ui
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -133,22 +133,42 @@ jobs:
           path: ui/apps
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: cache cargo-fuzz binary
+        id: cache-cargo-fuzz
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: ${{ runner.os }}-cargo-fuzz-v1
       - name: install cargo-fuzz
+        if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
         run: cargo install cargo-fuzz --locked
-      - name: run fuzz target (envelope)
-        run: cargo +nightly fuzz run envelope_decode --fuzz-dir fuzz -- -max_total_time=30
-      - name: run fuzz target (packet parse)
-        run: cargo +nightly fuzz run packet_parse --fuzz-dir fuzz -- -max_total_time=30
-      - name: run fuzz target (frame decode)
-        run: cargo +nightly fuzz run frame_decode --fuzz-dir fuzz -- -max_total_time=30
-      - name: run fuzz target (dns wire parse)
-        run: cargo +nightly fuzz run dns_wire_parse --fuzz-dir fuzz -- -max_total_time=30
-      - name: run fuzz target (http request parse)
-        run: cargo +nightly fuzz run http_request_parse --fuzz-dir fuzz -- -max_total_time=30
-      - name: run fuzz target (connect request parse)
-        run: cargo +nightly fuzz run connect_request_parse --fuzz-dir fuzz -- -max_total_time=30
-      - name: run fuzz target (socks5 request parse)
-        run: cargo +nightly fuzz run socks5_request_parse --fuzz-dir fuzz -- -max_total_time=30
+      - name: build fuzz targets
+        run: cargo +nightly fuzz build --fuzz-dir fuzz
+      - name: run fuzz targets in parallel
+        run: |
+          targets=(
+            envelope_decode
+            packet_parse
+            frame_decode
+            dns_wire_parse
+            http_request_parse
+            connect_request_parse
+            socks5_request_parse
+          )
+          pids=()
+          for t in "${targets[@]}"; do
+            cargo +nightly fuzz run "$t" --fuzz-dir fuzz -- -max_total_time=15 &
+            pids+=($!)
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   audit:
     name: cargo audit

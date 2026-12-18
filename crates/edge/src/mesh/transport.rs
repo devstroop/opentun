@@ -2399,6 +2399,87 @@ mod tests {
         assert!(find_local_tcp_transport(&state, None, Some("acme")).is_some());
         assert!(find_local_tcp_transport(&state, None, Some("fb-key")).is_some());
 
+        // 9. Unauthorized ForwardHttp & ForwardTcp -> 401
+        let mut s9 = client_rt.pool.open_stream(&addr_str).await.unwrap();
+        write_mesh_frame(
+            &mut s9,
+            &MeshRequest::ForwardHttp {
+                auth: MeshAuth {
+                    token: Some("bad".into()),
+                },
+                guard: MeshForwardGuard::new(2),
+                tunnel_id: None,
+                host: "api.acme.test".into(),
+                forwarded_proto: "https".into(),
+                method: "GET".into(),
+                uri: "/".into(),
+                headers: vec![],
+                body: vec![],
+                is_upgrade: false,
+            },
+        )
+        .await
+        .unwrap();
+        let r9: MeshResponse = read_mesh_frame(&mut s9).await.unwrap();
+        assert!(matches!(r9, MeshResponse::Error { code: 401, .. }));
+
+        let mut s10 = client_rt.pool.open_stream(&addr_str).await.unwrap();
+        write_mesh_frame(
+            &mut s10,
+            &MeshRequest::ForwardTcp {
+                auth: MeshAuth {
+                    token: Some("bad".into()),
+                },
+                guard: MeshForwardGuard::new(2),
+                tunnel_id: Some(tid),
+                routing_key: None,
+                target_host: "127.0.0.1".into(),
+                target_port: 80,
+                raw_stream: true,
+            },
+        )
+        .await
+        .unwrap();
+        let r10: MeshResponse = read_mesh_frame(&mut s10).await.unwrap();
+        assert!(matches!(r10, MeshResponse::Error { code: 401, .. }));
+
+        // 10. spawn_prober ticks and exits cleanly on shutdown
+        let prober_rt = Arc::new(MeshRuntime::new(auth.clone(), 2, Duration::from_millis(10)));
+        let prober_handle = prober_rt.spawn_prober(state.clone(), shutdown.clone());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
         shutdown.cancel();
+        let _ = prober_handle.await;
+    }
+
+    #[test]
+    fn from_mtls_pem_and_edge_config_succeed_with_valid_certs() {
+        opentun_core::tls::install_crypto();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["ca.local".to_string()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let ca_pem = ca_cert.pem();
+        let cert_pem = leaf_cert.pem();
+        let key_pem = leaf_key.serialize_pem();
+
+        let cfg =
+            MeshAuthConfig::from_mtls_pem(&ca_pem, &cert_pem, &key_pem, Some("tok".into()), None)
+                .unwrap();
+        assert!(cfg.uses_mtls());
+
+        let edge_cfg = opentun_core::config::EdgeConfig {
+            mesh_ca_path: Some(ca_pem),
+            mesh_cert_path: Some(cert_pem),
+            mesh_key_path: Some(key_pem),
+            ..Default::default()
+        };
+        let from_cfg = MeshAuthConfig::from_edge_config(&edge_cfg).unwrap();
+        assert!(from_cfg.uses_mtls());
     }
 }

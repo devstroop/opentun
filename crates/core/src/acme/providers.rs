@@ -405,21 +405,26 @@ impl CloudflareDnsProvider {
                 }
             }
         }
-        if let Some(z) = &self.zone_id {
-            return Ok(z.clone());
-        }
         let base = self.base_url.trim_end_matches('/');
         for c in &candidates {
             let encoded = percent_encode(c);
             let url = format!("{base}/zones?name={encoded}&status=active");
-            let resp = self
+            let resp = match self
                 .client
                 .get(&url)
                 .bearer_auth(&self.api_token)
                 .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
-                .map_err(|e| DnsError(e.to_string()))?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(z) = &self.zone_id {
+                        return Ok(z.clone());
+                    }
+                    return Err(DnsError(e.to_string()));
+                }
+            };
             if !resp.status().is_success() {
                 continue;
             }
@@ -441,6 +446,9 @@ impl CloudflareDnsProvider {
                 cache.insert(c.clone(), zone_id.clone());
                 return Ok(zone_id);
             }
+        }
+        if let Some(z) = &self.zone_id {
+            return Ok(z.clone());
         }
         Err(DnsError("cloudflare zone_id not configured".into()))
     }
@@ -636,7 +644,6 @@ impl DnsProvider for CloudflareDnsProvider {
             .unwrap_or(&[]);
         let owned_record = records.iter().find(|rec| {
             rec.get("comment").and_then(|c| c.as_str()) == Some(CLOUDFLARE_MANAGED_COMMENT)
-                || rec.get("content").and_then(|c| c.as_str()) == Some(content)
         });
         if !records.is_empty() && owned_record.is_none() {
             return Err(DnsError(format!(
@@ -725,11 +732,11 @@ impl DnsProvider for CloudflareDnsProvider {
             for rec in records {
                 let owned_by_marker =
                     rec.get("comment").and_then(|c| c.as_str()) == Some(CLOUDFLARE_MANAGED_COMMENT);
+                if !owned_by_marker {
+                    continue;
+                }
                 let content_matches = match content {
-                    Some(expected) => {
-                        rec.get("content").and_then(|c| c.as_str()) == Some(expected)
-                            || owned_by_marker
-                    }
+                    Some(expected) => rec.get("content").and_then(|c| c.as_str()) == Some(expected),
                     None => true,
                 };
                 if !content_matches {

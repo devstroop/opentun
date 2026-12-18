@@ -1976,6 +1976,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "dev-tls")]
     #[test]
     fn auth_config_debug_sni_and_from_edge_config() {
         let cfg = MeshAuthConfig::dev_with_token(Some("super-secret".into()))
@@ -1989,15 +1990,19 @@ mod tests {
         let empty_edge_cfg = opentun_core::config::EdgeConfig::default();
         assert!(MeshAuthConfig::from_edge_config(&empty_edge_cfg).is_err());
 
-        let mut tok_edge_cfg = opentun_core::config::EdgeConfig::default();
-        tok_edge_cfg.mesh_token = Some("tok-123".into());
+        let tok_edge_cfg = opentun_core::config::EdgeConfig {
+            mesh_token: Some("tok-123".into()),
+            ..Default::default()
+        };
         let built = MeshAuthConfig::from_edge_config(&tok_edge_cfg).unwrap();
         assert_eq!(built.outbound_auth().token.as_deref(), Some("tok-123"));
 
-        let mut bad_pem_cfg = opentun_core::config::EdgeConfig::default();
-        bad_pem_cfg.mesh_ca_path = Some("-----BEGIN FAKE-----".into());
-        bad_pem_cfg.mesh_cert_path = Some("-----BEGIN FAKE-----".into());
-        bad_pem_cfg.mesh_key_path = Some("-----BEGIN FAKE-----".into());
+        let bad_pem_cfg = opentun_core::config::EdgeConfig {
+            mesh_ca_path: Some("-----BEGIN FAKE-----".into()),
+            mesh_cert_path: Some("-----BEGIN FAKE-----".into()),
+            mesh_key_path: Some("-----BEGIN FAKE-----".into()),
+            ..Default::default()
+        };
         assert!(MeshAuthConfig::from_edge_config(&bad_pem_cfg).is_err());
 
         let pool_default = MeshClientPool::new(opentun_core::tls::dev_client_config(), None);
@@ -2018,6 +2023,7 @@ mod tests {
         assert_eq!(pool_named.resolve_sni("10.0.0.1:7844"), "custom-sni");
     }
 
+    #[cfg(feature = "dev-tls")]
     #[test]
     fn probe_summary_candidates_gossip_and_peer_merge() {
         let ok = MeshProbeSummary {
@@ -2111,6 +2117,7 @@ mod tests {
         assert!(find_local_tcp_transport(&state, Some(tid), Some("tenant-a")).is_none());
     }
 
+    #[cfg(feature = "dev-tls")]
     #[tokio::test]
     async fn runtime_probe_and_forward_error_paths() {
         let state = EdgeState::new();

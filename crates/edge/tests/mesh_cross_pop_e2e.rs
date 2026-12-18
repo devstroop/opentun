@@ -400,8 +400,7 @@ async fn cross_pop_l7_http_forwarding_from_pop_a_to_pop_b() {
         "expected 200 OK, got:\n{resp}"
     );
     assert!(
-        resp.to_ascii_lowercase()
-            .contains("x-served-by: pop-b"),
+        resp.to_ascii_lowercase().contains("x-served-by: pop-b"),
         "expected X-Served-By: pop-b header, got:\n{resp}"
     );
     assert!(
@@ -612,12 +611,8 @@ async fn loop_and_hop_guard_rejects_excess_hops_and_circular_forwarding() {
     let (pop_a, rt_a, addr_a, sd_a) = start_pop("pop-a", auth.clone(), 2).await;
     let (pop_b, _rt_b, addr_b, sd_b) = start_pop("pop-b", auth, 2).await;
 
-    pop_a
-        .mesh
-        .add_peer(Peer::new("pop-b", addr_b.to_string()));
-    pop_b
-        .mesh
-        .add_peer(Peer::new("pop-a", addr_a.to_string()));
+    pop_a.mesh.add_peer(Peer::new("pop-b", addr_b.to_string()));
+    pop_b.mesh.add_peer(Peer::new("pop-a", addr_a.to_string()));
 
     // Configure circular placement: PoP A thinks loop.mesh.example is on PoP B,
     // and PoP B thinks loop.mesh.example is on PoP A (neither holds a local origin).
@@ -790,7 +785,10 @@ async fn mesh_forward_rejects_mismatched_tunnel_id() {
         .await;
     match err2 {
         Err(MeshForwardError::Upstream(msg)) => {
-            assert!(msg.contains("403"), "expected 403 mismatch error, got {msg}");
+            assert!(
+                msg.contains("403"),
+                "expected 403 mismatch error, got {msg}"
+            );
         }
         other => panic!("expected 403 upstream rejection, got {:?}", other.is_ok()),
     }

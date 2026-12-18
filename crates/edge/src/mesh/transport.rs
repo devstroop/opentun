@@ -862,22 +862,28 @@ impl MeshRuntime {
                 Ok(Ok(other)) => {
                     opentun_core::metrics::errors_inc("mesh_protocol");
                     tracing::warn!(peer = %peer.addr, ?other, "unexpected mesh TCP forward response; failing over");
-                    self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    self.pool.evict_generation(&peer.addr, gen);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream("unexpected peer response".to_string());
                 }
                 Ok(Err(e)) => {
                     opentun_core::metrics::errors_inc("mesh_protocol");
                     tracing::warn!(peer = %peer.addr, %e, "mesh TCP forward protocol/stream error; failing over");
-                    self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    self.pool.evict_generation(&peer.addr, gen);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream(format!("peer tcp forward error: {e}"));
                 }
                 Err(_) => {
                     opentun_core::metrics::errors_inc("mesh_forward");
                     tracing::warn!(peer = %peer.addr, "mesh TCP forward timed out; failing over");
-                    self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    self.pool.evict_generation(&peer.addr, gen);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream("peer tcp forward timed out".to_string());
                 }
             }
@@ -1007,29 +1013,28 @@ async fn handle_mesh_stream(
     runtime: Arc<MeshRuntime>,
     peer_has_verified_cert: bool,
 ) {
-    let req: MeshRequest = match tokio::time::timeout(STREAM_TIMEOUT, read_mesh_frame(&mut stream))
-        .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            opentun_core::metrics::errors_inc("mesh_protocol");
-            tracing::warn!(%e, "mesh inbound frame decode/read error");
-            let _ = write_mesh_frame(
-                &mut stream,
-                &MeshResponse::Error {
-                    code: 400,
-                    message: format!("invalid mesh frame: {e}"),
-                },
-            )
-            .await;
-            return;
-        }
-        Err(_) => {
-            opentun_core::metrics::errors_inc("mesh_protocol");
-            tracing::warn!("mesh inbound stream timed out waiting for request frame");
-            return;
-        }
-    };
+    let req: MeshRequest =
+        match tokio::time::timeout(STREAM_TIMEOUT, read_mesh_frame(&mut stream)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                opentun_core::metrics::errors_inc("mesh_protocol");
+                tracing::warn!(%e, "mesh inbound frame decode/read error");
+                let _ = write_mesh_frame(
+                    &mut stream,
+                    &MeshResponse::Error {
+                        code: 400,
+                        message: format!("invalid mesh frame: {e}"),
+                    },
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                opentun_core::metrics::errors_inc("mesh_protocol");
+                tracing::warn!("mesh inbound stream timed out waiting for request frame");
+                return;
+            }
+        };
 
     match req {
         MeshRequest::GossipProbe {
@@ -1042,7 +1047,10 @@ async fn handle_mesh_stream(
             hostnames,
             peers,
         } => {
-            if !runtime.auth.verify_inbound_auth(&auth, peer_has_verified_cert) {
+            if !runtime
+                .auth
+                .verify_inbound_auth(&auth, peer_has_verified_cert)
+            {
                 opentun_core::metrics::errors_inc("mesh_auth");
                 tracing::warn!(%pop_id, "rejecting unauthorized mesh gossip probe");
                 let _ = write_mesh_frame(
@@ -1107,9 +1115,7 @@ async fn handle_mesh_stream(
                     .await;
                     return;
                 }
-                state
-                    .mesh
-                    .update_peer_probe(addr, true, 1, load, now_secs);
+                state.mesh.update_peer_probe(addr, true, 1, load, now_secs);
             } else {
                 state
                     .mesh
@@ -1152,7 +1158,10 @@ async fn handle_mesh_stream(
             body,
             is_upgrade,
         } => {
-            if !runtime.auth.verify_inbound_auth(&auth, peer_has_verified_cert) {
+            if !runtime
+                .auth
+                .verify_inbound_auth(&auth, peer_has_verified_cert)
+            {
                 opentun_core::metrics::errors_inc("mesh_auth");
                 tracing::warn!(%host, "rejecting unauthorized mesh HTTP forward");
                 let _ = write_mesh_frame(
@@ -1204,7 +1213,10 @@ async fn handle_mesh_stream(
             target_port,
             raw_stream,
         } => {
-            if !runtime.auth.verify_inbound_auth(&auth, peer_has_verified_cert) {
+            if !runtime
+                .auth
+                .verify_inbound_auth(&auth, peer_has_verified_cert)
+            {
                 opentun_core::metrics::errors_inc("mesh_auth");
                 tracing::warn!(%target_host, target_port, "rejecting unauthorized mesh TCP forward");
                 let _ = write_mesh_frame(
@@ -1578,6 +1590,19 @@ async fn handle_inbound_http_forward(
                 break;
             }
         }
+        if exceeded_limit {
+            opentun_core::metrics::errors_inc("mesh_forward");
+            tracing::warn!(%host, max_bytes = MAX_MESH_FRAME_SIZE, "origin HTTP response exceeded mesh frame limit");
+            let _ = write_mesh_frame(
+                &mut peer_stream,
+                &MeshResponse::Error {
+                    code: 502,
+                    message: "origin response body exceeds mesh frame limit".into(),
+                },
+            )
+            .await;
+            return;
+        }
         if is_upgrade {
             if write_mesh_frame(
                 &mut peer_stream,
@@ -1707,8 +1732,8 @@ async fn handle_inbound_tcp_forward(
                 .await
                 .is_ok()
                 {
-                    let _ = tokio::io::copy_bidirectional(&mut peer_stream, &mut upstream_peer)
-                        .await;
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut peer_stream, &mut upstream_peer).await;
                 }
             }
             Err(MeshForwardError::LoopDetected(msg)) => {

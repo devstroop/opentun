@@ -741,11 +741,8 @@ pub async fn run_with_shutdown(
             })?;
             let bound_mesh = mesh_listener.local_addr().unwrap_or(mesh_addr);
             tracing::info!(addr = %bound_mesh, "edge mesh listening");
-            mesh_server_handle = Some(mesh_runtime.spawn_server(
-                mesh_listener,
-                state.clone(),
-                shutdown.clone(),
-            ));
+            mesh_server_handle =
+                Some(mesh_runtime.spawn_server(mesh_listener, state.clone(), shutdown.clone()));
         }
         mesh_prober_handle = Some(mesh_runtime.spawn_prober(state.clone(), shutdown.clone()));
         tracing::info!("multi-PoP mesh runtime started");

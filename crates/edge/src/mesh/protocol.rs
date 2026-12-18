@@ -110,10 +110,7 @@ where
     read_mesh_frame_with_limit(reader, MAX_MESH_FRAME_SIZE).await
 }
 
-pub async fn read_mesh_frame_with_limit<R, T>(
-    reader: &mut R,
-    max_len: usize,
-) -> anyhow::Result<T>
+pub async fn read_mesh_frame_with_limit<R, T>(reader: &mut R, max_len: usize) -> anyhow::Result<T>
 where
     R: AsyncRead + Unpin,
     T: for<'de> Deserialize<'de>,
@@ -156,10 +153,12 @@ mod tests {
         // 2. Frame length above custom per-message control limit is rejected.
         let over_ctrl = ((MAX_MESH_CONTROL_FRAME_SIZE + 1) as u32).to_be_bytes();
         let mut cursor2 = std::io::Cursor::new(over_ctrl.as_slice());
-        let err2 =
-            read_mesh_frame_with_limit::<_, MeshResponse>(&mut cursor2, MAX_MESH_CONTROL_FRAME_SIZE)
-                .await
-                .unwrap_err();
+        let err2 = read_mesh_frame_with_limit::<_, MeshResponse>(
+            &mut cursor2,
+            MAX_MESH_CONTROL_FRAME_SIZE,
+        )
+        .await
+        .unwrap_err();
         assert!(err2.to_string().contains("invalid mesh frame length"));
 
         // 3. Truncated frame claiming 128 KiB with only 4 bytes of payload fails cleanly without huge alloc.

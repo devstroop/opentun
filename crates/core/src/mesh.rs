@@ -944,16 +944,17 @@ impl Mesh {
         let mut matched: Vec<Peer> = peers
             .into_iter()
             .filter(|p| p.effective_health())
-            .filter(|p| {
-                local
-                    .as_deref()
-                    .map(|l| !p.matches_id(l))
-                    .unwrap_or(true)
-            })
+            .filter(|p| local.as_deref().map(|l| !p.matches_id(l)).unwrap_or(true))
             .filter(|p| !exclude_pops.iter().any(|ex| p.matches_id(ex)))
             .filter(|p| pops.iter().any(|pop| p.matches_id(pop)))
             .collect();
-        matched.sort_by_key(|p| (p.effective_latency(), p.effective_load() as u64, p.id.clone()));
+        matched.sort_by_key(|p| {
+            (
+                p.effective_latency(),
+                p.effective_load() as u64,
+                p.id.clone(),
+            )
+        });
         matched
     }
 
@@ -1017,16 +1018,17 @@ impl Mesh {
         let mut healthy: Vec<Peer> = peers
             .into_iter()
             .filter(|p| p.effective_health())
-            .filter(|p| {
-                local
-                    .as_deref()
-                    .map(|l| !p.matches_id(l))
-                    .unwrap_or(true)
-            })
+            .filter(|p| local.as_deref().map(|l| !p.matches_id(l)).unwrap_or(true))
             .filter(|p| !exclude_pops.iter().any(|ex| p.matches_id(ex)))
             .filter(|p| matched_pops.iter().any(|pop| p.matches_id(pop)))
             .collect();
-        healthy.sort_by_key(|p| (p.effective_latency(), p.effective_load() as u64, p.id.clone()));
+        healthy.sort_by_key(|p| {
+            (
+                p.effective_latency(),
+                p.effective_load() as u64,
+                p.id.clone(),
+            )
+        });
         if healthy.is_empty() {
             None
         } else {

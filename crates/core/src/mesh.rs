@@ -390,6 +390,8 @@ pub struct Mesh {
     pop_hosts: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     /// Last refresh unix timestamp (seconds) per `pop_id` for TTL eviction.
     pop_updated_at: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Consecutive transient forwarding failures per normalized peer identifier.
+    consecutive_failures: Arc<Mutex<BTreeMap<String, u32>>>,
 }
 
 impl Mesh {
@@ -406,6 +408,7 @@ impl Mesh {
             pop_tunnels: Arc::new(Mutex::new(BTreeMap::new())),
             pop_hosts: Arc::new(Mutex::new(BTreeMap::new())),
             pop_updated_at: Arc::new(Mutex::new(BTreeMap::new())),
+            consecutive_failures: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -418,6 +421,7 @@ impl Mesh {
             pop_tunnels: Arc::new(Mutex::new(BTreeMap::new())),
             pop_hosts: Arc::new(Mutex::new(BTreeMap::new())),
             pop_updated_at: Arc::new(Mutex::new(BTreeMap::new())),
+            consecutive_failures: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -694,9 +698,49 @@ impl Mesh {
                 }
             }
         }
+        if healthy {
+            self.record_peer_success(id);
+        }
     }
 
-    /// Passive failure detector: immediately mark a peer unhealthy on forwarding failure.
+    /// Reset consecutive transient failure count for `id` after a successful probe or forward.
+    pub fn record_peer_success(&self, id: &str) {
+        let key = id.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.consecutive_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+
+    /// Record a transient forwarding error for `id`. Marks the peer unhealthy only after
+    /// `threshold` consecutive failures (minimum 1) to avoid flapping on transient blips.
+    /// Returns `true` if the peer was marked unhealthy.
+    pub fn record_peer_transient_failure(&self, id: &str, threshold: u32) -> bool {
+        let key = id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let limit = threshold.max(1);
+        let count = {
+            let mut map = self
+                .consecutive_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(key).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if count >= limit {
+            self.record_peer_failure(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Passive failure detector: immediately mark a peer unhealthy on hard failure.
     pub fn record_peer_failure(&self, id: &str) {
         let mut g = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         for p in g.iter_mut() {
@@ -1029,6 +1073,7 @@ impl Default for Mesh {
             pop_tunnels: Arc::new(Mutex::new(BTreeMap::new())),
             pop_hosts: Arc::new(Mutex::new(BTreeMap::new())),
             pop_updated_at: Arc::new(Mutex::new(BTreeMap::new())),
+            consecutive_failures: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 }

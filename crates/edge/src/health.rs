@@ -558,7 +558,16 @@ fn handle_edge_sync(
         if let Err((code, error)) =
             apply_snapshot_with_policy(es, signing_key, allow_loopback, require_signed, snap)
         {
-            return (code, Json(json!({ "ok": false, "error": error }))).into_response();
+            let body = if code == StatusCode::CONFLICT {
+                json!({
+                    "ok": false,
+                    "error": error,
+                    "applied_snapshot_version": es.map(|s| s.snapshot_guard.last()).unwrap_or(0),
+                })
+            } else {
+                json!({ "ok": false, "error": error })
+            };
+            return (code, Json(body)).into_response();
         }
     }
     Json(json!({

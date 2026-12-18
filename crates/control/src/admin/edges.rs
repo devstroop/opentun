@@ -445,6 +445,11 @@ pub fn serialize_edge_detail(entry: &EdgeEntry) -> Value {
 
 pub fn validate_ca_pem(ca_pem: Option<&str>) -> anyhow::Result<()> {
     if let Some(pem) = ca_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        if !pem.contains("-----BEGIN CERTIFICATE-----")
+            || !pem.contains("-----END CERTIFICATE-----")
+        {
+            anyhow::bail!("ca_pem must contain a PEM-encoded CERTIFICATE block");
+        }
         reqwest::Certificate::from_pem(pem.as_bytes())?;
     }
     Ok(())

@@ -476,6 +476,53 @@ fn apply_auth(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::Req
     }
 }
 
+fn apply_sync_response(next: &mut EdgeRuntimeStatus, v: &Value, synced_at: Option<u64>) {
+    let st = v.get("status").unwrap_or(v);
+    next.version = st
+        .get("version")
+        .and_then(|x| x.as_str())
+        .map(ToString::to_string);
+    next.uptime_seconds = st.get("uptime_seconds").and_then(|x| x.as_u64());
+    next.applied_snapshot_version = st.get("applied_snapshot_version").and_then(|x| x.as_u64());
+    next.cordoned = st
+        .get("cordoned")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    next.draining = st
+        .get("draining")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    next.tunnel_count = st.get("tunnels").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    next.connection_count = st.get("connections").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    if let Some(arr) = v.get("tunnels").and_then(Value::as_array) {
+        next.tunnel_count = arr.len();
+        next.tunnels = arr.clone();
+    }
+    if let Some(arr) = v.get("connections").and_then(Value::as_array) {
+        next.connection_count = arr.len();
+        next.connections = arr.clone();
+    }
+    if let Some(arr) = v.get("peers").and_then(Value::as_array) {
+        next.peers = arr.clone();
+    }
+    next.status = if !next.draining.is_empty() {
+        "draining".to_string()
+    } else if next.cordoned {
+        "cordoned".to_string()
+    } else {
+        "online".to_string()
+    };
+    if let Some(ts) = synced_at {
+        next.last_synced_epoch_secs = Some(ts);
+    }
+    next.last_error = None;
+}
+
 pub async fn poll_and_sync_edge(
     entry: &EdgeEntry,
     snapshot: Option<&opentun_proto::EdgeSnapshot>,
@@ -522,67 +569,51 @@ pub async fn poll_and_sync_edge(
         json!({})
     };
 
-    let sync_res = apply_auth(client.post(format!("{base}/_edge/v1/sync")), token)
+    let sync_url = format!("{base}/_edge/v1/sync");
+    let sync_res = apply_auth(client.post(&sync_url), token)
         .json(&payload)
         .send()
         .await;
     match sync_res {
-        Ok(resp) if resp.status().is_success() => {
-            let v: Value = match resp.json().await {
-                Ok(val) => val,
-                Err(e) => {
-                    tracing::warn!(edge_id = %entry.record.id, %e, "invalid JSON from edge /_edge/v1/sync");
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(val) => apply_sync_response(&mut next, &val, should_attach_snapshot.then_some(now)),
+            Err(e) => {
+                tracing::warn!(edge_id = %entry.record.id, %e, "invalid JSON from edge /_edge/v1/sync");
+                next.status = "unreachable".to_string();
+                next.last_error = Some(format!("invalid sync JSON: {e}"));
+            }
+        },
+        Ok(resp) if should_attach_snapshot && resp.status() == reqwest::StatusCode::CONFLICT => {
+            // Edge already holds an equal or newer snapshot version; fall back to a
+            // poll-only sync so we refresh `applied_snapshot_version` and live state
+            // instead of falsely marking the edge unreachable and looping on 409.
+            let refresh_res = apply_auth(client.post(&sync_url), token)
+                .json(&json!({}))
+                .send()
+                .await;
+            match refresh_res {
+                Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                    Ok(val) => apply_sync_response(&mut next, &val, None),
+                    Err(e) => {
+                        next.status = "unreachable".to_string();
+                        next.last_error = Some(format!("invalid sync JSON: {e}"));
+                    }
+                },
+                Ok(r) => {
+                    let code = r.status();
+                    let body = r.text().await.unwrap_or_default();
                     next.status = "unreachable".to_string();
-                    next.last_error = Some(format!("invalid sync JSON: {e}"));
-                    return next;
+                    next.last_error = Some(if body.is_empty() {
+                        format!("sync HTTP {code}")
+                    } else {
+                        format!("sync HTTP {code}: {body}")
+                    });
                 }
-            };
-            let st = v.get("status").unwrap_or(&v);
-            next.version = st
-                .get("version")
-                .and_then(|x| x.as_str())
-                .map(ToString::to_string);
-            next.uptime_seconds = st.get("uptime_seconds").and_then(|x| x.as_u64());
-            next.applied_snapshot_version =
-                st.get("applied_snapshot_version").and_then(|x| x.as_u64());
-            next.cordoned = st
-                .get("cordoned")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            next.draining = st
-                .get("draining")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|i| i.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            next.tunnel_count = st.get("tunnels").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            next.connection_count =
-                st.get("connections").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-            if let Some(arr) = v.get("tunnels").and_then(Value::as_array) {
-                next.tunnel_count = arr.len();
-                next.tunnels = arr.clone();
+                Err(e) => {
+                    next.status = "unreachable".to_string();
+                    next.last_error = Some(e.to_string());
+                }
             }
-            if let Some(arr) = v.get("connections").and_then(Value::as_array) {
-                next.connection_count = arr.len();
-                next.connections = arr.clone();
-            }
-            if let Some(arr) = v.get("peers").and_then(Value::as_array) {
-                next.peers = arr.clone();
-            }
-            next.status = if !next.draining.is_empty() {
-                "draining".to_string()
-            } else if next.cordoned {
-                "cordoned".to_string()
-            } else {
-                "online".to_string()
-            };
-            if should_attach_snapshot {
-                next.last_synced_epoch_secs = Some(now);
-            }
-            next.last_error = None;
         }
         Ok(resp) => {
             let code = resp.status();

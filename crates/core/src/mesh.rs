@@ -219,6 +219,10 @@ pub const HEADER_MESH_HOPS: &str = "x-opentun-hops";
 pub const HEADER_MESH_VISITED: &str = "x-opentun-visited";
 /// Default maximum number of cross-PoP forwarding hops allowed.
 pub const DEFAULT_MAX_HOPS: u8 = 2;
+/// Maximum allowed hop limit accepted by configuration validation.
+pub const MAX_ALLOWED_HOPS: u8 = 16;
+/// Default number of consecutive transient forwarding failures before marking a peer unhealthy.
+pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
 
 /// Normalize a configured hop limit so `0` falls back to [`DEFAULT_MAX_HOPS`].
 pub const fn normalize_max_hops(max_hops: u8) -> u8 {
@@ -276,10 +280,17 @@ impl MeshForwardGuard {
 
     /// Construct a guard from incoming HTTP headers (`X-Opentun-Hops` and `X-Opentun-Visited`).
     /// All visited PoP IDs are normalized to lowercase for consistent loop detection.
+    ///
+    /// If `X-Opentun-Hops` is present and non-empty but fails to parse as a `u8`, `hops` is
+    /// clamped to `max_hops + 1` so `validate_inbound` fails closed instead of resetting to 0.
     pub fn from_headers(hops_hdr: Option<&str>, visited_hdr: Option<&str>, max_hops: u8) -> Self {
-        let hops = hops_hdr
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .unwrap_or(0);
+        let normalized_max = normalize_max_hops(max_hops);
+        let hops = match hops_hdr.map(str::trim).filter(|s| !s.is_empty()) {
+            None => 0,
+            Some(raw) => raw
+                .parse::<u8>()
+                .unwrap_or_else(|_| normalized_max.saturating_add(1)),
+        };
         let mut visited: Vec<String> = Vec::new();
         if let Some(s) = visited_hdr {
             for part in s.split(',') {
@@ -291,7 +302,7 @@ impl MeshForwardGuard {
         }
         Self {
             hops,
-            max_hops: normalize_max_hops(max_hops),
+            max_hops: normalized_max,
             visited,
         }
     }
@@ -1575,11 +1586,38 @@ mod tests {
         let g_hdr = MeshForwardGuard::from_headers(Some("0"), None, 0);
         assert_eq!(g_hdr.max_hops, DEFAULT_MAX_HOPS);
 
-        let cfg = crate::config::EdgeConfig {
+        // 0 means use default in both validation and runtime normalization; > MAX_ALLOWED_HOPS fails validation.
+        let cfg_zero = crate::config::EdgeConfig {
             mesh_max_hops: Some(0),
             ..Default::default()
         };
-        assert!(cfg.validate_mesh_config().is_err());
-        assert_eq!(cfg.resolved_mesh_max_hops(), DEFAULT_MAX_HOPS);
+        assert!(cfg_zero.validate_mesh_config().is_ok());
+        assert_eq!(cfg_zero.resolved_mesh_max_hops(), DEFAULT_MAX_HOPS);
+
+        let cfg_over = crate::config::EdgeConfig {
+            mesh_max_hops: Some(MAX_ALLOWED_HOPS + 1),
+            ..Default::default()
+        };
+        assert!(cfg_over.validate_mesh_config().is_err());
+
+        // Malformed X-Opentun-Hops fails closed instead of resetting to 0.
+        let malformed = MeshForwardGuard::from_headers(Some("abc"), None, 2);
+        assert!(matches!(
+            malformed.validate_inbound("pop-a"),
+            Err(MeshLoopError::MaxHopsExceeded {
+                hops: 3,
+                max_hops: 2
+            })
+        ));
+
+        // Transient failures require threshold consecutive hits before marking unhealthy.
+        assert!(!mesh.record_peer_transient_failure("10.0.0.2:7845", DEFAULT_FAILURE_THRESHOLD));
+        assert!(!mesh.record_peer_transient_failure("10.0.0.2:7845", DEFAULT_FAILURE_THRESHOLD));
+        assert!(mesh.healthy_peers().iter().any(|p| p.pop_id == "pop-b"));
+        mesh.record_peer_success("10.0.0.2:7845");
+        assert!(!mesh.record_peer_transient_failure("10.0.0.2:7845", DEFAULT_FAILURE_THRESHOLD));
+        assert!(!mesh.record_peer_transient_failure("10.0.0.2:7845", DEFAULT_FAILURE_THRESHOLD));
+        assert!(mesh.record_peer_transient_failure("10.0.0.2:7845", DEFAULT_FAILURE_THRESHOLD));
+        assert!(!mesh.healthy_peers().iter().any(|p| p.pop_id == "pop-b"));
     }
 }

@@ -402,12 +402,7 @@ pub struct EdgeConfig {
         alias = "peer-token-hash"
     )]
     pub mesh_token_hash: Option<String>,
-    #[serde(
-        default,
-        alias = "mesh-ca",
-        alias = "mesh_ca",
-        alias = "mesh-ca-path"
-    )]
+    #[serde(default, alias = "mesh-ca", alias = "mesh_ca", alias = "mesh-ca-path")]
     pub mesh_ca_path: Option<String>,
     #[serde(
         default,
@@ -430,24 +425,26 @@ pub struct EdgeConfig {
         alias = "max-hops"
     )]
     pub mesh_max_hops: Option<u8>,
-    #[serde(
-        default,
-        alias = "mesh-probe-interval-ms",
-        alias = "probe_interval_ms"
-    )]
+    #[serde(default, alias = "mesh-probe-interval-ms", alias = "probe_interval_ms")]
     pub mesh_probe_interval_ms: Option<u64>,
 }
 
 impl EdgeConfig {
-    /// Resolve the effective cross-PoP forwarding hop limit (minimum 1; 0 falls back to default).
+    /// Resolve the effective cross-PoP forwarding hop limit (`None` or `Some(0)` uses `DEFAULT_MAX_HOPS`).
     pub fn resolved_mesh_max_hops(&self) -> u8 {
         crate::mesh::normalize_max_hops(self.mesh_max_hops.unwrap_or(0))
     }
 
-    /// Validate mesh configuration fields (e.g. `mesh_max_hops >= 1`).
+    /// Validate mesh configuration fields (`0` / `None` mean use default; values above
+    /// `MAX_ALLOWED_HOPS` are rejected).
     pub fn validate_mesh_config(&self) -> Result<(), String> {
-        if let Some(0) = self.mesh_max_hops {
-            return Err("mesh_max_hops must be >= 1".to_string());
+        if let Some(hops) = self.mesh_max_hops {
+            if hops > crate::mesh::MAX_ALLOWED_HOPS {
+                return Err(format!(
+                    "mesh_max_hops ({hops}) exceeds maximum allowed ({})",
+                    crate::mesh::MAX_ALLOWED_HOPS
+                ));
+            }
         }
         Ok(())
     }

@@ -361,7 +361,7 @@ export function App() {
                 render: (r) => (
                   <div>
                     <div style={{ fontWeight: 500 }}>{r.name}</div>
-                    <div className="ot-mono" style={{ fontSize: 11, opacity: 0.7 }}>
+                    <div className="ot-mono" style={{ fontSize: 11, color: "var(--ot-ink-secondary)" }}>
                       {r.id}
                     </div>
                   </div>
@@ -400,7 +400,7 @@ export function App() {
                 key: "actions",
                 header: "Actions",
                 render: (r) => (
-                  <div className="ot-row-actions">
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     <Button
                       size="sm"
                       disabled={busyId === `edge-detail:${r.id}`}
@@ -831,6 +831,8 @@ export function App() {
           <>
             <Button onClick={() => setEdgeModalOpen(false)}>Cancel</Button>
             <Button
+              type="submit"
+              form="edge-modal-form"
               variant="primary"
               disabled={
                 !edgeName.trim() ||
@@ -838,28 +840,6 @@ export function App() {
                 busyId === "create-edge" ||
                 (editingEdge ? busyId === `edge:${editingEdge.id}` : false)
               }
-              onClick={() => {
-                void (async () => {
-                  const ok = editingEdge
-                    ? await updateEdge(editingEdge.id, {
-                        name: edgeName.trim(),
-                        pop_id: edgePopId.trim() || undefined,
-                        admin_url: edgeAdminUrl.trim(),
-                        admin_token: edgeAdminToken.trim() || undefined,
-                        enabled: edgeEnabled,
-                      })
-                    : await createEdge({
-                        name: edgeName.trim(),
-                        pop_id: edgePopId.trim() || undefined,
-                        admin_url: edgeAdminUrl.trim(),
-                        admin_token: edgeAdminToken.trim() || undefined,
-                        enabled: edgeEnabled,
-                      });
-                  if (ok) {
-                    setEdgeModalOpen(false);
-                  }
-                })();
-              }}
             >
               {editingEdge ? "Save Changes" : "Add Edge"}
             </Button>
@@ -867,50 +847,76 @@ export function App() {
         }
       >
         <form
-          className="ot-dialog-form"
+          id="edge-modal-form"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
           onSubmit={(e) => {
             e.preventDefault();
+            if (!edgeName.trim() || !edgeAdminUrl.trim()) return;
+            void (async () => {
+              const ok = editingEdge
+                ? await updateEdge(editingEdge.id, {
+                    name: edgeName.trim(),
+                    pop_id: edgePopId.trim() || undefined,
+                    admin_url: edgeAdminUrl.trim(),
+                    admin_token: edgeAdminToken.trim() || undefined,
+                    enabled: edgeEnabled,
+                  })
+                : await createEdge({
+                    name: edgeName.trim(),
+                    pop_id: edgePopId.trim() || undefined,
+                    admin_url: edgeAdminUrl.trim(),
+                    admin_token: edgeAdminToken.trim() || undefined,
+                    enabled: edgeEnabled,
+                  });
+              if (ok) {
+                setEdgeModalOpen(false);
+              }
+            })();
           }}
         >
-          <div className="ot-field">
-            <label htmlFor="edge-name">Name</label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span className="ot-kpi-label">Name</span>
             <input
               id="edge-name"
+              className="ot-input"
               placeholder="e.g. bom-edge"
               value={edgeName}
               onChange={(e) => setEdgeName(e.target.value)}
             />
-          </div>
-          <div className="ot-field">
-            <label htmlFor="edge-pop">PoP ID</label>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span className="ot-kpi-label">PoP ID</span>
             <input
               id="edge-pop"
+              className="ot-input ot-input--mono"
               placeholder="e.g. bom2 (optional, defaults to name)"
               value={edgePopId}
               onChange={(e) => setEdgePopId(e.target.value)}
             />
-          </div>
-          <div className="ot-field">
-            <label htmlFor="edge-url">Admin URL</label>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span className="ot-kpi-label">Admin URL</span>
             <input
               id="edge-url"
+              className="ot-input ot-input--mono"
               placeholder="https://edge-admin.internal or http://127.0.0.1:17842"
               value={edgeAdminUrl}
               onChange={(e) => setEdgeAdminUrl(e.target.value)}
             />
-          </div>
-          <div className="ot-field">
-            <label htmlFor="edge-token">
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span className="ot-kpi-label">
               {editingEdge ? "Admin Token (leave blank to keep existing)" : "Admin Token"}
-            </label>
+            </span>
             <input
               id="edge-token"
               type="password"
+              className="ot-input ot-input--mono"
               placeholder="Edge --admin-token bearer secret"
               value={edgeAdminToken}
               onChange={(e) => setEdgeAdminToken(e.target.value)}
             />
-          </div>
+          </label>
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
             <input
               type="checkbox"
@@ -968,20 +974,30 @@ export function App() {
       >
         {edgeDetail ? (
           <div style={{ display: "grid", gap: 12, fontSize: 13 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "140px 1fr", gap: 6 }}>
-              <span style={{ opacity: 0.7 }}>Status</span>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "minmax(100px, auto) minmax(0, 1fr)",
+                gap: "6px 12px",
+              }}
+            >
+              <span style={{ color: "var(--ot-ink-secondary)" }}>Status</span>
               <span>
                 <StatusPill tone={edgeTone(edgeDetail.status)}>{edgeDetail.status}</StatusPill>
               </span>
-              <span style={{ opacity: 0.7 }}>PoP ID</span>
-              <span className="ot-mono">{edgeDetail.pop_id}</span>
-              <span style={{ opacity: 0.7 }}>Admin URL</span>
-              <span className="ot-mono">{edgeDetail.admin_url}</span>
-              <span style={{ opacity: 0.7 }}>Version</span>
+              <span style={{ color: "var(--ot-ink-secondary)" }}>PoP ID</span>
+              <span className="ot-mono" style={{ overflowWrap: "anywhere" }}>
+                {edgeDetail.pop_id}
+              </span>
+              <span style={{ color: "var(--ot-ink-secondary)" }}>Admin URL</span>
+              <span className="ot-mono" style={{ overflowWrap: "anywhere" }}>
+                {edgeDetail.admin_url}
+              </span>
+              <span style={{ color: "var(--ot-ink-secondary)" }}>Version</span>
               <span className="ot-mono">{edgeDetail.version || "—"}</span>
-              <span style={{ opacity: 0.7 }}>Snapshot Version</span>
+              <span style={{ color: "var(--ot-ink-secondary)" }}>Snapshot Version</span>
               <span className="ot-mono">{edgeDetail.applied_snapshot_version ?? "—"}</span>
-              <span style={{ opacity: 0.7 }}>Tunnels / Conns</span>
+              <span style={{ color: "var(--ot-ink-secondary)" }}>Tunnels / Conns</span>
               <span className="ot-mono">
                 {edgeDetail.tunnel_count ?? 0} / {edgeDetail.connection_count ?? 0}
               </span>

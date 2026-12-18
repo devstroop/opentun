@@ -95,6 +95,8 @@ pub struct Args {
     otlp_endpoint: Option<String>,
     #[arg(long, aliases = ["public-port-range", "public_port_pool", "public-port-pool"], num_args = 0..=1, default_missing_value = "22000-22999")]
     public_port_range: Option<String>,
+    #[arg(long, aliases = ["pop", "location", "edge-location"])]
+    pop_id: Option<String>,
 }
 
 pub(super) struct Registry {
@@ -306,6 +308,16 @@ pub async fn run_with_shutdown(
     } else {
         EdgeState::new()
     };
+    let pop_id_env = std::env::var("OPENTUN_POP_ID").ok();
+    if let Some(pop_id) = args
+        .pop_id
+        .as_deref()
+        .or(pop_id_env.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state.mesh.set_local_id(pop_id);
+    }
     // Preserve the AdminRegistry constructed and wired inside EdgeState::new() so
     // cordon/drain/connection views remain connected to EdgeState fields.
     let admin_registry = state.admin_registry.clone();

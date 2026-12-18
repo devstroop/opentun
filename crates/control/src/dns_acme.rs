@@ -358,6 +358,10 @@ impl ControlCertStore {
     }
 
     /// Insert or replace a certificate + private key pair for `domains`.
+    ///
+    /// Any previously stored entry whose domain set matches or overlaps
+    /// `domains` is retired so renewed certificates with an updated SAN list
+    /// do not leave stale entries behind.
     pub fn set_cert(
         &self,
         domains: Vec<String>,
@@ -371,11 +375,40 @@ impl ControlCertStore {
             key_pem: key_pem.into(),
         };
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.entries.iter_mut().find(|e| e.domains == norm_domains) {
-            *existing = entry;
-        } else {
-            g.entries.push(entry);
+        g.entries.retain(|e| {
+            if norm_domains.is_empty() {
+                !e.domains.is_empty()
+            } else {
+                !e.domains.iter().any(|d| norm_domains.contains(d))
+            }
+        });
+        g.entries.push(entry);
+    }
+
+    /// Retire all stored certificates whose domain list matches or overlaps
+    /// `domains`. Returns the number of entries removed.
+    pub fn remove_cert(&self, domains: &[String]) -> usize {
+        let norm_domains = normalize_domains(domains.to_vec());
+        if norm_domains.is_empty() {
+            return 0;
         }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = g.entries.len();
+        g.entries
+            .retain(|e| !e.domains.iter().any(|d| norm_domains.contains(d)));
+        if let Some(pd) = &g.primary_domains {
+            if pd.iter().any(|d| norm_domains.contains(d)) {
+                g.primary_domains = None;
+            }
+        }
+        before - g.entries.len()
+    }
+
+    /// Retire all stored certificates.
+    pub fn clear(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.entries.clear();
+        g.primary_domains = None;
     }
 
     /// Explicitly designate the certificate for `domains` as the primary
@@ -619,5 +652,32 @@ mod tests {
         let overridden = store.to_cert_bundle();
         assert_eq!(overridden.cert, b"CERT-1-RENEWED");
         assert_eq!(overridden.key, b"KEY-1-RENEWED");
+
+        // Renewing with an expanded SAN list retires the overlapping old entry.
+        store.set_cert(
+            vec!["app.example.com".into(), "www.example.com".into()],
+            "CERT-1-MULTI",
+            "KEY-1-MULTI",
+        );
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.remove_cert(&["www.example.com".into()]), 1);
+        assert_eq!(store.len(), 1);
+        store.clear();
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn control_dns_config_debug_redacts_api_token() {
+        let cfg = ControlDnsConfig {
+            provider: Some("cloudflare".into()),
+            edge_target: "edge.example.com".into(),
+            cloudflare_api_token: Some("cf-super-secret-token".into()),
+            cloudflare_zone_id: Some("zone-123".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("cf-super-secret-token"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("zone-123"));
     }
 }

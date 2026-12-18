@@ -73,7 +73,7 @@ impl SniCertResolver {
     }
 
     /// Parse PEM cert/key and return the resolved SAN/explicit DNS names plus
-    /// the [`CertifiedKey`] without mutating the resolver.
+    /// the [`rustls::sign::CertifiedKey`] without mutating the resolver.
     pub fn parse_pem_with_names(
         cert_pem: &str,
         key_pem: &str,

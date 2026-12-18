@@ -174,6 +174,8 @@ pub struct EdgeState {
     pub default_public_port_quota: Option<usize>,
     /// Per-tenant configured max allocated dynamic public ports.
     pub public_port_tenant_limits: Arc<DashMap<String, usize>>,
+    /// Shared eyeball SNI certificate resolver (hot-reloaded from disk, ACME, or Control `EdgeSnapshot.certs`).
+    pub eyeball_resolver: Arc<opentun_core::tls::SniCertResolver>,
 }
 
 static TENANT_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -301,6 +303,7 @@ impl EdgeState {
             max_public_ports_per_tenant: None,
             default_public_port_quota: None,
             public_port_tenant_limits: Arc::new(DashMap::new()),
+            eyeball_resolver: Arc::new(opentun_core::tls::SniCertResolver::new()),
         }
     }
 
@@ -844,13 +847,13 @@ impl EdgeState {
     /// edge state, so a `K8sController` reconciles into the same hostname
     /// mappings used for routing.
     pub fn to_control_state(&self) -> std::sync::Arc<opentun_control::ControlState> {
-        std::sync::Arc::new(opentun_control::ControlState {
-            connections: self.connections.clone(),
-            hostname_to_tunnel: self.hostname_to_tunnel.clone(),
-            hostname_tenants: self.hostname_tenants.clone(),
-            tenant_hostname_to_tunnel: self.tenant_hostname_to_tunnel.clone(),
-            connection_tenants: self.connection_tenants.clone(),
-        })
+        let mut cs = opentun_control::ControlState::new();
+        cs.connections = self.connections.clone();
+        cs.hostname_to_tunnel = self.hostname_to_tunnel.clone();
+        cs.hostname_tenants = self.hostname_tenants.clone();
+        cs.tenant_hostname_to_tunnel = self.tenant_hostname_to_tunnel.clone();
+        cs.connection_tenants = self.connection_tenants.clone();
+        std::sync::Arc::new(cs)
     }
 }
 

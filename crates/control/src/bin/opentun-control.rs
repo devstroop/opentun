@@ -165,24 +165,30 @@ async fn main() -> anyhow::Result<()> {
 
     // Optional control-plane DNS record manager & centralized ACME provisioner.
     #[cfg(feature = "acme")]
-    let dns_cloudflare_api_token = args
-        .dns_cloudflare_api_token
-        .clone()
-        .or_else(|| std::env::var("OPENTUN_DNS_CLOUDFLARE_API_TOKEN").ok());
+    let dns_provider = non_empty_opt(args.dns_provider.clone());
     #[cfg(feature = "acme")]
-    let dns_cloudflare_zone_id = args
-        .dns_cloudflare_zone_id
-        .clone()
-        .or_else(|| std::env::var("OPENTUN_DNS_CLOUDFLARE_ZONE_ID").ok());
+    let dns_edge_target = non_empty_opt(args.dns_edge_target.clone());
+    #[cfg(feature = "acme")]
+    let dns_cloudflare_api_token = non_empty_opt(args.dns_cloudflare_api_token.clone())
+        .or_else(|| non_empty_opt(std::env::var("OPENTUN_DNS_CLOUDFLARE_API_TOKEN").ok()));
+    #[cfg(feature = "acme")]
+    let dns_cloudflare_zone_id = non_empty_opt(args.dns_cloudflare_zone_id.clone())
+        .or_else(|| non_empty_opt(std::env::var("OPENTUN_DNS_CLOUDFLARE_ZONE_ID").ok()));
+    #[cfg(feature = "acme")]
+    let dns_webhook_url = non_empty_opt(args.dns_webhook_url.clone());
+    #[cfg(feature = "acme")]
+    let dns_webhook_method = non_empty_opt(args.dns_webhook_method.clone());
+    #[cfg(feature = "acme")]
+    let dns_hook_command = non_empty_opt(args.dns_hook_command.clone());
+    #[cfg(feature = "acme")]
+    let dns_zone_suffix = non_empty_opt(args.dns_zone_suffix.clone());
     #[cfg(feature = "acme")]
     let mut control_dns_provider: Option<Arc<dyn opentun_core::acme::DnsProvider>> = None;
     #[cfg(feature = "acme")]
     {
         let dns_cfg = opentun_control::dns_acme::ControlDnsConfig {
-            provider: args.dns_provider.clone(),
-            edge_target: args
-                .dns_edge_target
-                .clone()
+            provider: dns_provider.clone(),
+            edge_target: dns_edge_target
                 .or_else(|| derived_edge_addr.clone())
                 .unwrap_or_default(),
             record_type: opentun_control::dns_acme::ControlDnsRecordType::parse(
@@ -191,10 +197,10 @@ async fn main() -> anyhow::Result<()> {
             ttl: args.dns_ttl,
             cloudflare_api_token: dns_cloudflare_api_token.clone(),
             cloudflare_zone_id: dns_cloudflare_zone_id.clone(),
-            webhook_url: args.dns_webhook_url.clone(),
-            webhook_method: args.dns_webhook_method.clone(),
-            hook_command: args.dns_hook_command.clone(),
-            managed_zone_suffix: args.dns_zone_suffix.clone(),
+            webhook_url: dns_webhook_url.clone(),
+            webhook_method: dns_webhook_method.clone(),
+            hook_command: dns_hook_command.clone(),
+            managed_zone_suffix: dns_zone_suffix,
         };
         let has_dns_cfg = dns_cfg.provider.is_some()
             || dns_cfg.cloudflare_api_token.is_some()
@@ -249,12 +255,12 @@ async fn main() -> anyhow::Result<()> {
             renew_before_days: args.acme_renew_before_days,
             account_key_path: args.acme_account_key_path.clone(),
             accept_tos: args.acme_accept_tos,
-            dns_provider_type: args.dns_provider.clone(),
-            cloudflare_api_token: dns_cloudflare_api_token.clone(),
-            cloudflare_zone_id: dns_cloudflare_zone_id.clone(),
-            webhook_url: args.dns_webhook_url.clone(),
-            webhook_method: args.dns_webhook_method.clone(),
-            hook_command: args.dns_hook_command.clone(),
+            dns_provider_type: dns_provider,
+            cloudflare_api_token: dns_cloudflare_api_token,
+            cloudflare_zone_id: dns_cloudflare_zone_id,
+            webhook_url: dns_webhook_url,
+            webhook_method: dns_webhook_method,
+            hook_command: dns_hook_command,
             dns_ttl: Some(args.dns_ttl),
             ..Default::default()
         };
@@ -688,6 +694,11 @@ async fn run_sync_listener(
     // Cancel and await in-flight connection tasks so they do not outlive shutdown.
     conn_tasks.shutdown().await;
     Ok(())
+}
+
+#[cfg(feature = "acme")]
+fn non_empty_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn normalize_signing_key(input: String) -> Vec<u8> {

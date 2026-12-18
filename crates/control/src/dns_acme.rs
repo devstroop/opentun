@@ -62,7 +62,7 @@ pub fn effective_control_dns_ttl(ttl: u32) -> u32 {
 }
 
 /// Configuration for control-plane DNS record management.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ControlDnsConfig {
     pub provider: Option<String>,
     pub edge_target: String,
@@ -76,6 +76,26 @@ pub struct ControlDnsConfig {
     /// Optional zone suffix filter (e.g. `example.com`). When set, only
     /// hostnames equal to or ending with `.<suffix>` are reconciled in DNS.
     pub managed_zone_suffix: Option<String>,
+}
+
+impl std::fmt::Debug for ControlDnsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlDnsConfig")
+            .field("provider", &self.provider)
+            .field("edge_target", &self.edge_target)
+            .field("record_type", &self.record_type)
+            .field("ttl", &self.ttl)
+            .field(
+                "cloudflare_api_token",
+                &self.cloudflare_api_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cloudflare_zone_id", &self.cloudflare_zone_id)
+            .field("webhook_url", &self.webhook_url)
+            .field("webhook_method", &self.webhook_method)
+            .field("hook_command", &self.hook_command)
+            .field("managed_zone_suffix", &self.managed_zone_suffix)
+            .finish()
+    }
 }
 
 impl ControlDnsConfig {

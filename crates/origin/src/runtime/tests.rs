@@ -950,4 +950,79 @@ tunnel_secret = "toml-secret"
         assert_eq!(ing.load().rules[0].hostname, "toml.example.com");
         assert_eq!(ing.load().rules[0].service_url, "http://127.0.0.1:5555");
     }
+
+    #[tokio::test]
+    async fn build_origin_config_from_args_handles_multi_edge_overrides_and_fallbacks() {
+        use clap::Parser;
+        let cfg_path = std::env::temp_dir().join(format!(
+            "opentun-origin-edges-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        // 1. Config with no edge_url/edge_urls defaults to 127.0.0.1:7844.
+        std::fs::write(&cfg_path, "ha_connections = 2\n").unwrap();
+        let args_default =
+            Args::try_parse_from(["opentun-origin", "--config", cfg_path.to_str().unwrap()])
+                .unwrap();
+        let (cfg_def, watch_def) = build_origin_config_from_args(&args_default);
+        assert!(watch_def.is_some());
+        assert_eq!(cfg_def.effective_edge_urls(), vec!["127.0.0.1:7844"]);
+
+        // 2. Explicit --edge flags override config file edge_urls.
+        let args_override = Args::try_parse_from([
+            "opentun-origin",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--edge",
+            "127.0.0.1:9001",
+            "--edge",
+            "127.0.0.1:9002",
+        ])
+        .unwrap();
+        let (cfg_ovr, _) = build_origin_config_from_args(&args_override);
+        assert_eq!(
+            cfg_ovr.effective_edge_urls(),
+            vec!["127.0.0.1:9001", "127.0.0.1:9002"]
+        );
+
+        // 3. Invalid TOML falls back to CLI edges with hot-reload disabled.
+        std::fs::write(&cfg_path, "not valid = [toml").unwrap();
+        let (cfg_bad, watch_bad) = build_origin_config_from_args(&args_override);
+        assert!(watch_bad.is_none());
+        assert_eq!(
+            cfg_bad.effective_edge_urls(),
+            vec!["127.0.0.1:9001", "127.0.0.1:9002"]
+        );
+        let _ = std::fs::remove_file(&cfg_path);
+
+        // 4. ClientQuicEndpoints & empty-target guard in run_client_access_ha.
+        let client_cfg = build_quic_client_config(true, None, None, None).unwrap();
+        let eps = ClientQuicEndpoints::new(client_cfg.clone(), &[]).unwrap();
+        assert!(eps.endpoint_for("127.0.0.1:7844".parse().unwrap()).is_ok());
+        assert!(eps.endpoint_for("[::1]:7844".parse().unwrap()).is_ok());
+
+        let empty_setup = ClientAccessSetup {
+            edge_urls: vec![],
+            targets: vec![],
+            dev_mode: true,
+            ha_connections: 1,
+            account: "dev".into(),
+            service_token: String::new(),
+            target: "127.0.0.1:8080".into(),
+            tunnel_id: None,
+            ingress: None,
+            client_config: client_cfg,
+        };
+        let tok = opentun_core::CancellationToken::new();
+        let err = run_client_access_ha(
+            &empty_setup,
+            [0u8; 16],
+            None,
+            &tok,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no resolved edge targets"));
+    }
 }

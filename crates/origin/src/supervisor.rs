@@ -584,5 +584,38 @@ mod tests {
         });
         let sup = OriginSupervisor::new(cfg, String::new(), CancellationToken::new());
         assert_eq!(sup.resolved_target_count().await, 2);
+
+        // Fallback to edge_addr when config has no edge URLs and candidates are unhealthy.
+        let mut dead = opentun_core::edgediscovery::PopCandidate::new("dead.example.com", 7846);
+        dead.healthy = false;
+        let sup_fallback = OriginSupervisor::new(
+            opentun_core::config::shared_config(OriginConfig::default()),
+            "127.0.0.1:9999".into(),
+            CancellationToken::new(),
+        )
+        .with_pop_candidates(vec![dead]);
+        assert_eq!(
+            sup_fallback.select_target_for_slot(0),
+            ("127.0.0.1:9999".into(), "127.0.0.1".into())
+        );
+        assert_eq!(sup_fallback.resolved_target_count().await, 1);
+
+        // Healthy candidate without pre-resolved addresses falls back to target:port and SNI.
+        let mut host_only =
+            opentun_core::edgediscovery::PopCandidate::new("edge-host.example.com", 7844);
+        host_only.hostname.clear();
+        let sup_host = OriginSupervisor::new(
+            opentun_core::config::shared_config(OriginConfig::default()),
+            "127.0.0.1:9999".into(),
+            CancellationToken::new(),
+        )
+        .with_pop_candidates(vec![host_only]);
+        assert_eq!(
+            sup_host.select_target_for_slot(0),
+            (
+                "edge-host.example.com:7844".into(),
+                "edge-host.example.com".into()
+            )
+        );
     }
 }

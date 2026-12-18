@@ -2332,6 +2332,73 @@ mod tests {
         client_rt.pool.evict_generation(&addr_str, gen1);
         assert_eq!(client_rt.pool.pooled_count(), 0);
 
+        // 7. Unknown host/tunnel with no peers returns 404/502 over mesh stream
+        let mut s7 = client_rt.pool.open_stream(&addr_str).await.unwrap();
+        write_mesh_frame(
+            &mut s7,
+            &MeshRequest::ForwardHttp {
+                auth: auth.outbound_auth(),
+                guard: MeshForwardGuard::new(2),
+                tunnel_id: None,
+                host: "unknown.mesh.example".into(),
+                forwarded_proto: "https".into(),
+                method: "GET".into(),
+                uri: "/".into(),
+                headers: vec![],
+                body: vec![],
+                is_upgrade: false,
+            },
+        )
+        .await
+        .unwrap();
+        let r7: MeshResponse = read_mesh_frame(&mut s7).await.unwrap();
+        assert!(matches!(r7, MeshResponse::Error { .. }));
+
+        let mut s8 = client_rt.pool.open_stream(&addr_str).await.unwrap();
+        write_mesh_frame(
+            &mut s8,
+            &MeshRequest::ForwardTcp {
+                auth: auth.outbound_auth(),
+                guard: MeshForwardGuard::new(2),
+                tunnel_id: Some([0x99; 16]),
+                routing_key: None,
+                target_host: "127.0.0.1".into(),
+                target_port: 80,
+                raw_stream: true,
+            },
+        )
+        .await
+        .unwrap();
+        let r8: MeshResponse = read_mesh_frame(&mut s8).await.unwrap();
+        assert!(matches!(r8, MeshResponse::Error { .. }));
+
+        // 8. collect_local_gossip + find_local_tcp_transport with active/tenant/fallback entries
+        let (edge_io, _origin_io) = tokio::io::duplex(4096);
+        let dummy: Arc<dyn opentun_core::TunnelTransport + Send + Sync> =
+            Arc::new(YamuxTransport::new_client_io(edge_io));
+        let tid = [0x44u8; 16];
+        let tid_hex = opentun_core::auth::hex_encode(&tid);
+        state.connections.insert(tid, dummy.clone());
+        state.connection_tenants.insert(tid, "acme".into());
+        state.hostname_to_tunnel.insert("api.acme.test".into(), tid);
+        state.tenant_connections.insert("acme".into(), vec![tid]);
+        state
+            .fallback_connections
+            .entry("fb-key".into())
+            .or_default()
+            .push(dummy);
+
+        let (keys, hosts) = collect_local_gossip(&state);
+        assert!(keys.contains(&tid_hex));
+        assert!(keys.contains(&"acme".to_string()));
+        assert!(keys.contains(&"fb-key".to_string()));
+        assert_eq!(hosts.get("api.acme.test"), Some(&tid_hex));
+
+        assert!(find_local_tcp_transport(&state, Some(tid), None).is_some());
+        assert!(find_local_tcp_transport(&state, None, Some(&tid_hex)).is_some());
+        assert!(find_local_tcp_transport(&state, None, Some("acme")).is_some());
+        assert!(find_local_tcp_transport(&state, None, Some("fb-key")).is_some());
+
         shutdown.cancel();
     }
 }

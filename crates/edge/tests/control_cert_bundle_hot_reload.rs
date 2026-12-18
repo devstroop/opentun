@@ -177,4 +177,51 @@ fn edge_hot_reloads_and_rotates_control_cert_bundle_without_local_cert_files() {
     let encoded = serde_json::to_vec(&entry).unwrap();
     let decoded: ControlCertEntry = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(decoded.domains, entry.domains);
+
+    // 7. Entries-only and empty Control bundles must preserve a pre-existing local default cert.
+    let edge_local = EdgeState::new();
+    edge_local
+        .eyeball_resolver
+        .load_pem(
+            &stale_default.cert.pem(),
+            &stale_default.key_pair.serialize_pem(),
+            &["local.example".to_string()],
+        )
+        .unwrap();
+    let entries_only = opentun_proto::CertBundle {
+        cert: Vec::new(),
+        key: Vec::new(),
+        certs: vec![encoded],
+        ca: Vec::new(),
+    };
+    edge_local
+        .apply_control_snapshot(
+            make_signed_snapshot(1, entries_only, signing_key),
+            signing_key,
+        )
+        .unwrap();
+    assert_eq!(
+        edge_local
+            .eyeball_resolver
+            .resolve_for_host("")
+            .unwrap()
+            .cert[0]
+            .as_ref(),
+        stale_default.cert.der().as_ref()
+    );
+    edge_local
+        .apply_control_snapshot(
+            make_signed_snapshot(2, opentun_proto::CertBundle::default(), signing_key),
+            signing_key,
+        )
+        .unwrap();
+    assert_eq!(
+        edge_local
+            .eyeball_resolver
+            .resolve_for_host("")
+            .unwrap()
+            .cert[0]
+            .as_ref(),
+        stale_default.cert.der().as_ref()
+    );
 }

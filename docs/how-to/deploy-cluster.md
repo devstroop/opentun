@@ -66,11 +66,17 @@ Give each PoP a distinct `--pop-id` and list all other peer PoPs in `/etc/opentu
 ```toml
 pop_id = "region-a"
 peers = ["<pop-b-ip>:7844", "<pop-c-ip>:7844"]
+
+# Initial TLS certificates (required in production builds without dev-tls)
+cert_path = "/etc/opentun/eyeball.pem"
+key_path = "/etc/opentun/eyeball-key.pem"
+origin_cert_path = "/etc/opentun/origin.pem"
+origin_key_path = "/etc/opentun/origin-key.pem"
 ```
 
 `opentun-edge` reads `peers` from `edge.toml` at startup (`ControlSync` does not distribute peer lists). When adding or removing a PoP, update `edge.toml` and perform a rolling restart across existing PoPs (add new peers before shifting DNS traffic to them; drain and remove in reverse order).
 
-> **ACME in multi-PoP clusters:** Official release binaries include ACME (`--features production`), while default source builds omit it (build with `--features acme` or `--no-default-features --features production`). **Do not use `HTTP-01`** with a shared round-robin/GeoDNS `edge.example.com` record — port `80` validation requests can hit a PoP that did not initiate the order. Use `DNS-01` or distribute shared certificates via `--certs-dir` (see [TLS and certificates](tls-and-certificates.md)).
+> **ACME in multi-PoP clusters:** Official release binaries include ACME (`--features production`), while default source builds omit it (build with `--features acme` or `--no-default-features --features production`). **Do not use `HTTP-01`** with a shared round-robin/GeoDNS `edge.example.com` record — port `80` validation requests can hit a PoP that did not initiate the order. Use `DNS-01` or distribute shared certificates via `--certs-dir` (see [TLS and certificates](tls-and-certificates.md)). Production builds without `dev-tls` require an initial certificate (`cert_path`/`key_path` or `certs_dir`) at startup even when ACME is enabled.
 
 When using a 64-character hex signing key, pass it via `OPENTUN_CONTROL_SYNC_SIGNING_KEY_HEX` so `opentun-edge` hex-decodes it to match `opentun-control --sync-signing-key`:
 
@@ -83,6 +89,10 @@ opentun-edge \
   --eyeball-listen 0.0.0.0:443 \
   --always-use-https \
   --service-token "<service-token>" \
+  --cert-path /etc/opentun/eyeball.pem \
+  --key-path /etc/opentun/eyeball-key.pem \
+  --origin-cert /etc/opentun/origin.pem \
+  --origin-key /etc/opentun/origin-key.pem \
   --control-sync-endpoint <control-private-ip>:17841 \
   --control-sync-ca /etc/opentun/sync-ca.pem \
   --control-sync-cert /etc/opentun/edge-sync.pem \

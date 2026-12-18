@@ -55,7 +55,7 @@ opentun-control \
 
 Configure `opentun-edge` to bind public ports, connect to `opentun-control` over loopback mTLS, and terminate TLS (see [TLS and certificates](tls-and-certificates.md) for ACME or static/SNI certificate options).
 
-> **ACME support:** Official release binaries are built with `--features production` (which includes `acme`). If you build `opentun-edge` from source, pass `--features acme` or `--no-default-features --features production` — default Cargo builds omit ACME.
+> **ACME support:** Official release binaries are built with `--features production` (which includes `acme`). If you build `opentun-edge` from source, pass `--features acme` or `--no-default-features --features production` — default Cargo builds omit ACME. Production builds without `dev-tls` require an initial certificate (`--cert-path`/`--key-path` or `--certs-dir`, or the equivalent keys in `edge.toml`) at startup.
 
 When using a 64-character hex signing key, pass it to `opentun-edge` via `OPENTUN_CONTROL_SYNC_SIGNING_KEY_HEX` so both binaries decode the same 32-byte key (`--control-sync-signing-key` treats its argument as raw UTF-8 bytes, whereas `opentun-control --sync-signing-key` hex-decodes even-length hex strings):
 
@@ -68,6 +68,10 @@ opentun-edge \
   --eyeball-listen 0.0.0.0:443 \
   --always-use-https \
   --service-token "<service-token>" \
+  --cert-path /etc/opentun/eyeball.pem \
+  --key-path /etc/opentun/eyeball-key.pem \
+  --origin-cert /etc/opentun/origin.pem \
+  --origin-key /etc/opentun/origin-key.pem \
   --control-sync-endpoint 127.0.0.1:17841 \
   --control-sync-ca /etc/opentun/sync-ca.pem \
   --control-sync-cert /etc/opentun/edge-sync.pem \

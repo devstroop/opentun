@@ -163,6 +163,8 @@ mod edge_state_and_registry_tests {
         assert_eq!(state.peers_vec().len(), 2);
         assert!(state.select_pop().is_some());
         assert!(state.route_cross_pop("k").is_some());
+        assert_eq!(EdgeState::new().pop_location(), "local");
+        assert_eq!(state.pop_location(), "pop-1");
         state.propagate_health("10.0.0.2:443", false);
         assert_eq!(state.healthy_peers().len(), 1);
         assert!(state.remove_peer("10.0.0.2:443"));

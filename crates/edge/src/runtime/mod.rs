@@ -56,6 +56,12 @@ pub struct Args {
     always_use_https: bool,
     #[arg(long, default_value = "", aliases = ["admin-token", "token"])]
     admin_token: String,
+    #[arg(long, aliases = ["admin-cert-path"])]
+    admin_cert: Option<String>,
+    #[arg(long, aliases = ["admin-key-path"])]
+    admin_key: Option<String>,
+    #[arg(long, aliases = ["admin-ca-path"])]
+    admin_ca: Option<String>,
     // Control-sync (outbound to opentun-control)
     #[arg(long, aliases = ["control-sync-endpoint", "control-sync-addr", "control-endpoint", "control-url", "sync-endpoint"])]
     control_sync_endpoint: Option<String>,
@@ -95,6 +101,27 @@ pub struct Args {
     otlp_endpoint: Option<String>,
     #[arg(long, aliases = ["public-port-range", "public_port_pool", "public-port-pool"], num_args = 0..=1, default_missing_value = "22000-22999")]
     public_port_range: Option<String>,
+    #[arg(long, aliases = ["pop", "location", "edge-location"])]
+    pop_id: Option<String>,
+    // Multi-PoP mesh transport
+    #[arg(long, aliases = ["mesh-addr"])]
+    mesh_listen: Option<String>,
+    #[arg(long = "mesh-peer", alias = "mesh-peers")]
+    mesh_peer: Vec<String>,
+    #[arg(long)]
+    mesh_token: Option<String>,
+    #[arg(long)]
+    mesh_token_hash: Option<String>,
+    #[arg(long, aliases = ["mesh-ca-path"])]
+    mesh_ca: Option<String>,
+    #[arg(long, aliases = ["mesh-cert-path"])]
+    mesh_cert: Option<String>,
+    #[arg(long, aliases = ["mesh-key-path"])]
+    mesh_key: Option<String>,
+    #[arg(long)]
+    mesh_max_hops: Option<u8>,
+    #[arg(long)]
+    mesh_probe_interval_ms: Option<u64>,
 }
 
 pub(super) struct Registry {
@@ -306,6 +333,16 @@ pub async fn run_with_shutdown(
     } else {
         EdgeState::new()
     };
+    let pop_id_env = std::env::var("OPENTUN_POP_ID").ok();
+    if let Some(pop_id) = args
+        .pop_id
+        .as_deref()
+        .or(pop_id_env.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state.mesh.set_local_id(pop_id);
+    }
     // Preserve the AdminRegistry constructed and wired inside EdgeState::new() so
     // cordon/drain/connection views remain connected to EdgeState fields.
     let admin_registry = state.admin_registry.clone();
@@ -314,25 +351,119 @@ pub async fn run_with_shutdown(
             .always_use_https
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    for peer_addr in &args.mesh_peer {
+        let trimmed = peer_addr.trim();
+        if !trimmed.is_empty() {
+            state.mesh.add_peer(opentun_core::mesh::Peer::new(
+                trimmed.to_string(),
+                trimmed.to_string(),
+            ));
+        }
+    }
+    if let Some(mh) = args.mesh_max_hops {
+        state.set_mesh_max_hops(mh);
+    }
     let state = std::sync::Arc::new(state);
 
-    // Local health / admin surface (/healthz, /readyz, /metrics, /admin/hostname-mappings).
+    // Local health / admin surface (/healthz, /readyz, /metrics, /admin/*).
     let health_state = state.clone();
     let health_token = if args.admin_token.trim().is_empty() {
         None
     } else {
         Some(args.admin_token.clone())
     };
+    let health_pop_id = args
+        .pop_id
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.pop_id.clone()));
+    let env_signing_key = std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY").ok();
+    let env_signing_key_hex = std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY_HEX").ok();
+    let (signing_key_configured, health_signing_key) = resolve_configured_signing_key(
+        args.control_sync_signing_key.as_deref(),
+        env_signing_key.as_deref(),
+        env_signing_key_hex.as_deref(),
+    );
+    let control_sync_signing_key = health_signing_key.clone();
+    let admin_cert = args.admin_cert.clone();
+    let admin_key = args.admin_key.clone();
+    let admin_ca = args.admin_ca.clone();
     let shutdown_health = shutdown.clone();
     let health_handle = tokio::spawn(async move {
-        let app = health::router_with_token_and_loopback(
+        let app = health::router_with_options(
             Some(health_state),
-            health_token,
-            admin_addr.ip().is_loopback(),
+            health::EdgeAdminOptions {
+                admin_token: health_token,
+                allow_unauth_loopback: admin_addr.ip().is_loopback(),
+                pop_id: health_pop_id,
+                signing_key: health_signing_key,
+                require_signed_snapshots: signing_key_configured,
+            },
         );
+        let tls_cfg = match (
+            admin_cert.as_deref(),
+            admin_key.as_deref(),
+            admin_ca.as_deref(),
+        ) {
+            (Some(cert), Some(key), ca_opt) => {
+                let res = (|| -> anyhow::Result<Arc<rustls::ServerConfig>> {
+                    let cert_pem = read_pem(cert)?;
+                    let key_pem = read_pem(key)?;
+                    if let Some(ca) = ca_opt {
+                        let ca_pem = read_pem(ca)?;
+                        opentun_core::tls::control_sync_mtls_server_config(
+                            &ca_pem, &cert_pem, &key_pem,
+                        )
+                    } else {
+                        let resolver = opentun_core::tls::CertResolver::new();
+                        resolver.load_pem(&cert_pem, &key_pem, &[])?;
+                        Ok(opentun_core::tls::server_config_with_resolver(
+                            std::sync::Arc::new(resolver),
+                            None,
+                        ))
+                    }
+                })();
+                match res {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        tracing::error!(%e, "failed to load admin TLS config");
+                        return;
+                    }
+                }
+            }
+            (None, None, None) => None,
+            _ => {
+                tracing::error!(
+                    "partial admin TLS configuration: --admin-cert and --admin-key are both required when configuring admin TLS"
+                );
+                return;
+            }
+        };
         match tokio::net::TcpListener::bind(admin_addr).await {
             Ok(listener) => {
-                if let Err(e) = axum::serve(listener, app)
+                if let Some(tls_cfg) = tls_cfg {
+                    let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+                    loop {
+                        tokio::select! {
+                            _ = shutdown_health.cancelled() => break,
+                            res = listener.accept() => {
+                                let Ok((stream, _)) = res else { continue; };
+                                let acceptor = acceptor.clone();
+                                let app = app.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(tls) = acceptor.accept(stream).await {
+                                        let io = hyper_util::rt::TokioIo::new(tls);
+                                        let svc = hyper_util::service::TowerToHyperService::new(app);
+                                        let _ = hyper_util::server::conn::auto::Builder::new(
+                                            hyper_util::rt::TokioExecutor::new(),
+                                        )
+                                        .serve_connection(io, svc)
+                                        .await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                } else if let Err(e) = axum::serve(listener, app)
                     .with_graceful_shutdown(async move { shutdown_health.cancelled().await })
                     .await
                 {
@@ -491,7 +622,7 @@ pub async fn run_with_shutdown(
         }
     };
     let origin_tls_server_config = if origin_loaded {
-        opentun_core::tls::server_config_with_resolver(
+        opentun_core::tls::tunnel_server_config_with_resolver(
             origin_resolver.clone(),
             tls_min_version.as_deref(),
         )
@@ -500,7 +631,7 @@ pub async fn run_with_shutdown(
             tracing::warn!(
                 "origin TLS resolver could not load certificates; falling back to eyeball resolver in dev mode"
             );
-            opentun_core::tls::server_config_with_resolver(
+            opentun_core::tls::tunnel_server_config_with_resolver(
                 eyeball_resolver.clone(),
                 tls_min_version.as_deref(),
             )
@@ -598,21 +729,7 @@ pub async fn run_with_shutdown(
         .or_else(|| std::env::var("CONTROL_SYNC_ENDPOINT").ok());
     let mut control_sync_handle: Option<tokio::task::JoinHandle<()>> = None;
     if let Some(endpoint) = control_sync_endpoint {
-        let mut signing_key = args
-            .control_sync_signing_key
-            .clone()
-            .or_else(|| std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY").ok())
-            .map(|s| s.into_bytes())
-            .unwrap_or_default();
-        // Also accept hex-encoded keys.
-        if signing_key.is_empty() {
-            if let Ok(hex) = std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY_HEX") {
-                signing_key = (0..hex.len())
-                    .step_by(2)
-                    .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                    .collect();
-            }
-        }
+        let signing_key = control_sync_signing_key;
         let allow_unsigned = args.allow_unsigned_snapshots
             || dev_mode
             || std::env::var("OPENTUN_DEV_MODE").ok().as_deref() == Some("1")
@@ -648,6 +765,61 @@ pub async fn run_with_shutdown(
         let handle = crate::control_sync::spawn(client);
         control_sync_handle = Some(handle);
         tracing::info!("control-sync client task started");
+    }
+
+    // Start authenticated multi-PoP mesh listener & peer health/gossip prober.
+    let mesh_listen = args
+        .mesh_listen
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.mesh_listen.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut mesh_server_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut mesh_prober_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if mesh_listen.is_some() || !state.mesh.peers().is_empty() {
+        let mut mesh_cfg = cfg.clone().unwrap_or_default();
+        if let Some(t) = &args.mesh_token {
+            mesh_cfg.mesh_token = Some(t.clone());
+        }
+        if let Some(h) = &args.mesh_token_hash {
+            mesh_cfg.mesh_token_hash = Some(h.clone());
+        }
+        if let Some(ca) = &args.mesh_ca {
+            mesh_cfg.mesh_ca_path = Some(ca.clone());
+        }
+        if let Some(cert) = &args.mesh_cert {
+            mesh_cfg.mesh_cert_path = Some(cert.clone());
+        }
+        if let Some(key) = &args.mesh_key {
+            mesh_cfg.mesh_key_path = Some(key.clone());
+        }
+        if let Some(mh) = args.mesh_max_hops {
+            mesh_cfg.mesh_max_hops = Some(mh);
+        }
+        let probe_ms = args
+            .mesh_probe_interval_ms
+            .or(mesh_cfg.mesh_probe_interval_ms)
+            .unwrap_or(5_000);
+        let mesh_auth = crate::mesh::MeshAuthConfig::from_edge_config(&mesh_cfg)?;
+        let mesh_runtime = Arc::new(crate::mesh::MeshRuntime::new(
+            mesh_auth,
+            mesh_cfg.resolved_mesh_max_hops(),
+            std::time::Duration::from_millis(probe_ms),
+        ));
+        state.set_mesh_runtime(mesh_runtime.clone());
+        if let Some(listen_str) = mesh_listen {
+            let mesh_addr: SocketAddr = listen_str.parse()?;
+            let mesh_listener = TcpListener::bind(mesh_addr).await.map_err(|e| {
+                tracing::error!(%mesh_addr, %e, "failed to bind mesh listener");
+                e
+            })?;
+            let bound_mesh = mesh_listener.local_addr().unwrap_or(mesh_addr);
+            tracing::info!(addr = %bound_mesh, "edge mesh listening");
+            mesh_server_handle =
+                Some(mesh_runtime.spawn_server(mesh_listener, state.clone(), shutdown.clone()));
+        }
+        mesh_prober_handle = Some(mesh_runtime.spawn_prober(state.clone(), shutdown.clone()));
+        tracing::info!("multi-PoP mesh runtime started");
     }
 
     // Spawn QUIC accept loop (rich path).
@@ -858,6 +1030,12 @@ pub async fn run_with_shutdown(
             Err(e) => tracing::error!(%e, "control-sync task panicked"),
         }
     }
+    if let Some(h) = mesh_server_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = mesh_prober_handle {
+        let _ = h.await;
+    }
     Ok(())
 }
 
@@ -880,6 +1058,172 @@ fn resolve_eyeball_addr(
     Ok(Some(s.parse()?))
 }
 
+fn resolve_configured_signing_key(
+    cli: Option<&str>,
+    env_raw: Option<&str>,
+    env_hex: Option<&str>,
+) -> (bool, Vec<u8>) {
+    if let Some(raw) = cli.or(env_raw).map(str::trim).filter(|s| !s.is_empty()) {
+        return (true, resolve_signing_key(raw));
+    }
+    if let Some(hex) = env_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_hex = hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        let bytes = if valid_hex {
+            (0..hex.len())
+                .step_by(2)
+                .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return (true, bytes);
+    }
+    (false, Vec::new())
+}
+
+fn resolve_signing_key(raw: &str) -> Vec<u8> {
+    let raw_trim = raw.trim();
+    if raw_trim.is_empty() {
+        return Vec::new();
+    }
+    let is_hex = |v: &str| {
+        !v.is_empty() && v.len().is_multiple_of(2) && v.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let s = if is_hex(raw_trim) {
+        raw_trim.to_string()
+    } else if std::path::Path::new(raw_trim).is_file() {
+        match std::fs::read_to_string(raw_trim) {
+            Ok(content) => content.trim().to_string(),
+            Err(e) => {
+                tracing::warn!(path = raw_trim, %e, "failed to read signing key file; failing closed");
+                return Vec::new();
+            }
+        }
+    } else {
+        raw_trim.to_string()
+    };
+    if is_hex(&s) {
+        (0..s.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+            .collect()
+    } else {
+        s.into_bytes()
+    }
+}
+
+fn read_pem(p: &str) -> std::io::Result<String> {
+    if p.contains("-----BEGIN") {
+        Ok(p.to_string())
+    } else {
+        std::fs::read_to_string(p)
+    }
+}
+
 pub async fn run_binary(args: Args) -> anyhow::Result<()> {
     run(args).await
+}
+
+#[cfg(test)]
+mod runtime_unit_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_signing_key_handles_hex_raw_file_and_dir() {
+        assert_eq!(resolve_signing_key(""), Vec::<u8>::new());
+        assert_eq!(
+            resolve_signing_key("  deadbeef  "),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(resolve_signing_key("my-raw-secret"), b"my-raw-secret");
+
+        let dir = std::env::temp_dir().join(format!("opentun-edge-rt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Directory path must not abort startup; treated as literal bytes rather than failing.
+        assert_eq!(
+            resolve_signing_key(dir.to_str().unwrap()),
+            dir.to_str().unwrap().as_bytes()
+        );
+
+        // Unreadable / non-UTF-8 file fails closed to empty key without aborting startup.
+        let bad_file = dir.join("bad.key");
+        std::fs::write(&bad_file, [0xffu8, 0xfe, 0xfd]).unwrap();
+        assert_eq!(
+            resolve_signing_key(bad_file.to_str().unwrap()),
+            Vec::<u8>::new()
+        );
+
+        let hex_file = dir.join("key.hex");
+        std::fs::write(&hex_file, "  cafebabe \n").unwrap();
+        assert_eq!(
+            resolve_signing_key(hex_file.to_str().unwrap()),
+            vec![0xca, 0xfe, 0xba, 0xbe]
+        );
+
+        let raw_file = dir.join("key.txt");
+        std::fs::write(&raw_file, "plain-key-value\n").unwrap();
+        assert_eq!(
+            resolve_signing_key(raw_file.to_str().unwrap()),
+            b"plain-key-value"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pem_supports_inline_and_file() {
+        let inline = "-----BEGIN CERTIFICATE-----\nABC\n-----END CERTIFICATE-----";
+        assert_eq!(read_pem(inline).unwrap(), inline);
+
+        let file =
+            std::env::temp_dir().join(format!("opentun-edge-pem-{}.pem", std::process::id()));
+        std::fs::write(&file, inline).unwrap();
+        assert_eq!(read_pem(file.to_str().unwrap()).unwrap(), inline);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn resolve_eyeball_addr_handles_defaults_and_disabled() {
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            resolve_eyeball_addr(None, None, ip, 8443).unwrap(),
+            Some("127.0.0.1:8443".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_eyeball_addr(Some("off"), None, ip, 8443).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_eyeball_addr(None, Some("disabled"), ip, 8443).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_eyeball_addr(Some("0.0.0.0:9443"), None, ip, 8443).unwrap(),
+            Some("0.0.0.0:9443".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn resolve_configured_signing_key_supports_cli_and_env_fallbacks() {
+        assert_eq!(
+            resolve_configured_signing_key(None, None, None),
+            (false, vec![])
+        );
+        assert_eq!(
+            resolve_configured_signing_key(Some("deadbeef"), Some("ignored"), Some("aa")),
+            (true, vec![0xde, 0xad, 0xbe, 0xef])
+        );
+        assert_eq!(
+            resolve_configured_signing_key(None, Some("env-secret"), Some("aa")),
+            (true, b"env-secret".to_vec())
+        );
+        assert_eq!(
+            resolve_configured_signing_key(None, None, Some("cafebabe")),
+            (true, vec![0xca, 0xfe, 0xba, 0xbe])
+        );
+        // Invalid hex still marks configured=true so caller fails closed instead of allowing unsigned.
+        assert_eq!(
+            resolve_configured_signing_key(None, None, Some("not-hex")),
+            (true, vec![])
+        );
+    }
 }

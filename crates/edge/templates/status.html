@@ -13,7 +13,7 @@
 <p class="ot-subtitle">Point-of-presence diagnostics for <code class="ot-host">{{ host }}</code></p>
 </header>
 {% include "partials/topology.html" %}
-<section class="ot-guidance">
+<section class="ot-guidance" style="grid-template-columns: 1fr;">
 <div class="ot-card">
 <h2 class="ot-section-title">PoP Details</h2>
 <dl class="ot-kv">
@@ -25,15 +25,6 @@
 <dd>{{ tls_mode }}</dd>
 <dt>State</dt>
 <dd>{{ status_label }}</dd>
-</dl>
-</div>
-<div class="ot-card">
-<h2 class="ot-section-title">Capacity &amp; Mesh</h2>
-<dl class="ot-kv">
-<dt>Active Tunnels</dt>
-<dd>{{ active_connections }}</dd>
-<dt>Healthy Mesh Peers</dt>
-<dd>{{ healthy_peers }}</dd>
 </dl>
 </div>
 </section>

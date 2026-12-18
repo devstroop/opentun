@@ -1,6 +1,11 @@
-//! Multi-PoP mesh helpers for the edge.
+//! Multi-PoP mesh helpers, authenticated peer transport, placement gossip, and forwarding.
+
+pub mod protocol;
+pub mod transport;
 
 pub use opentun_core::mesh::*;
+pub use protocol::*;
+pub use transport::*;
 
 use std::sync::Arc;
 

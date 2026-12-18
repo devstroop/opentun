@@ -10,6 +10,8 @@ tutorials, how-to guides, reference, and explanation.
 
 ## How-to guides (task-oriented)
 
+- [Deploy standalone](how-to/deploy-standalone.md)
+- [Deploy a cluster](how-to/deploy-cluster.md)
 - [Deploy with Docker](how-to/deploy-docker.md)
 - [Deploy with systemd](how-to/deploy-systemd.md)
 - [Deploy on Kubernetes](how-to/deploy-kubernetes.md)

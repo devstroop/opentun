@@ -157,8 +157,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: install cargo-audit
-        run: cargo install cargo-audit --locked
+      - uses: taiki-e/install-action@cargo-audit
       # RUSTSEC-2026-0600 affects kube-client's optional openssl-tls feature;
       # opentun uses rustls-tls, so that code path is not compiled. Re-evaluate on kube upgrades.
       - run: cargo audit --ignore RUSTSEC-2026-0600

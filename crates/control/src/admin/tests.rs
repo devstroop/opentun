@@ -217,6 +217,7 @@ async fn admin_loopback_no_token_allowed() {
         edge_state: None,
         edge_addr: None,
         listen_addr: None,
+        edges: EdgeDirectory::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -256,6 +257,7 @@ async fn admin_non_loopback_requires_token() {
         edge_state: None,
         edge_addr: None,
         listen_addr: None,
+        edges: EdgeDirectory::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -349,6 +351,7 @@ fn make_test_state_with_port(registry: &Registry, edge_addr: Option<&str>) -> Ar
         edge_state: None,
         edge_addr: edge_addr.map(str::to_string),
         listen_addr: None,
+        edges: EdgeDirectory::new(),
     })
 }
 
@@ -442,6 +445,7 @@ async fn admin_hostname_mappings_ready_503_local_cfg_and_bundle_aliases() {
         edge_state: Some(edge_state.clone()),
         edge_addr: None,
         listen_addr: None,
+        edges: EdgeDirectory::new(),
     });
 
     assert!(diagnostic_bundle_build(&state).get("status").is_some());
@@ -583,6 +587,7 @@ async fn create_tunnel_handler_handles_empty_body_and_persists_to_registry() {
         edge_state: Some(edge_state.clone()),
         edge_addr: Some("edge.example.com:4433".into()),
         listen_addr: None,
+        edges: EdgeDirectory::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -701,6 +706,7 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
         edge_state: Some(edge_state.clone()),
         edge_addr: Some("  ".into()),
         listen_addr: Some("10.0.0.10:20242".into()),
+        edges: EdgeDirectory::new(),
     });
     assert_eq!(state.resolved_edge_addr(), "127.0.0.1:7844");
     assert_eq!(
@@ -879,5 +885,525 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
         .hostname_to_tunnel
         .contains_key("bad.acme.internal"));
 
+    let tunnels_resp = send_http(
+        addr,
+        "GET /admin/tunnels HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(tunnels_resp.starts_with("HTTP/1.1 200"), "{tunnels_resp}");
+    assert!(tunnels_resp.contains(&tid_hex), "{tunnels_resp}");
+
+    let tenants_resp = send_http(
+        addr,
+        "GET /admin/tenants HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(tenants_resp.starts_with("HTTP/1.1 200"), "{tenants_resp}");
+    assert!(tenants_resp.contains("\"tunnels\":1"), "{tenants_resp}");
+
+    let audit_resp = send_http(
+        addr,
+        "GET /admin/audit HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(audit_resp.starts_with("HTTP/1.1 200"), "{audit_resp}");
+    assert!(
+        audit_resp.contains("hostname_mappings.update"),
+        "{audit_resp}"
+    );
+
     srv.abort();
+}
+
+#[tokio::test]
+async fn edge_crud_outbound_poll_cordon_and_persistence() {
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    let mock_edge_app = Router::new()
+        .route(
+            "/admin/status",
+            get(|| async {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "pop_id": "pop-a",
+                    "version": "0.4.1",
+                    "uptime_seconds": 12,
+                    "applied_snapshot_version": 3,
+                    "cordoned": false,
+                    "draining": [],
+                    "tunnels": 1,
+                    "connections": 1,
+                    "peers": 0
+                }))
+            }),
+        )
+        .route(
+            "/admin/tunnels",
+            get(|| async {
+                Json(serde_json::json!([{
+                    "id": "11111111111111111111111111111111",
+                    "tunnel_id": "11111111111111111111111111111111",
+                    "tenant": "default",
+                    "pop_id": "pop-a",
+                    "connection_count": 1,
+                    "remote_peer": "10.0.0.2:9000",
+                    "draining": false,
+                    "status": "active"
+                }]))
+            }),
+        )
+        .route(
+            "/admin/connections",
+            get(|| async {
+                Json(serde_json::json!([{
+                    "id": "pop-a:11111111111111111111111111111111:c1",
+                    "tunnel_id": "11111111111111111111111111111111",
+                    "pop_id": "pop-a",
+                    "peer": "10.0.0.2:9000"
+                }]))
+            }),
+        )
+        .route(
+            "/admin/peers",
+            get(|| async { Json(serde_json::json!({ "peers": [] })) }),
+        )
+        .route(
+            "/admin/cordon",
+            post(|| async { Json(serde_json::json!({ "ok": true, "cordoned": true })) }),
+        );
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    let edge_srv = tokio::spawn(async move {
+        let _ = axum::serve(edge_listener, mock_edge_app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "opentun-ctrl-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let state_file = tmp_dir.join("control-state.json");
+
+    let edges = EdgeDirectory::new();
+    edges.set_state_path(Some(state_file.clone()));
+    let registry = Registry::new();
+    let edge_state = Arc::new(ControlState::new());
+    let state = Arc::new(AdminState {
+        admin_token: Some("ctrl-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: false,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: None,
+        listen_addr: None,
+        edges: edges.clone(),
+    });
+    let app = build_admin_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("http://{addr}/admin/edges"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "name": "pop-a",
+            "pop_id": "pop-a",
+            "admin_url": format!("http://{edge_addr}"),
+            "admin_token": "secret-edge-tok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_json: serde_json::Value = created.json().await.unwrap();
+    assert_eq!(created_json["status"], "online");
+    assert_eq!(created_json["has_token"], true);
+    assert!(created_json.get("admin_token").is_none());
+
+    let tunnels: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/admin/tunnels"))
+        .bearer_auth("ctrl-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tunnels.len(), 1);
+    assert_eq!(tunnels[0]["pops"][0], "pop-a");
+
+    let cordon_resp = client
+        .post(format!("http://{addr}/admin/edges/pop-a/cordon"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({ "cordoned": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cordon_resp.status(), StatusCode::OK);
+
+    // Verify persisted state reloads into a fresh directory.
+    let reloaded_edges = EdgeDirectory::new();
+    let reloaded_reg = Registry::new();
+    let reloaded_es = ControlState::new();
+    super::edges::load_persisted_state(
+        &state_file,
+        &reloaded_reg,
+        Some(&reloaded_es),
+        &reloaded_edges,
+    )
+    .unwrap();
+    assert_eq!(reloaded_edges.list().len(), 1);
+    assert_eq!(reloaded_edges.list()[0].record.pop_id, "pop-a");
+
+    let del = client
+        .delete(format!("http://{addr}/admin/edges/pop-a"))
+        .bearer_auth("ctrl-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert!(edges.list().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    srv.abort();
+    edge_srv.abort();
+}
+
+#[tokio::test]
+async fn edge_routes_error_paths_update_drain_sync_discover_and_auth() {
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    let mock_edge_app = Router::new()
+        .route(
+            "/admin/status",
+            get(|| async {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "pop_id": "pop-b",
+                    "version": "0.4.1",
+                    "uptime_seconds": 5,
+                    "applied_snapshot_version": 2,
+                    "cordoned": false,
+                    "draining": [],
+                    "tunnels": 0,
+                    "connections": 0,
+                    "peers": 1
+                }))
+            }),
+        )
+        .route(
+            "/admin/tunnels",
+            get(|| async { Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/admin/connections",
+            get(|| async { Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/admin/peers",
+            get(|| async {
+                Json(serde_json::json!({
+                    "peers": [{
+                        "id": "pop-c",
+                        "pop_id": "pop-c",
+                        "addr": "http://127.0.0.1:17899",
+                        "healthy": true
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/admin/snapshot",
+            post(|| async { Json(serde_json::json!({ "ok": true, "applied_version": 2 })) }),
+        )
+        .route(
+            "/admin/drain",
+            post(|| async {
+                Json(serde_json::json!({ "ok": true, "cordoned": true, "draining": ["t1"] }))
+            }),
+        );
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    let edge_srv = tokio::spawn(async move {
+        let _ = axum::serve(edge_listener, mock_edge_app).await;
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "opentun-ctrl-cov-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let state_file = tmp_dir.join("state.json");
+
+    let edges = EdgeDirectory::new();
+    edges.set_state_path(Some(state_file.clone()));
+    let registry = Registry::new();
+    registry.restore_provisioned_tunnel(super::registry::ProvisionedTunnel {
+        tunnel_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        name: "demo".to_string(),
+        tenant: "acme".to_string(),
+        token_sha256: "00".repeat(32),
+        created_at_epoch_secs: 100,
+    });
+    let edge_state = Arc::new(ControlState::new());
+    let state = Arc::new(AdminState {
+        admin_token: Some("ctrl-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: false,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: None,
+        listen_addr: None,
+        edges: edges.clone(),
+    });
+    let app = build_admin_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Unauthorized checks
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/admin/edges"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/admin/edges"))
+            .json(&serde_json::json!({ "name": "x", "admin_url": "http://127.0.0.1:1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Validation failures on create
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/admin/edges"))
+            .bearer_auth("ctrl-tok")
+            .json(&serde_json::json!({ "name": "", "admin_url": "http://127.0.0.1:1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/admin/edges"))
+            .bearer_auth("ctrl-tok")
+            .json(&serde_json::json!({ "name": "bad-url", "admin_url": "not a valid url" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/admin/edges"))
+            .bearer_auth("ctrl-tok")
+            .json(&serde_json::json!({
+                "name": "bad-ca",
+                "admin_url": format!("http://{edge_addr}"),
+                "ca_pem": "not-a-pem"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Create + duplicate 409
+    let create = client
+        .post(format!("http://{addr}/admin/edges"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "name": "pop-b",
+            "pop_id": "pop-b",
+            "admin_url": format!("http://{edge_addr}"),
+            "admin_token": "tok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let dup = client
+        .post(format!("http://{addr}/admin/edges"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "name": "pop-b",
+            "pop_id": "pop-b",
+            "admin_url": format!("http://{edge_addr}")
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // List, Get detail, 404 on missing
+    let list: Vec<serde_json::Value> = client
+        .get(format!("http://{addr}/admin/edges"))
+        .bearer_auth("ctrl-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/admin/edges/pop-b"))
+            .bearer_auth("ctrl-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/admin/edges/missing"))
+            .bearer_auth("ctrl-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Update, Sync, Drain, Discover
+    let upd = client
+        .patch(format!("http://{addr}/admin/edges/pop-b"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({ "name": "pop-b-renamed", "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd.status(), StatusCode::OK);
+
+    let sync_res = client
+        .post(format!("http://{addr}/admin/edges/pop-b/sync"))
+        .bearer_auth("ctrl-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync_res.status(), StatusCode::OK);
+
+    let drain_res = client
+        .post(format!("http://{addr}/admin/edges/pop-b/drain"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({ "draining": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drain_res.status(), StatusCode::OK);
+
+    let disc_res = client
+        .post(format!("http://{addr}/admin/edges/pop-b/discover"))
+        .bearer_auth("ctrl-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disc_res.status(), StatusCode::OK);
+    assert!(edges.get("pop-c").is_some());
+
+    // Direct poll_and_sync_edge with snapshot push + disabled + unreachable edge
+    let snap = opentun_proto::EdgeSnapshot {
+        version: 2,
+        snapshot_version: 2,
+        ..Default::default()
+    };
+    let entry_b = edges.get("pop-b").unwrap();
+    let rt_ok = super::edges::poll_and_sync_edge(&entry_b, Some(&snap)).await;
+    assert_eq!(rt_ok.status, "online");
+
+    let entry_c = edges.get("pop-c").unwrap();
+    let rt_disabled = super::edges::poll_and_sync_edge(&entry_c, Some(&snap)).await;
+    assert_eq!(rt_disabled.status, "disabled");
+
+    let unreachable = super::edges::EdgeEntry {
+        record: super::edges::EdgeRecord {
+            id: "dead".into(),
+            name: "dead".into(),
+            pop_id: "dead".into(),
+            admin_url: "http://127.0.0.1:1".into(),
+            admin_token: None,
+            ca_pem: None,
+            source: "manual".into(),
+            enabled: true,
+            created_at_epoch_secs: 0,
+        },
+        runtime: Default::default(),
+    };
+    let rt_dead = super::edges::poll_and_sync_edge(&unreachable, Some(&snap)).await;
+    assert_eq!(rt_dead.status, "unreachable");
+    assert!(rt_dead.last_error.is_some());
+
+    // Health + connections endpoints
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/admin/connections"))
+            .bearer_auth("ctrl-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    srv.abort();
+    edge_srv.abort();
 }

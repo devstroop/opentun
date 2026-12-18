@@ -292,7 +292,7 @@ async fn handle_origin_conn(conn: quinn::Connection, state: Arc<EdgeState>) -> a
                 );
                 let resp = RegisterConnectionResponse {
                     conn_uuid: [0u8; 16],
-                    location: "local".into(),
+                    location: state.pop_location(),
                     remotely_managed: false,
                     sync_config: true,
                     capabilities: negotiated_caps,

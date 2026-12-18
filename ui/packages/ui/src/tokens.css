@@ -586,6 +586,89 @@ body {
   gap: var(--ot-space-2);
 }
 
+/* Dialog / Overlay */
+.ot-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(15, 17, 21, 0.56);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--ot-space-4);
+}
+
+.ot-dialog {
+  width: 100%;
+  background: var(--ot-surface-card);
+  color: var(--ot-ink-primary);
+  border: 1px solid var(--ot-border-hairline);
+  border-radius: var(--ot-radius-lg);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.24);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ot-dialog-head {
+  padding: var(--ot-space-4) var(--ot-space-6);
+  border-bottom: 1px solid var(--ot-border-hairline);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--ot-space-3);
+}
+
+.ot-dialog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ot-ink-primary);
+}
+
+.ot-dialog-subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--ot-ink-muted);
+}
+
+.ot-dialog-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ot-ink-muted);
+  font-size: 20px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: var(--ot-radius-sm);
+  cursor: pointer;
+}
+
+.ot-dialog-close:hover {
+  background: var(--ot-surface-band);
+  color: var(--ot-ink-primary);
+}
+
+.ot-dialog-body {
+  padding: var(--ot-space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ot-space-4);
+  max-height: calc(100vh - 200px);
+  overflow-y: auto;
+}
+
+.ot-dialog-foot {
+  padding: var(--ot-space-3) var(--ot-space-6);
+  border-top: 1px solid var(--ot-border-hairline);
+  background: var(--ot-surface-band);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--ot-space-2);
+}
+
 /* Trace footer (Edge & status surfaces) */
 .ot-trace-footer {
   min-height: 48px;

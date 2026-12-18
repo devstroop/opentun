@@ -3,6 +3,7 @@ import {
   shortId,
   tunnelLabel,
   tunnelTone,
+  formatAuditTime,
   type AuditRow,
   type TunnelRow,
 } from "./types";
@@ -37,6 +38,13 @@ export function TunnelsTable({
           key: "connections",
           header: "Connections",
           render: (r) => <span className="ot-mono">{r.connections ?? 0}</span>,
+        },
+        {
+          key: "pops",
+          header: "PoPs",
+          render: (r) => (
+            <span className="ot-mono">{r.pops && r.pops.length > 0 ? r.pops.join(", ") : "—"}</span>
+          ),
         },
         {
           key: "remote_peer",
@@ -82,7 +90,7 @@ export function AuditTable({
         {
           key: "timestamp",
           header: "Time",
-          render: (r) => <span className="ot-mono">{r.timestamp || "—"}</span>,
+          render: (r) => <span className="ot-mono">{formatAuditTime(r)}</span>,
         },
         {
           key: "action",
@@ -98,6 +106,11 @@ export function AuditTable({
           key: "target",
           header: "Target",
           render: (r) => <span className="ot-mono">{r.target || "—"}</span>,
+        },
+        {
+          key: "detail",
+          header: "Detail",
+          render: (r) => <span className="ot-mono">{r.detail || "—"}</span>,
         },
         {
           key: "result",

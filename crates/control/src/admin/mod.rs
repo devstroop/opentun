@@ -1,6 +1,7 @@
 //! Admin REST + WebSocket API + metrics for opentun-control.
 
 pub mod diagnostics;
+pub mod edges;
 pub mod registry;
 pub mod routes;
 #[cfg(test)]
@@ -10,6 +11,7 @@ pub use crate::policy;
 pub use crate::policy::*;
 pub use crate::ControlState;
 pub use diagnostics::*;
+pub use edges::*;
 pub use opentun_core::encoding::hex_encode;
 pub use registry::*;
 pub use routes::*;
@@ -43,6 +45,7 @@ pub struct AdminState {
     pub edge_state: Option<Arc<crate::ControlState>>,
     pub edge_addr: Option<String>,
     pub listen_addr: Option<String>,
+    pub edges: EdgeDirectory,
 }
 
 fn resolve_configured_addr(explicit: Option<&str>, env_var: &str, default: &str) -> String {
@@ -128,6 +131,7 @@ pub(super) async fn local_configuration_handler(
 }
 
 pub fn build_admin_router(state: Arc<AdminState>) -> Router {
+    let _ = ADMIN_STARTED.get_or_init(std::time::Instant::now);
     Router::new()
         .route("/", get(ui_handler))
         .route("/ui", get(ui_handler))
@@ -197,6 +201,23 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
                 .put(update_hostname_mappings)
                 .patch(update_hostname_mappings)
                 .delete(update_hostname_mappings),
+        )
+        .route(
+            "/admin/edges",
+            get(list_edges_handler).post(create_edge_handler),
+        )
+        .route(
+            "/admin/edges/{id}",
+            get(get_edge_handler)
+                .patch(update_edge_handler)
+                .delete(delete_edge_handler),
+        )
+        .route("/admin/edges/{id}/cordon", post(cordon_edge_handler))
+        .route("/admin/edges/{id}/drain", post(drain_edge_handler))
+        .route("/admin/edges/{id}/sync", post(sync_edge_handler))
+        .route(
+            "/admin/edges/{id}/discover",
+            post(discover_edge_peers_handler),
         )
         .route("/admin/ws", get(admin_ws))
         .route("/ws", get(admin_ws))
@@ -351,6 +372,7 @@ async fn serve_admin_inner(
             config.admin_public_addr.as_deref(),
             config.listen,
         )),
+        edges: EdgeDirectory::new(),
     });
 
     let router = build_admin_router(state);

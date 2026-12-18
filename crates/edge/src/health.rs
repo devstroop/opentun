@@ -1352,4 +1352,248 @@ mod tests {
         let stale_resp = handle_snapshot_push(Some(&state), "pop-1", b"", true, false, stale_snap);
         assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
     }
+
+    #[tokio::test]
+    async fn edge_v1_sync_cordon_drain_and_hostname_mappings() {
+        let state = Arc::new(EdgeState::new());
+        let tid = [0x55u8; 16];
+        let tid_hex = opentun_control::admin::hex_encode(&tid);
+        state.registry.register_with_uuid(tid, 0);
+        state.admin_registry.register_connection(
+            tid,
+            opentun_control::admin::ConnectionInfo {
+                conn_uuid: "conn-v1".to_string(),
+                tunnel_id: tid_hex.clone(),
+                account_tag: "acme".to_string(),
+                tenant_id: "acme".to_string(),
+                tenant: "acme".to_string(),
+                account_id: "acme".to_string(),
+                account: "acme".to_string(),
+                remote: "10.0.0.10:50000".to_string(),
+            },
+        );
+
+        let signing_key = vec![0x22u8; 32];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router_with_options(
+            Some(state.clone()),
+            EdgeAdminOptions {
+                admin_token: Some("v1-tok".to_string()),
+                allow_unauth_loopback: false,
+                pop_id: Some("pop-v1".to_string()),
+                signing_key: signing_key.clone(),
+                require_signed_snapshots: true,
+            },
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // Auth enforced on all /_edge/v1/* routes
+        for path in [
+            "/_edge/v1/sync",
+            "/_edge/v1/cordon",
+            "/_edge/v1/drain",
+            "/_edge/v1/hostname-mappings",
+        ] {
+            let resp = client
+                .post(format!("http://{addr}{path}"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+        }
+
+        // Poll-only /_edge/v1/sync without snapshot
+        let poll_only = client
+            .post(format!("http://{addr}/_edge/v1/sync"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(poll_only.status(), StatusCode::OK);
+        let poll_body: serde_json::Value = poll_only.json().await.unwrap();
+        assert_eq!(poll_body["ok"], true);
+        assert_eq!(poll_body["status"]["pop_id"], "pop-v1");
+        assert_eq!(poll_body["status"]["applied_snapshot_version"], 0);
+        assert_eq!(poll_body["tunnels"].as_array().unwrap().len(), 1);
+        assert_eq!(poll_body["connections"].as_array().unwrap().len(), 1);
+        assert!(poll_body["peers"].is_array());
+
+        // Atomic /_edge/v1/sync with valid signed snapshot
+        let mut snap = opentun_proto::EdgeSnapshot {
+            version: 10,
+            snapshot_version: 10,
+            routes: vec![opentun_proto::RouteMapping {
+                host: "v1.example.com".to_string(),
+                hostname: "v1.example.com".to_string(),
+                tunnel_id: tid,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sig = opentun_core::sign_snapshot(&snap, &signing_key).unwrap();
+        snap.signature = sig.clone();
+        snap.sig = sig;
+        let synced = client
+            .post(format!("http://{addr}/_edge/v1/sync"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({ "snapshot": snap }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(synced.status(), StatusCode::OK);
+        let synced_body: serde_json::Value = synced.json().await.unwrap();
+        assert_eq!(synced_body["status"]["applied_snapshot_version"], 10);
+        assert_eq!(
+            synced_body["tunnels"][0]["hostnames"],
+            serde_json::json!(["v1.example.com"])
+        );
+
+        // Stale / replayed signed snapshot returns 409 CONFLICT
+        let replayed = client
+            .post(format!("http://{addr}/_edge/v1/sync"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({ "snapshot": snap }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replayed.status(), StatusCode::CONFLICT);
+
+        // Bad signature returns 400 BAD_REQUEST
+        let mut bad_snap = snap;
+        bad_snap.version = 11;
+        bad_snap.snapshot_version = 11;
+        bad_snap.signature = vec![0u8; 32];
+        bad_snap.sig = vec![0u8; 32];
+        let bad_sig = client
+            .post(format!("http://{addr}/_edge/v1/sync"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({ "snapshot": bad_snap }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sig.status(), StatusCode::BAD_REQUEST);
+
+        // Cordon and drain via /_edge/v1/*
+        let cordon: serde_json::Value = client
+            .post(format!("http://{addr}/_edge/v1/cordon"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({ "cordoned": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cordon["cordoned"], true);
+        assert!(state.is_cordoned());
+
+        let drain: serde_json::Value = client
+            .post(format!("http://{addr}/_edge/v1/drain"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({ "tunnel_id": tid_hex, "draining": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(drain["ok"], true);
+        assert!(state.is_tunnel_draining(tid_hex.as_str()));
+
+        // Hostname mapping via /_edge/v1/hostname-mappings
+        let map_resp = client
+            .post(format!("http://{addr}/_edge/v1/hostname-mappings"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({ "host": "direct.example.com", "tunnel_id": tid_hex }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(map_resp.status(), StatusCode::OK);
+        assert_eq!(
+            state
+                .hostname_to_tunnel
+                .get("direct.example.com")
+                .map(|r| *r.value()),
+            Some(tid)
+        );
+
+        // Fail-closed: require_signed_snapshots=true with empty signing key rejects unsigned snapshot with 403
+        let l_closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_closed = l_closed.local_addr().unwrap();
+        let app_closed = router_with_options(
+            Some(state.clone()),
+            EdgeAdminOptions {
+                admin_token: Some("v1-tok".to_string()),
+                allow_unauth_loopback: true,
+                pop_id: Some("pop-closed".to_string()),
+                signing_key: Vec::new(),
+                require_signed_snapshots: true,
+            },
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(l_closed, app_closed).await;
+        });
+        let forbidden = client
+            .post(format!("http://{a_closed}/_edge/v1/sync"))
+            .bearer_auth("v1-tok")
+            .json(&serde_json::json!({
+                "snapshot": opentun_proto::EdgeSnapshot {
+                    version: 12,
+                    ..Default::default()
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Loopback unsigned mode allows monotonic snapshot and rejects stale version with 409
+        let state_loop = Arc::new(EdgeState::new());
+        let l_loop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_loop = l_loop.local_addr().unwrap();
+        let app_loop = router_with_options(
+            Some(state_loop),
+            EdgeAdminOptions {
+                admin_token: None,
+                allow_unauth_loopback: true,
+                pop_id: Some("pop-loop".to_string()),
+                signing_key: Vec::new(),
+                require_signed_snapshots: false,
+            },
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(l_loop, app_loop).await;
+        });
+        let ok_unsigned = client
+            .post(format!("http://{a_loop}/_edge/v1/sync"))
+            .json(&serde_json::json!({
+                "snapshot": opentun_proto::EdgeSnapshot {
+                    version: 3,
+                    ..Default::default()
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_unsigned.status(), StatusCode::OK);
+        let stale_unsigned = client
+            .post(format!("http://{a_loop}/_edge/v1/sync"))
+            .json(&serde_json::json!({
+                "snapshot": opentun_proto::EdgeSnapshot {
+                    version: 2,
+                    ..Default::default()
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_unsigned.status(), StatusCode::CONFLICT);
+    }
 }

@@ -188,7 +188,7 @@ async fn admin_read_endpoints_ok() {
         );
     }
     // diagnostic bundle
-    let resp = send_http(addr, "GET /diagnostic/bundle HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n").await;
+    let resp = send_http(addr, "GET /api/v1/diagnostics/bundle HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nConnection: close\r\n\r\n").await;
     assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
     srv.abort();
 }
@@ -1406,4 +1406,230 @@ async fn edge_routes_error_paths_update_drain_sync_discover_and_auth() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     srv.abort();
     edge_srv.abort();
+}
+
+#[tokio::test]
+async fn canonical_api_v1_spa_routes_and_deprecated_admin_aliases() {
+    let registry = Registry::default();
+    let edge_state = Arc::new(ControlState::default());
+    let state = Arc::new(AdminState {
+        admin_token: Some("secret-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: false,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: Some("edge.example.com:7844".into()),
+        listen_addr: Some("127.0.0.1:17840".into()),
+        edges: EdgeDirectory::new(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_admin_router(state);
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Bare SPA routes serve HTML only (no auth required, no JSON collisions).
+    for path in [
+        "/",
+        "/ui",
+        "/overview",
+        "/tunnels",
+        "/edges",
+        "/routing",
+        "/tenants",
+        "/audit",
+        "/system",
+    ] {
+        let resp = client
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "SPA path={path}");
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp.text().await.unwrap();
+        assert!(ct.contains("text/html"), "SPA path={path} ct={ct}");
+        assert!(body.contains("<div id=\"root\"></div>"), "SPA path={path}");
+    }
+
+    // 2. Removed colliding bare JSON and unversioned /api/* routes return 404.
+    for path in [
+        "/status",
+        "/connections",
+        "/usage",
+        "/registry",
+        "/local-configuration",
+        "/ws",
+        "/api/tunnels",
+        "/api/tenants",
+        "/api/usage",
+        "/diagnostic/bundle",
+        "/diagnostics/bundle",
+        "/diagnostic_bundle",
+        "/diagnostic",
+        "/bundle",
+    ] {
+        let resp = client
+            .get(format!("http://{addr}{path}"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "removed path={path}");
+    }
+
+    // 3. Canonical /api/v1/* endpoints require auth and return JSON without Deprecation header.
+    for path in [
+        "/api/v1/tunnels",
+        "/api/v1/connections",
+        "/api/v1/local-configuration",
+        "/api/v1/hostname-mappings",
+        "/api/v1/edges",
+        "/api/v1/tenants",
+        "/api/v1/usage",
+        "/api/v1/registry",
+        "/api/v1/cordon",
+        "/api/v1/audit",
+        "/api/v1/diagnostics/bundle",
+    ] {
+        let unauth = client
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "unauth {path}");
+
+        let resp = client
+            .get(format!("http://{addr}{path}"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "auth {path}");
+        assert!(
+            resp.headers().get("deprecation").is_none(),
+            "canonical route {path} must not emit deprecation header"
+        );
+        let _ = resp.json::<serde_json::Value>().await.unwrap();
+    }
+
+    // Canonical /api/v1/* mutations: create tunnel, drain tunnel, update mappings, cordon.
+    let created: serde_json::Value = client
+        .post(format!("http://{addr}/api/v1/tunnels"))
+        .bearer_auth("secret-tok")
+        .json(&serde_json::json!({ "name": "v1-tun", "tenant": "acme" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = created["tunnel_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/api/v1/tunnels/{tid}/drain"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{addr}/api/v1/hostname-mappings"))
+            .bearer_auth("secret-tok")
+            .json(&serde_json::json!({
+                "mappings": [{ "host": "v1.acme.internal", "tunnel_id": tid }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(edge_state.hostname_to_tunnel.contains_key("v1.acme.internal"));
+
+    // 4. Deprecated /admin/* aliases remain functional and include Deprecation + Link headers.
+    for (legacy, expected_replacement) in [
+        ("/admin/tunnels", "/api/v1/tunnels"),
+        ("/admin/connections", "/api/v1/connections"),
+        ("/admin/local-configuration", "/api/v1/local-configuration"),
+        ("/admin/local_configuration", "/api/v1/local-configuration"),
+        ("/admin/hostname-mappings", "/api/v1/hostname-mappings"),
+        ("/admin/edges", "/api/v1/edges"),
+        ("/admin/diagnostics/bundle", "/api/v1/diagnostics/bundle"),
+        ("/admin/audit?limit=10", "/api/v1/audit?limit=10"),
+        (
+            "/admin/audit?limit=5&token=secret-tok",
+            "/api/v1/audit?limit=5",
+        ),
+    ] {
+        let resp = client
+            .get(format!("http://{addr}{legacy}"))
+            .bearer_auth("secret-tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "legacy {legacy}");
+        assert_eq!(
+            resp.headers()
+                .get("deprecation")
+                .and_then(|v| v.to_str().ok()),
+            Some("true"),
+            "legacy {legacy} missing Deprecation header"
+        );
+        let link = resp
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(
+            link,
+            format!("<{expected_replacement}>; rel=\"successor-version\""),
+            "legacy {legacy} link header mismatch"
+        );
+    }
+
+    // 5. Error responses under /admin/* (401 unauthorized, 404 unknown route) do not emit deprecation headers.
+    let unauth_legacy = client
+        .get(format!("http://{addr}/admin/tunnels"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_legacy.status(), StatusCode::UNAUTHORIZED);
+    assert!(unauth_legacy.headers().get("deprecation").is_none());
+    assert!(unauth_legacy.headers().get(reqwest::header::LINK).is_none());
+
+    let unknown_legacy = client
+        .get(format!("http://{addr}/admin/does-not-exist"))
+        .bearer_auth("secret-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_legacy.status(), StatusCode::NOT_FOUND);
+    assert!(unknown_legacy.headers().get("deprecation").is_none());
+    assert!(unknown_legacy
+        .headers()
+        .get(reqwest::header::LINK)
+        .is_none());
+
+    srv.abort();
 }

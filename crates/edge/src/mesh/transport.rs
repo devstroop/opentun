@@ -1975,4 +1975,192 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn auth_config_debug_sni_and_from_edge_config() {
+        let cfg = MeshAuthConfig::dev_with_token(Some("super-secret".into()))
+            .with_server_name("mesh.example.internal");
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret"));
+        assert!(dbg.contains("has_token: true"));
+        assert!(!cfg.uses_mtls());
+        let _ = cfg.tls_server();
+
+        let empty_edge_cfg = opentun_core::config::EdgeConfig::default();
+        assert!(MeshAuthConfig::from_edge_config(&empty_edge_cfg).is_err());
+
+        let mut tok_edge_cfg = opentun_core::config::EdgeConfig::default();
+        tok_edge_cfg.mesh_token = Some("tok-123".into());
+        let built = MeshAuthConfig::from_edge_config(&tok_edge_cfg).unwrap();
+        assert_eq!(built.outbound_auth().token.as_deref(), Some("tok-123"));
+
+        let mut bad_pem_cfg = opentun_core::config::EdgeConfig::default();
+        bad_pem_cfg.mesh_ca_path = Some("-----BEGIN FAKE-----".into());
+        bad_pem_cfg.mesh_cert_path = Some("-----BEGIN FAKE-----".into());
+        bad_pem_cfg.mesh_key_path = Some("-----BEGIN FAKE-----".into());
+        assert!(MeshAuthConfig::from_edge_config(&bad_pem_cfg).is_err());
+
+        let pool_default = MeshClientPool::new(opentun_core::tls::dev_client_config(), None);
+        assert_eq!(pool_default.resolve_sni("127.0.0.1:7844"), "localhost");
+        assert_eq!(pool_default.resolve_sni("[::1]:7844"), "localhost");
+        assert_eq!(
+            pool_default.resolve_sni("pop-eu.internal:7844"),
+            "pop-eu.internal"
+        );
+        assert_eq!(pool_default.pooled_count(), 0);
+        pool_default.evict_generation("127.0.0.1:7844", 1);
+        pool_default.evict("127.0.0.1:7844");
+
+        let pool_named = MeshClientPool::new(
+            opentun_core::tls::dev_client_config(),
+            Some("custom-sni".into()),
+        );
+        assert_eq!(pool_named.resolve_sni("10.0.0.1:7844"), "custom-sni");
+    }
+
+    #[test]
+    fn probe_summary_candidates_gossip_and_peer_merge() {
+        let ok = MeshProbeSummary {
+            probed: 2,
+            healthy: 2,
+            failed: 0,
+            pruned_placements: 0,
+        };
+        assert!(!ok.is_degraded());
+        assert!(!ok.is_partitioned());
+
+        let deg = MeshProbeSummary {
+            probed: 2,
+            healthy: 1,
+            failed: 1,
+            pruned_placements: 0,
+        };
+        assert!(deg.is_degraded());
+        assert!(!deg.is_partitioned());
+
+        let part = MeshProbeSummary {
+            probed: 2,
+            healthy: 0,
+            failed: 2,
+            pruned_placements: 1,
+        };
+        assert!(part.is_degraded());
+        assert!(part.is_partitioned());
+
+        let state = EdgeState::new();
+        let addr: SocketAddr = "127.0.0.1:7844".parse().unwrap();
+        let rt = MeshRuntime::new(
+            MeshAuthConfig::dev_with_token(Some("tok".into())),
+            0,
+            Duration::from_secs(5),
+        );
+        assert!(rt.listen_addr().is_none());
+        rt.set_listen_addr(addr);
+        assert_eq!(rt.listen_addr(), Some(addr));
+
+        // Peer discovery merge skips self/empty/existing and adds new peer
+        state
+            .mesh
+            .add_peer(Peer::new("pop-existing", "10.0.0.1:7844"));
+        merge_discovered_peers(
+            &state,
+            Some(addr),
+            &[
+                "".into(),
+                state.pop_location(),
+                addr.to_string(),
+                "10.0.0.1:7844".into(),
+                "10.0.0.2:7844".into(),
+            ],
+        );
+        assert_eq!(state.mesh.peers().len(), 2);
+
+        // Candidate selection for HTTP & TCP
+        let tid = [0x22u8; 16];
+        let tid_hex = opentun_core::auth::hex_encode(&tid);
+        state.mesh.replace_pop_placements(
+            "pop-existing",
+            &[tid_hex.clone(), "tenant-a".into()],
+            &BTreeMap::from([("app.example.com".into(), tid_hex)]),
+        );
+        let guard = MeshForwardGuard::new(2);
+        assert_eq!(
+            rt.select_http_candidates(&state, Some(tid), "", &guard)
+                .len(),
+            1
+        );
+        assert_eq!(
+            rt.select_http_candidates(&state, None, "app.example.com", &guard)
+                .len(),
+            1
+        );
+        assert_eq!(
+            rt.select_tcp_candidates(&state, Some(tid), None, &guard)
+                .len(),
+            1
+        );
+        assert_eq!(
+            rt.select_tcp_candidates(&state, None, Some("tenant-a"), &guard)
+                .len(),
+            1
+        );
+
+        let (keys, hosts) = collect_local_gossip(&state);
+        assert!(keys.is_empty());
+        assert!(hosts.is_empty());
+        assert!(find_local_tcp_transport(&state, Some(tid), Some("tenant-a")).is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_probe_and_forward_error_paths() {
+        let state = EdgeState::new();
+        let rt = MeshRuntime::new(
+            MeshAuthConfig::dev_with_token(Some("tok".into())),
+            2,
+            Duration::from_secs(5),
+        );
+
+        // No peers -> empty summary
+        let empty = rt.probe_all_peers(&state).await;
+        assert_eq!(empty.probed, 0);
+
+        // Forward with no candidates returns NoPeers / NoRoute
+        let guard = MeshForwardGuard::new(2);
+        let http_res = rt
+            .forward_http(
+                &state,
+                None,
+                "missing.example.com",
+                "https",
+                "GET",
+                "/",
+                vec![],
+                vec![],
+                false,
+                &guard,
+            )
+            .await;
+        assert!(http_res.is_err());
+
+        let tcp_res = rt
+            .forward_tcp(
+                &state,
+                None,
+                Some("missing".to_string()),
+                "127.0.0.1".into(),
+                8080,
+                true,
+                &guard,
+            )
+            .await;
+        assert!(tcp_res.is_err());
+
+        // Add unreachable peer and probe once
+        state.mesh.add_peer(Peer::new("pop-dead", "127.0.0.1:1"));
+        let summary = rt.probe_all_peers(&state).await;
+        assert_eq!(summary.probed, 1);
+        assert_eq!(summary.failed, 1);
+        assert!(summary.is_degraded());
+        assert!(summary.is_partitioned());
+    }
 }

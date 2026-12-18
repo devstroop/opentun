@@ -255,7 +255,11 @@ impl OriginConnection {
         let selected = &targets[self.conn_index as usize % targets.len()];
         let addr = selected.addr;
         let edge_url = selected.source_url.clone();
-        let server_name = effective_server_name(&self.server_name, &selected.server_name);
+        let server_name = if pin_edge_addr {
+            effective_server_name(&self.server_name, &selected.server_name)
+        } else {
+            selected.server_name.as_str()
+        };
         let bind_addr: SocketAddr = if addr.is_ipv6() {
             "[::]:0"
                 .parse()

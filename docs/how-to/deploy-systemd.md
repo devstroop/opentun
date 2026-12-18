@@ -14,7 +14,7 @@ sudo systemctl enable --now opentun-edge
 
 | Unit | Binary | Notes |
 |---|---|---|
-| `opentun-control.service` | `opentun-control` | Admin listen `0.0.0.0:20242`. |
+| `opentun-control.service` | `opentun-control` | Admin listen `127.0.0.1:17840`. |
 | `opentun-edge.service` | `opentun-edge` | Needs `CAP_NET_BIND_SERVICE` for low ports. |
 | `opentun-origin.service` | `opentun-origin` | Reads `/etc/opentun/origin.toml`. |
 | `opentun-client.service` | `opentun-client` | Reads `/etc/opentun/client.toml`. |

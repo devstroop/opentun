@@ -924,7 +924,7 @@ async fn dns_provider_upsert_and_delete_record_mock_cloudflare_webhook_and_hook(
     let cf_reqs_srv = cf_requests.clone();
     let cf_srv = tokio::spawn(async move {
         let mut created = false;
-        for _ in 0..8 {
+        for _ in 0..16 {
             let Ok((mut sock, _)) = cf_listener.accept().await else {
                 break;
             };
@@ -938,41 +938,47 @@ async fn dns_provider_upsert_and_delete_record_mock_cloudflare_webhook_and_hook(
             let mut parts = first.split_whitespace();
             let method = parts.next().unwrap_or("").to_string();
             let path = parts.next().unwrap_or("").to_string();
-            cf_reqs_srv
-                .lock()
-                .unwrap()
-                .push((method.clone(), path.clone()));
+            if !path.starts_with("/zones?") {
+                cf_reqs_srv
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone()));
+            }
 
-            let body = match method.as_str() {
-                "GET" => {
-                    if created {
-                        serde_json::json!({
-                            "success": true,
-                            "result": [{
-                                "id": "rec-42",
-                                "type": "CNAME",
-                                "name": "app.opentun.local",
-                                "content": "edge.opentun.local",
-                                "comment": "managed-by:opentun-control"
-                            }]
-                        })
-                        .to_string()
-                    } else {
-                        serde_json::json!({"success": true, "result": []}).to_string()
+            let body = if method == "GET" && path.starts_with("/zones?") {
+                serde_json::json!({"success": true, "result": []}).to_string()
+            } else {
+                match method.as_str() {
+                    "GET" => {
+                        if created {
+                            serde_json::json!({
+                                "success": true,
+                                "result": [{
+                                    "id": "rec-42",
+                                    "type": "CNAME",
+                                    "name": "app.opentun.local",
+                                    "content": "edge.opentun.local",
+                                    "comment": "managed-by:opentun-control"
+                                }]
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({"success": true, "result": []}).to_string()
+                        }
                     }
+                    "POST" => {
+                        created = true;
+                        serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
+                    }
+                    "PUT" => {
+                        serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
+                    }
+                    "DELETE" => {
+                        created = false;
+                        serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
+                    }
+                    _ => serde_json::json!({"success": false}).to_string(),
                 }
-                "POST" => {
-                    created = true;
-                    serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
-                }
-                "PUT" => {
-                    serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
-                }
-                "DELETE" => {
-                    created = false;
-                    serde_json::json!({"success": true, "result": {"id": "rec-42"}}).to_string()
-                }
-                _ => serde_json::json!({"success": false}).to_string(),
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -992,7 +998,11 @@ async fn dns_provider_upsert_and_delete_record_mock_cloudflare_webhook_and_hook(
     cf.upsert_dns_record("CNAME", "app.opentun.local", "edge2.opentun.local", 60)
         .await
         .unwrap();
-    cf.delete_dns_record("CNAME", "app.opentun.local", None)
+    // Deleting with mismatched content must not delete the managed record.
+    cf.delete_dns_record("CNAME", "app.opentun.local", Some("other.opentun.local"))
+        .await
+        .unwrap();
+    cf.delete_dns_record("CNAME", "app.opentun.local", Some("edge.opentun.local"))
         .await
         .unwrap();
     cf_srv.abort();
@@ -1002,7 +1012,10 @@ async fn dns_provider_upsert_and_delete_record_mock_cloudflare_webhook_and_hook(
         .iter()
         .map(|(m, _)| m.clone())
         .collect();
-    assert_eq!(methods, vec!["GET", "POST", "GET", "PUT", "GET", "DELETE"]);
+    assert_eq!(
+        methods,
+        vec!["GET", "POST", "GET", "PUT", "GET", "GET", "DELETE"]
+    );
 
     // 3. WebhookDnsProvider upsert + delete
     let wh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1129,7 +1142,7 @@ async fn cloudflare_ownership_guard_and_multi_zone_resolution() {
     let seen_srv = seen.clone();
 
     let srv = tokio::spawn(async move {
-        for _ in 0..10 {
+        for _ in 0..18 {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
@@ -1164,6 +1177,17 @@ async fn cloudflare_ownership_guard_and_multi_zone_resolution() {
                     }]
                 })
                 .to_string()
+            } else if method == "GET" && path.contains("name=samecontent.alpha.test") {
+                serde_json::json!({
+                    "success": true,
+                    "result": [{
+                        "id": "rec-same",
+                        "type": "CNAME",
+                        "name": "samecontent.alpha.test",
+                        "content": "edge.opentun.local"
+                    }]
+                })
+                .to_string()
             } else if method == "GET" {
                 serde_json::json!({ "success": true, "result": [] }).to_string()
             } else {
@@ -1190,19 +1214,32 @@ async fn cloudflare_ownership_guard_and_multi_zone_resolution() {
         .await
         .unwrap();
 
-    // 2. Dynamic GET /zones lookup resolves zone-alpha when zone_id is omitted and caches it.
-    let cf_dynamic = CloudflareDnsProvider::new("tok").with_base_url(format!("http://{addr}"));
+    // 2. Dynamic GET /zones lookup resolves zone-alpha even when a fallback zone_id is configured, and caches it.
+    let cf_dynamic = CloudflareDnsProvider::new("tok")
+        .with_zone_id("zone-default")
+        .with_base_url(format!("http://{addr}"));
     cf_dynamic
         .upsert_dns_record("CNAME", "app.alpha.test", "edge.opentun.local", 120)
         .await
         .unwrap();
+    // Unmatched zones still fall back to configured zone_id.
+    cf_dynamic
+        .upsert_dns_record("CNAME", "app.fallback.test", "edge.opentun.local", 120)
+        .await
+        .unwrap();
 
-    // 3. Ownership guard refuses to overwrite an unmanaged record with different content.
+    // 3. Ownership guard refuses to overwrite unmanaged records (both different and identical content).
     let err = cf_dynamic
         .upsert_dns_record("CNAME", "unmanaged.alpha.test", "edge.opentun.local", 120)
         .await
         .unwrap_err();
     assert!(err.0.contains("not managed by opentun-control"));
+
+    let err_same = cf_dynamic
+        .upsert_dns_record("CNAME", "samecontent.alpha.test", "edge.opentun.local", 120)
+        .await
+        .unwrap_err();
+    assert!(err_same.0.contains("not managed by opentun-control"));
 
     srv.abort();
     let reqs = seen.lock().unwrap();
@@ -1212,6 +1249,10 @@ async fn cloudflare_ownership_guard_and_multi_zone_resolution() {
     assert!(reqs
         .iter()
         .any(|(m, p)| m == "POST" && p == "/zones/zone-alpha/dns_records"));
+    assert!(reqs
+        .iter()
+        .any(|(m, p)| m == "POST" && p == "/zones/zone-default/dns_records"));
+    assert!(!reqs.iter().any(|(m, _)| m == "PUT"));
     // /zones lookup for alpha.test happened only once (cached on the second call).
     assert_eq!(
         reqs.iter()

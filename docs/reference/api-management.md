@@ -17,11 +17,11 @@ Base URL: `http(s)://<admin-listen>` (default `http://127.0.0.1:17842`). Served 
 
 ### Control-Plane Agent API (`/_edge/v1/*`)
 
-All `/_edge/v1/*` routes enforce Bearer token (`Authorization: Bearer` / `x-admin-token`) and/or mTLS (`--admin-ca`) on the dedicated admin listener. Unauthenticated access is rejected off-loopback.
+All `/_edge/v1/*` routes enforce `--admin-token` (`Authorization: Bearer` or `x-admin-token`). When no `--admin-token` is configured, only loopback binds are allowed without a token; non-loopback binds reject requests unless `--admin-token` is set. Optional transport-level TLS/mTLS (`--admin-cert`, `--admin-key`, `--admin-ca`) can be enabled on the dedicated admin listener in addition to token auth, and does not replace `--admin-token` on non-loopback binds.
 
 | Method | Path | Description |
 |---|---|---|
-| POST | `/_edge/v1/sync` | Single atomic control-plane sync. Accepts `{ "snapshot"?: EdgeSnapshot }`, verifies and applies `snapshot` if present (enforcing signed-snapshot fail-closed rules and monotonic version gating), and returns `{ status, tunnels, connections, peers }` from a single consistent point in time. |
+| POST | `/_edge/v1/sync` | Single control-plane sync endpoint. Accepts `{ "snapshot"?: EdgeSnapshot }`, verifies and applies `snapshot` if present (enforcing signed-snapshot fail-closed rules and monotonic version gating), and returns `{ status, tunnels, connections, peers }` in a single response. |
 | POST | `/_edge/v1/cordon` | Set edge cordon state (`{ "cordoned": bool }`). |
 | POST | `/_edge/v1/drain` | Drain the edge or a single tunnel (`{ "draining": bool, "tunnel_id"?: string }`). |
 | POST/PUT/PATCH/DELETE | `/_edge/v1/hostname-mappings` | Direct hostname upsert/removal (used by `opentun-k8s` / direct push). |

@@ -1348,8 +1348,8 @@ async fn handle_inbound_http_forward(
                 .await
                 .is_ok()
                 {
-                    let _ = tokio::io::copy_bidirectional(&mut peer_stream, &mut upstream_peer)
-                        .await;
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut peer_stream, &mut upstream_peer).await;
                 }
             }
             Err(MeshForwardError::LoopDetected(msg)) => {
@@ -1511,23 +1511,41 @@ async fn handle_inbound_http_forward(
         }
         // Cross-PoP HTTP responses are sent in a single `MeshResponse::HttpResult` frame
         // bounded by `MAX_MESH_FRAME_SIZE` (WebSocket upgrades switch to raw streaming above).
+        // Reject with 502 rather than silently truncating oversized response bodies.
         let buf = framed.read_buffer_mut();
         resp_body = buf.split().freeze().to_vec();
-        resp_body.truncate(MAX_MESH_FRAME_SIZE);
-        let stream_ref = framed.get_mut();
-        let mut tmp = vec![0u8; 8192];
-        loop {
-            match tokio::time::timeout(FORWARD_TIMEOUT, stream_ref.read(&mut tmp)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => {
-                    if resp_body.len() + n > MAX_MESH_FRAME_SIZE {
-                        break;
+        let mut exceeded_limit = resp_body.len() > MAX_MESH_FRAME_SIZE;
+        if !exceeded_limit {
+            let stream_ref = framed.get_mut();
+            let mut tmp = vec![0u8; 8192];
+            loop {
+                match tokio::time::timeout(FORWARD_TIMEOUT, stream_ref.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        if resp_body.len() + n > MAX_MESH_FRAME_SIZE {
+                            exceeded_limit = true;
+                            break;
+                        }
+                        resp_body.extend_from_slice(&tmp[..n]);
                     }
-                    resp_body.extend_from_slice(&tmp[..n]);
                 }
             }
         }
+        if exceeded_limit {
+            opentun_core::metrics::errors_inc("mesh_forward");
+            tracing::warn!(%host, max_bytes = MAX_MESH_FRAME_SIZE, "origin HTTP response exceeded mesh frame limit");
+            let _ = write_mesh_frame(
+                &mut peer_stream,
+                &MeshResponse::Error {
+                    code: 502,
+                    message: "origin response body exceeds mesh frame limit".into(),
+                },
+            )
+            .await;
+            return;
+        }
     } else {
+        let mut exceeded_limit = false;
         loop {
             let bytes = match tokio::time::timeout(FORWARD_TIMEOUT, framed.next()).await {
                 Ok(Some(Ok(b))) => b,
@@ -1547,6 +1565,7 @@ async fn handle_inbound_http_forward(
                 MessageKind::BodyChunk => {
                     if let Ok(c) = opentun_proto::decode::<BodyChunk>(&env.payload) {
                         if resp_body.len() + c.bytes.len() > MAX_MESH_FRAME_SIZE {
+                            exceeded_limit = true;
                             break;
                         }
                         resp_body.extend(c.bytes);

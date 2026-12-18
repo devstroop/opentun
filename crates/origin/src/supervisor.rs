@@ -286,12 +286,20 @@ impl OriginSupervisor {
         (self.edge_addr.clone(), self.server_name.clone())
     }
 
-    fn target_count(&self) -> usize {
+    async fn resolved_target_count(&self) -> usize {
         let pop_len = self.expanded_pop_targets().len();
         if pop_len > 0 {
             return pop_len;
         }
-        self.config.load().effective_edge_urls().len().max(1)
+        let cfg = self.config.load();
+        let cfg_urls = cfg.effective_edge_urls();
+        if cfg_urls.is_empty() {
+            return 1;
+        }
+        match crate::connection::resolve_edge_targets(&cfg_urls, cfg.dev_mode).await {
+            Ok(resolved) if !resolved.is_empty() => resolved.len(),
+            _ => cfg_urls.len().max(1),
+        }
     }
 
     fn spawn_conn(
@@ -350,7 +358,7 @@ impl OriginSupervisor {
         }
 
         let current: Vec<u8> = active.keys().copied().collect();
-        let min_targets = self.target_count().min(u8::MAX as usize) as u8;
+        let min_targets = self.resolved_target_count().await.min(u8::MAX as usize) as u8;
         let target = self.config.load().ha_connections.max(min_targets);
         let (to_spawn, to_drain) = compute_reconcile_actions(&current, target);
 
@@ -520,8 +528,8 @@ mod tests {
         assert!(drain.is_empty());
     }
 
-    #[test]
-    fn supervisor_selects_targets_round_robin_across_candidates_and_config_urls() {
+    #[tokio::test]
+    async fn supervisor_selects_targets_round_robin_across_candidates_and_config_urls() {
         let mut c1 = opentun_core::edgediscovery::PopCandidate::new("pop1.example.com", 7844);
         c1.addresses = vec!["127.0.0.1:7844".parse().unwrap()];
         c1.rtt_ms = 10;
@@ -553,7 +561,7 @@ mod tests {
             sup.select_target_for_slot(2),
             ("127.0.0.1:7844".into(), "pop1.example.com".into())
         );
-        assert_eq!(sup.target_count(), 2);
+        assert_eq!(sup.resolved_target_count().await, 2);
 
         // Without pop_candidates, round-robins across OriginConfig::edge_urls.
         let cfg = opentun_core::config::shared_config(OriginConfig {
@@ -564,5 +572,17 @@ mod tests {
         assert_eq!(sup_cfg.select_target_for_slot(0).0, "127.0.0.1:8001");
         assert_eq!(sup_cfg.select_target_for_slot(1).0, "127.0.0.1:8002");
         assert_eq!(sup_cfg.select_target_for_slot(2).0, "127.0.0.1:8001");
+    }
+
+    #[tokio::test]
+    async fn supervisor_resolved_target_count_uses_dns_expanded_targets() {
+        let cfg = opentun_core::config::shared_config(OriginConfig {
+            edge_urls: vec!["127.0.0.1:8001".into(), "127.0.0.1:8002".into()],
+            ha_connections: 1,
+            dev_mode: true,
+            ..Default::default()
+        });
+        let sup = OriginSupervisor::new(cfg, String::new(), CancellationToken::new());
+        assert_eq!(sup.resolved_target_count().await, 2);
     }
 }

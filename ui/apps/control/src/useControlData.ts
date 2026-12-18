@@ -59,6 +59,7 @@ export function useControlData() {
   const [authRequired, setAuthRequired] = useState(false);
   const requestSeqRef = useRef(0);
   const signedOutRef = useRef(false);
+  const errorSourceRef = useRef<"load" | "action" | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -77,6 +78,7 @@ export function useControlData() {
     const reqSeq = ++requestSeqRef.current;
     if (!silent) {
       setLoading(true);
+      errorSourceRef.current = null;
       setError(null);
     }
     const opts = activeToken ? { token: activeToken } : {};
@@ -205,7 +207,10 @@ export function useControlData() {
         },
       };
       setSnapshot((prev) => (deepEqual(prev, nextSnapshot) ? prev : nextSnapshot));
-      setError(null);
+      if (!silent || errorSourceRef.current === "load") {
+        errorSourceRef.current = null;
+        setError(null);
+      }
     } catch (err) {
       if (reqSeq !== requestSeqRef.current || signedOutRef.current) {
         return;
@@ -217,8 +222,10 @@ export function useControlData() {
         msg.toLowerCase().includes("unauthorized")
       ) {
         setAuthRequired(true);
+        errorSourceRef.current = null;
         setError(null);
       } else {
+        errorSourceRef.current = "load";
         setError(msg || "Unable to reach opentun-control admin API.");
       }
     } finally {
@@ -263,8 +270,9 @@ export function useControlData() {
     setAuthRequired(true);
   };
 
-  const drainTunnel = async (tunnelId: string) => {
+  const drainTunnel = async (tunnelId: string): Promise<boolean> => {
     setBusyId(tunnelId);
+    errorSourceRef.current = null;
     setError(null);
     try {
       await fetchJson(
@@ -273,28 +281,36 @@ export function useControlData() {
         token ? { token } : {},
       );
       await loadData(token);
+      return true;
     } catch (err) {
+      errorSourceRef.current = "action";
       setError(err instanceof Error ? err.message : "Failed to drain tunnel");
+      return false;
     } finally {
       setBusyId(null);
     }
   };
 
-  const toggleCordon = async () => {
+  const toggleCordon = async (targetCordoned?: boolean): Promise<boolean> => {
     setBusyId("cordon");
+    errorSourceRef.current = null;
     setError(null);
+    const nextCordoned = targetCordoned ?? !snapshot.cordon.cordoned;
     try {
       await fetchJson(
         "/admin/cordon",
         {
           method: "POST",
-          body: JSON.stringify({ cordoned: !snapshot.cordon.cordoned }),
+          body: JSON.stringify({ cordoned: nextCordoned }),
         },
         token ? { token } : {},
       );
       await loadData(token);
+      return true;
     } catch (err) {
+      errorSourceRef.current = "action";
       setError(err instanceof Error ? err.message : "Failed to update cordon state");
+      return false;
     } finally {
       setBusyId(null);
     }
@@ -305,6 +321,7 @@ export function useControlData() {
     tenant: string,
   ): Promise<CreatedTunnelResult | null> => {
     setBusyId("create-tunnel");
+    errorSourceRef.current = null;
     setError(null);
     try {
       const res = await fetchJson<CreatedTunnelResult>(
@@ -321,6 +338,7 @@ export function useControlData() {
       await loadData(token);
       return res;
     } catch (err) {
+      errorSourceRef.current = "action";
       setError(err instanceof Error ? err.message : "Failed to create tunnel");
       return null;
     } finally {
@@ -330,6 +348,7 @@ export function useControlData() {
 
   const upsertMapping = async (host: string, tunnelId: string): Promise<boolean> => {
     setBusyId(`map:${host}`);
+    errorSourceRef.current = null;
     setError(null);
     try {
       const res = await fetchJson<{ applied?: number }>(
@@ -343,12 +362,14 @@ export function useControlData() {
         token ? { token } : {},
       );
       if ((res.applied ?? 0) < 1) {
+        errorSourceRef.current = "action";
         setError("Mapping was rejected (check hostname and 32-hex tunnel ID).");
         return false;
       }
       await loadData(token);
       return true;
     } catch (err) {
+      errorSourceRef.current = "action";
       setError(err instanceof Error ? err.message : "Failed to save mapping");
       return false;
     } finally {
@@ -356,8 +377,9 @@ export function useControlData() {
     }
   };
 
-  const removeMapping = async (host: string) => {
+  const removeMapping = async (host: string): Promise<boolean> => {
     setBusyId(`unmap:${host}`);
+    errorSourceRef.current = null;
     setError(null);
     try {
       await fetchJson(
@@ -369,8 +391,11 @@ export function useControlData() {
         token ? { token } : {},
       );
       await loadData(token);
+      return true;
     } catch (err) {
+      errorSourceRef.current = "action";
       setError(err instanceof Error ? err.message : "Failed to remove mapping");
+      return false;
     } finally {
       setBusyId(null);
     }
@@ -378,6 +403,7 @@ export function useControlData() {
 
   const downloadDiagnostics = async () => {
     setBusyId("diagnostics");
+    errorSourceRef.current = null;
     setError(null);
     try {
       const bundle = await fetchJson<unknown>(

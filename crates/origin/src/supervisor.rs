@@ -596,7 +596,7 @@ mod tests {
         .with_pop_candidates(vec![dead]);
         assert_eq!(
             sup_fallback.select_target_for_slot(0),
-            ("127.0.0.1:9999".into(), "127.0.0.1".into())
+            ("127.0.0.1:9999".into(), "localhost".into())
         );
         assert_eq!(sup_fallback.resolved_target_count().await, 1);
 

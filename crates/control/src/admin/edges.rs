@@ -143,14 +143,18 @@ pub fn normalize_admin_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let candidate = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
     };
-    let parsed = reqwest::Url::parse(&candidate).ok()?;
-    parsed.host_str()?;
-    Some(candidate)
+    let mut parsed = reqwest::Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 impl EdgeDirectory {
@@ -786,6 +790,11 @@ mod tests {
             normalize_admin_url("http://127.0.0.1:9090/"),
             Some("http://127.0.0.1:9090".to_string())
         );
+        assert_eq!(
+            normalize_admin_url("HTTP://Edge.Internal:9090/?q=1#frag"),
+            Some("http://edge.internal:9090".to_string())
+        );
+        assert_eq!(normalize_admin_url("ftp://edge:9090"), None);
         assert_eq!(normalize_admin_url("   "), None);
 
         assert!(validate_ca_pem(Some("not a pem")).is_err());

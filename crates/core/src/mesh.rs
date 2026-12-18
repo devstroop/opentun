@@ -516,6 +516,16 @@ impl Mesh {
             g.retain(|p| p.id != id && p.name != id && p.pop != id && p.pop_id != id);
             g.len() != before
         };
+        {
+            let mut fails = self
+                .consecutive_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fails.remove(&id.to_ascii_lowercase());
+            for pop in &removed_pops {
+                fails.remove(&pop.to_ascii_lowercase());
+            }
+        }
         for pop in removed_pops {
             self.remove_pop_placements(&pop);
         }

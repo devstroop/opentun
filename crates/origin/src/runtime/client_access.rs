@@ -350,7 +350,20 @@ pub(super) async fn run_client_access_loop(
 
         let endpoint = match endpoints.endpoint_for(current_target.addr) {
             Ok(ep) => ep,
-            Err(e) => return Err(e),
+            Err(e) => {
+                let delay = backoff.next_backoff();
+                tracing::warn!(
+                    conn_index,
+                    edge = %current_target.addr,
+                    error = %e,
+                    delay_ms = delay.as_millis() as u64,
+                    "failed to bind QUIC endpoint for target; retrying"
+                );
+                tokio::select! {
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(delay) => continue,
+                }
+            }
         };
         match run_client_access_session(
             &endpoint,

@@ -452,8 +452,10 @@ fn build_edge_connections(es: Option<&EdgeState>, pop_id: &str) -> Vec<serde_jso
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen_tids = HashSet::new();
     for t in es.admin_registry.snapshot() {
         let tid = t.tunnel_id.to_ascii_lowercase();
+        seen_tids.insert(tid.clone());
         for c in &t.connections {
             let tenant = if c.tenant.is_empty() {
                 "default"
@@ -470,6 +472,26 @@ fn build_edge_connections(es: Option<&EdgeState>, pop_id: &str) -> Vec<serde_jso
                 "connection_count": 1,
             }));
         }
+    }
+    for entry in es.connections.iter() {
+        let tid = opentun_control::admin::hex_encode(entry.key());
+        if !seen_tids.insert(tid.clone()) {
+            continue;
+        }
+        let tenant = es
+            .connection_tenants
+            .get(entry.key())
+            .map(|v| v.clone())
+            .unwrap_or_else(|| "default".to_string());
+        out.push(json!({
+            "id": format!("{pop_id}:{tid}"),
+            "tunnel_id": tid,
+            "tenant": tenant,
+            "pop_id": pop_id,
+            "peer": null,
+            "remote": null,
+            "connection_count": 1,
+        }));
     }
     out
 }
@@ -923,5 +945,75 @@ mod tests {
             .unwrap();
         assert_eq!(drain["ok"], true);
         assert!(state.is_tunnel_draining(tid_hex.as_str()));
+
+        // /admin/connections, /admin/peers, full-edge drain/undrain, and auth rejections
+        let conns: Vec<serde_json::Value> = client
+            .get(format!("http://{addr}/admin/connections"))
+            .bearer_auth("edge-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(conns.len(), 1);
+
+        let peers: serde_json::Value = client
+            .get(format!("http://{addr}/admin/peers"))
+            .bearer_auth("edge-tok")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(peers["peers"].is_array());
+
+        let edge_drain = client
+            .post(format!("http://{addr}/admin/drain"))
+            .bearer_auth("edge-tok")
+            .json(&serde_json::json!({ "draining": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edge_drain.status(), StatusCode::OK);
+        assert!(!state.is_tunnel_draining(tid_hex.as_str()));
+
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/admin/status"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Non-loopback without signing key rejects unsigned snapshot with 403
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let app2 = router_with_options(
+            Some(state.clone()),
+            EdgeAdminOptions {
+                admin_token: Some("t".to_string()),
+                allow_unauth_loopback: false,
+                pop_id: None,
+                signing_key: Vec::new(),
+            },
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+        let forbidden = client
+            .post(format!("http://{a2}/admin/snapshot"))
+            .bearer_auth("t")
+            .json(&opentun_proto::EdgeSnapshot {
+                version: 9,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
     }
 }

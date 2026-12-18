@@ -54,6 +54,25 @@ impl EdgeState {
     pub fn propagate_health(&self, id: &str, healthy: bool) {
         self.update_peer_health(id, healthy);
     }
+
+    pub fn set_mesh_runtime(&self, runtime: Arc<crate::mesh::MeshRuntime>) {
+        self.mesh_max_hops
+            .store(runtime.max_hops, std::sync::atomic::Ordering::SeqCst);
+        self.mesh_runtime.store(Some(runtime));
+    }
+
+    pub fn mesh_runtime(&self) -> Option<Arc<crate::mesh::MeshRuntime>> {
+        self.mesh_runtime.load_full()
+    }
+
+    pub fn mesh_max_hops(&self) -> u8 {
+        self.mesh_max_hops.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set_mesh_max_hops(&self, max_hops: u8) {
+        self.mesh_max_hops
+            .store(max_hops, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(super) fn canonicalize_peer(p: &str) -> String {

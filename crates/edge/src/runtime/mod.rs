@@ -103,6 +103,25 @@ pub struct Args {
     public_port_range: Option<String>,
     #[arg(long, aliases = ["pop", "location", "edge-location"])]
     pop_id: Option<String>,
+    // Multi-PoP mesh transport
+    #[arg(long, aliases = ["mesh-addr"])]
+    mesh_listen: Option<String>,
+    #[arg(long = "mesh-peer", alias = "mesh-peers")]
+    mesh_peer: Vec<String>,
+    #[arg(long)]
+    mesh_token: Option<String>,
+    #[arg(long)]
+    mesh_token_hash: Option<String>,
+    #[arg(long, aliases = ["mesh-ca-path"])]
+    mesh_ca: Option<String>,
+    #[arg(long, aliases = ["mesh-cert-path"])]
+    mesh_cert: Option<String>,
+    #[arg(long, aliases = ["mesh-key-path"])]
+    mesh_key: Option<String>,
+    #[arg(long)]
+    mesh_max_hops: Option<u8>,
+    #[arg(long)]
+    mesh_probe_interval_ms: Option<u64>,
 }
 
 pub(super) struct Registry {
@@ -331,6 +350,18 @@ pub async fn run_with_shutdown(
         state
             .always_use_https
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    for peer_addr in &args.mesh_peer {
+        let trimmed = peer_addr.trim();
+        if !trimmed.is_empty() {
+            state.mesh.add_peer(opentun_core::mesh::Peer::new(
+                trimmed.to_string(),
+                trimmed.to_string(),
+            ));
+        }
+    }
+    if let Some(mh) = args.mesh_max_hops {
+        state.set_mesh_max_hops(mh);
     }
     let state = std::sync::Arc::new(state);
 
@@ -755,6 +786,61 @@ pub async fn run_with_shutdown(
         tracing::info!("control-sync client task started");
     }
 
+    // Start authenticated multi-PoP mesh listener & peer health/gossip prober.
+    let mesh_listen = args
+        .mesh_listen
+        .clone()
+        .or_else(|| cfg.as_ref().and_then(|c| c.mesh_listen.clone()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut mesh_server_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut mesh_prober_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if mesh_listen.is_some() || !state.mesh.peers().is_empty() {
+        let mut mesh_cfg = cfg.clone().unwrap_or_default();
+        if let Some(t) = &args.mesh_token {
+            mesh_cfg.mesh_token = Some(t.clone());
+        }
+        if let Some(h) = &args.mesh_token_hash {
+            mesh_cfg.mesh_token_hash = Some(h.clone());
+        }
+        if let Some(ca) = &args.mesh_ca {
+            mesh_cfg.mesh_ca_path = Some(ca.clone());
+        }
+        if let Some(cert) = &args.mesh_cert {
+            mesh_cfg.mesh_cert_path = Some(cert.clone());
+        }
+        if let Some(key) = &args.mesh_key {
+            mesh_cfg.mesh_key_path = Some(key.clone());
+        }
+        if let Some(mh) = args.mesh_max_hops {
+            mesh_cfg.mesh_max_hops = Some(mh);
+        }
+        let probe_ms = args
+            .mesh_probe_interval_ms
+            .or(mesh_cfg.mesh_probe_interval_ms)
+            .unwrap_or(5_000);
+        let mesh_auth = crate::mesh::MeshAuthConfig::from_edge_config(&mesh_cfg)?;
+        let mesh_runtime = Arc::new(crate::mesh::MeshRuntime::new(
+            mesh_auth,
+            mesh_cfg.resolved_mesh_max_hops(),
+            std::time::Duration::from_millis(probe_ms),
+        ));
+        state.set_mesh_runtime(mesh_runtime.clone());
+        if let Some(listen_str) = mesh_listen {
+            let mesh_addr: SocketAddr = listen_str.parse()?;
+            let mesh_listener = TcpListener::bind(mesh_addr).await.map_err(|e| {
+                tracing::error!(%mesh_addr, %e, "failed to bind mesh listener");
+                e
+            })?;
+            let bound_mesh = mesh_listener.local_addr().unwrap_or(mesh_addr);
+            tracing::info!(addr = %bound_mesh, "edge mesh listening");
+            mesh_server_handle =
+                Some(mesh_runtime.spawn_server(mesh_listener, state.clone(), shutdown.clone()));
+        }
+        mesh_prober_handle = Some(mesh_runtime.spawn_prober(state.clone(), shutdown.clone()));
+        tracing::info!("multi-PoP mesh runtime started");
+    }
+
     // Spawn QUIC accept loop (rich path).
     let quic_conn_semaphore = conn_semaphore.clone();
     let quic_registry = registry.clone();
@@ -962,6 +1048,12 @@ pub async fn run_with_shutdown(
             Ok(()) => {}
             Err(e) => tracing::error!(%e, "control-sync task panicked"),
         }
+    }
+    if let Some(h) = mesh_server_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = mesh_prober_handle {
+        let _ = h.await;
     }
     Ok(())
 }

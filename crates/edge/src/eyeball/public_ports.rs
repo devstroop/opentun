@@ -162,18 +162,36 @@ pub(super) async fn serve_public_port_stream(
     if state.is_tunnel_draining_bytes(tunnel_id) {
         return;
     }
-    let Some(conn) = state.connections.get(&tunnel_id).map(|c| c.value().clone()) else {
-        return;
-    };
-    let Ok((stream, _)) = conn.open_bi().await else {
-        return;
-    };
     let (target_host, target_port) = state
         .public_port_tcp_targets
         .get(&tunnel_id)
         .map(|e| e.value().clone())
         .or_else(|| state.tcp_target.clone())
         .unwrap_or_else(|| ("127.0.0.1".to_string(), 0));
+    let Some(conn) = state.connections.get(&tunnel_id).map(|c| c.value().clone()) else {
+        if let Some(mesh_rt) = state.mesh_runtime() {
+            let guard = opentun_core::mesh::MeshForwardGuard::new(state.mesh_max_hops());
+            if let Ok(mut peer_stream) = mesh_rt
+                .forward_tcp(
+                    &state,
+                    Some(tunnel_id),
+                    None,
+                    target_host,
+                    target_port,
+                    false,
+                    &guard,
+                )
+                .await
+            {
+                let mut tcp = tcp;
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut peer_stream).await;
+            }
+        }
+        return;
+    };
+    let Ok((stream, _)) = conn.open_bi().await else {
+        return;
+    };
     let mut framed = Framed::new(stream, FrameCodec::new());
     let open = opentun_proto::TcpOpen {
         target_host,

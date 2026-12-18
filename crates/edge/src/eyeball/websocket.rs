@@ -119,3 +119,47 @@ pub(super) async fn bridge_ws_edge(
     let _ = shutdown_upgraded(&mut upgraded).await;
     let _ = sink.flush().await;
 }
+
+/// Bridge an upgraded HTTP/WebSocket eyeball connection directly to a raw mesh peer stream.
+pub(super) async fn bridge_ws_raw_stream(
+    mut upgraded: hyper::upgrade::Upgraded,
+    mut peer_stream: Box<dyn opentun_core::transport::AsyncReadWrite + Send + Unpin>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut up_buf = [0u8; 8192];
+    let mut peer_buf = [0u8; 8192];
+    loop {
+        tokio::select! {
+            r = read_upgraded(&mut upgraded, &mut up_buf) => {
+                match r {
+                    Ok(0) | Err(_) => {
+                        let _ = peer_stream.shutdown().await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if peer_stream.write_all(&up_buf[..n]).await.is_err() {
+                            break;
+                        }
+                        let _ = peer_stream.flush().await;
+                    }
+                }
+            }
+            r = peer_stream.read(&mut peer_buf) => {
+                match r {
+                    Ok(0) | Err(_) => {
+                        let _ = shutdown_upgraded(&mut upgraded).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if write_all_upgraded(&mut upgraded, &peer_buf[..n]).await.is_err() {
+                            break;
+                        }
+                        let _ = flush_upgraded(&mut upgraded).await;
+                    }
+                }
+            }
+        }
+    }
+    let _ = shutdown_upgraded(&mut upgraded).await;
+    let _ = peer_stream.shutdown().await;
+}

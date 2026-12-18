@@ -20,6 +20,9 @@ pub struct EdgeAdminOptions {
     pub allow_unauth_loopback: bool,
     pub pop_id: Option<String>,
     pub signing_key: Vec<u8>,
+    /// When true, `/admin/snapshot` fails closed even on loopback if `signing_key` is empty
+    /// (e.g., when a signing-key file was configured but failed to load).
+    pub require_signed_snapshots: bool,
 }
 
 pub fn router(state: Option<Arc<EdgeState>>) -> Router {
@@ -56,6 +59,7 @@ pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "local".to_string());
     let signing_key = opts.signing_key;
+    let require_signed = opts.require_signed_snapshots || !signing_key.is_empty();
 
     let make_map_handler = || {
         let st = state.clone();
@@ -219,7 +223,14 @@ pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions
                         if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
                             return StatusCode::UNAUTHORIZED.into_response();
                         }
-                        handle_snapshot_push(st.as_deref(), &pop, &key, allow_loopback, snap)
+                        handle_snapshot_push(
+                            st.as_deref(),
+                            &pop,
+                            &key,
+                            allow_loopback,
+                            require_signed,
+                            snap,
+                        )
                     }
                 },
             ),
@@ -501,6 +512,7 @@ fn handle_snapshot_push(
     pop_id: &str,
     signing_key: &[u8],
     allow_loopback: bool,
+    require_signed: bool,
     snap: opentun_proto::EdgeSnapshot,
 ) -> axum::response::Response {
     let Some(es) = es else {
@@ -512,10 +524,10 @@ fn handle_snapshot_push(
         snap.snapshot_version
     };
     if signing_key.is_empty() {
-        if !allow_loopback {
+        if require_signed || !allow_loopback {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "ok": false, "error": "snapshot signing key required for non-loopback admin listener" })),
+                Json(json!({ "ok": false, "error": "snapshot signing key required; failing closed" })),
             )
                 .into_response();
         }
@@ -861,6 +873,7 @@ mod tests {
                 allow_unauth_loopback: false,
                 pop_id: Some("pop-test".to_string()),
                 signing_key: signing_key.clone(),
+                ..Default::default()
             },
         );
         tokio::spawn(async move {
@@ -999,6 +1012,7 @@ mod tests {
                 allow_unauth_loopback: false,
                 pop_id: None,
                 signing_key: Vec::new(),
+                ..Default::default()
             },
         );
         tokio::spawn(async move {
@@ -1183,6 +1197,7 @@ mod tests {
             "pop-0",
             b"",
             true,
+            false,
             opentun_proto::EdgeSnapshot::default(),
         );
         assert_eq!(resp_none.status(), StatusCode::OK);
@@ -1197,21 +1212,43 @@ mod tests {
         let sig = opentun_core::sign_snapshot(&snap, signing_key).unwrap();
         snap.signature = sig.clone();
         snap.sig = sig;
-        let ok_resp = handle_snapshot_push(Some(&state), "pop-1", signing_key, false, snap.clone());
+        let ok_resp = handle_snapshot_push(
+            Some(&state),
+            "pop-1",
+            signing_key,
+            false,
+            true,
+            snap.clone(),
+        );
         assert_eq!(ok_resp.status(), StatusCode::OK);
 
         let mut bad_snap = snap;
         bad_snap.version = 11;
         bad_snap.signature = vec![0u8; 32];
-        let bad_resp = handle_snapshot_push(Some(&state), "pop-1", signing_key, false, bad_snap);
+        let bad_resp =
+            handle_snapshot_push(Some(&state), "pop-1", signing_key, false, true, bad_snap);
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Loopback with require_signed=true and empty key (unreadable key file) fails closed 403
+        let closed_resp = handle_snapshot_push(
+            Some(&state),
+            "pop-1",
+            b"",
+            true,
+            true,
+            opentun_proto::EdgeSnapshot {
+                version: 12,
+                ..Default::default()
+            },
+        );
+        assert_eq!(closed_resp.status(), StatusCode::FORBIDDEN);
 
         // Loopback unsigned stale version returns 409 CONFLICT
         let stale_snap = opentun_proto::EdgeSnapshot {
             snapshot_version: 5,
             ..Default::default()
         };
-        let stale_resp = handle_snapshot_push(Some(&state), "pop-1", b"", true, stale_snap);
+        let stale_resp = handle_snapshot_push(Some(&state), "pop-1", b"", true, false, stale_snap);
         assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
     }
 }

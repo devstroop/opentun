@@ -228,7 +228,7 @@ impl MeshClientPool {
     ///
     /// Lookup, eviction, and reconnect are serialized under the per-address lock. If the
     /// returned stream fails later due to a post-return TOCTOU disconnect, callers should pass
-    /// the generation to [`evict_generation`] so stale failures never evict a newer session.
+    /// the generation to [`Self::evict_generation`] so stale failures never evict a newer session.
     pub async fn open_stream_with_gen(
         &self,
         addr: &str,

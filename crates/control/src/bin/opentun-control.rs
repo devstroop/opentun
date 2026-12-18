@@ -58,6 +58,46 @@ struct Args {
     #[arg(long, aliases = ["edge-admin-token", "edge-token", "admin-token-edge", "edge-admin-password"])]
     edge_admin_token: Option<String>,
 
+    // Control-plane DNS record reconciliation
+    #[arg(long, aliases = ["dns-provider-type"])]
+    dns_provider: Option<String>,
+    #[arg(long, aliases = ["dns-target"])]
+    dns_edge_target: Option<String>,
+    #[arg(long, default_value = "auto")]
+    dns_record_type: String,
+    #[arg(long, default_value_t = 120)]
+    dns_ttl: u32,
+    #[arg(long, aliases = ["cloudflare-api-token"])]
+    dns_cloudflare_api_token: Option<String>,
+    #[arg(long, aliases = ["cloudflare-zone-id"])]
+    dns_cloudflare_zone_id: Option<String>,
+    #[arg(long, aliases = ["dns-webhook"])]
+    dns_webhook_url: Option<String>,
+    #[arg(long)]
+    dns_webhook_method: Option<String>,
+    #[arg(long, aliases = ["dns-exec-hook"])]
+    dns_hook_command: Option<String>,
+    #[arg(long, aliases = ["dns-zone"])]
+    dns_zone_suffix: Option<String>,
+
+    // Centralized ACME DNS-01 provisioning (distributes certs via EdgeSnapshot.certs)
+    #[arg(long, default_value_t = false)]
+    acme_enabled: bool,
+    #[arg(long)]
+    acme_email: Option<String>,
+    #[arg(long)]
+    acme_directory_url: Option<String>,
+    #[arg(long = "acme-domain", alias = "acme-domains")]
+    acme_domain: Vec<String>,
+    #[arg(long, default_value_t = false)]
+    acme_accept_tos: bool,
+    #[arg(long)]
+    acme_cert_dir: Option<String>,
+    #[arg(long)]
+    acme_account_key_path: Option<String>,
+    #[arg(long)]
+    acme_renew_before_days: Option<u64>,
+
     // Observability
     #[arg(long, default_value = "", aliases = ["log-format"])]
     log_format: String,
@@ -123,6 +163,62 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Optional control-plane DNS record manager & centralized ACME provisioner.
+    #[cfg(feature = "acme")]
+    let dns_provider = non_empty_opt(args.dns_provider.clone());
+    #[cfg(feature = "acme")]
+    let dns_edge_target = non_empty_opt(args.dns_edge_target.clone());
+    #[cfg(feature = "acme")]
+    let dns_cloudflare_api_token = non_empty_opt(args.dns_cloudflare_api_token.clone())
+        .or_else(|| non_empty_opt(std::env::var("OPENTUN_DNS_CLOUDFLARE_API_TOKEN").ok()));
+    #[cfg(feature = "acme")]
+    let dns_cloudflare_zone_id = non_empty_opt(args.dns_cloudflare_zone_id.clone())
+        .or_else(|| non_empty_opt(std::env::var("OPENTUN_DNS_CLOUDFLARE_ZONE_ID").ok()));
+    #[cfg(feature = "acme")]
+    let dns_webhook_url = non_empty_opt(args.dns_webhook_url.clone());
+    #[cfg(feature = "acme")]
+    let dns_webhook_method = non_empty_opt(args.dns_webhook_method.clone());
+    #[cfg(feature = "acme")]
+    let dns_hook_command = non_empty_opt(args.dns_hook_command.clone());
+    #[cfg(feature = "acme")]
+    let dns_zone_suffix = non_empty_opt(args.dns_zone_suffix.clone());
+    #[cfg(feature = "acme")]
+    let mut control_dns_provider: Option<Arc<dyn opentun_core::acme::DnsProvider>> = None;
+    #[cfg(feature = "acme")]
+    {
+        let dns_cfg = opentun_control::dns_acme::ControlDnsConfig {
+            provider: dns_provider.clone(),
+            edge_target: dns_edge_target
+                .or_else(|| derived_edge_addr.clone())
+                .unwrap_or_default(),
+            record_type: opentun_control::dns_acme::ControlDnsRecordType::parse(
+                &args.dns_record_type,
+            ),
+            ttl: args.dns_ttl,
+            cloudflare_api_token: dns_cloudflare_api_token.clone(),
+            cloudflare_zone_id: dns_cloudflare_zone_id.clone(),
+            webhook_url: dns_webhook_url.clone(),
+            webhook_method: dns_webhook_method.clone(),
+            hook_command: dns_hook_command.clone(),
+            managed_zone_suffix: dns_zone_suffix,
+        };
+        let has_dns_cfg = dns_cfg.provider.is_some()
+            || dns_cfg.cloudflare_api_token.is_some()
+            || dns_cfg.webhook_url.is_some()
+            || dns_cfg.hook_command.is_some();
+        if has_dns_cfg {
+            if let Some(mgr) = opentun_control::dns_acme::ControlDnsManager::from_config(&dns_cfg) {
+                control_dns_provider = Some(mgr.provider());
+                tracing::info!(
+                    target = %mgr.edge_target(),
+                    record_type = %mgr.resolved_record_type(),
+                    "control-plane DNS record reconciliation enabled"
+                );
+                edge_state.set_dns_manager(Arc::new(mgr));
+            }
+        }
+    }
+
     let admin_state = Arc::new(admin::AdminState {
         admin_token: admin_cfg.admin_token.clone().filter(|t| !t.is_empty()),
         registry: registry.clone(),
@@ -145,6 +241,44 @@ async fn main() -> anyhow::Result<()> {
     let router = admin::build_admin_router(admin_state.clone());
 
     let shutdown = opentun_core::shutdown::signal_token();
+
+    // Optional centralized ACME DNS-01 loop distributing certs via EdgeSnapshot.certs.
+    #[cfg(feature = "acme")]
+    if args.acme_enabled {
+        let acme_cfg = opentun_core::config::AcmeConfig {
+            enabled: true,
+            email: args.acme_email.clone(),
+            domains: args.acme_domain.clone(),
+            challenge: "dns-01".to_string(),
+            directory_url: args.acme_directory_url.clone(),
+            cert_dir: args.acme_cert_dir.clone(),
+            renew_before_days: args.acme_renew_before_days,
+            account_key_path: args.acme_account_key_path.clone(),
+            accept_tos: args.acme_accept_tos,
+            dns_provider_type: dns_provider,
+            cloudflare_api_token: dns_cloudflare_api_token,
+            cloudflare_zone_id: dns_cloudflare_zone_id,
+            webhook_url: dns_webhook_url,
+            webhook_method: dns_webhook_method,
+            hook_command: dns_hook_command,
+            dns_ttl: Some(args.dns_ttl),
+            ..Default::default()
+        };
+        let provisioner = opentun_control::dns_acme::build_control_acme_provisioner(
+            &acme_cfg,
+            control_dns_provider.clone(),
+            edge_state.cert_store.clone(),
+            edges.sync_notify.clone(),
+        );
+        let acme_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = acme_shutdown.cancelled() => {}
+                _ = provisioner.run() => {}
+            }
+        });
+        tracing::info!(domains = ?args.acme_domain, "centralized control-plane ACME enabled");
+    }
 
     // Outbound edge poll + snapshot push loop
     let outbound_signing_key =
@@ -437,12 +571,15 @@ fn build_control_snapshot(
         })
         .collect();
     routes.sort_by(|a, b| a.host.cmp(&b.host));
+    let certs = edge_state.cert_store.to_cert_bundle();
     let mut snap = opentun_proto::EdgeSnapshot {
         version,
         snapshot_version: version,
         issued_at: now,
         timestamp: now,
         routes,
+        certs: certs.clone(),
+        cert_bundle: certs,
         compiled_policy: opentun_proto::CompiledPolicy {
             data: provisioned_bytes,
             ..Default::default()
@@ -559,6 +696,11 @@ async fn run_sync_listener(
     Ok(())
 }
 
+#[cfg(feature = "acme")]
+fn non_empty_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 fn normalize_signing_key(input: String) -> Vec<u8> {
     let trimmed = input.trim().to_string();
     if trimmed.is_empty() {
@@ -629,5 +771,23 @@ mod tests {
             vec![0xca, 0xfe, 0xba, 0xbe]
         );
         let _ = std::fs::remove_file(&key_file);
+    }
+
+    #[test]
+    fn build_control_snapshot_embeds_cert_bundle_from_cert_store() {
+        let reg = Registry::new();
+        let es = ControlState::new();
+        es.cert_store
+            .set_cert(vec!["*.opentun.local".into()], "CERT_PEM_A", "KEY_PEM_A");
+        es.cert_store
+            .set_cert(vec!["api.opentun.local".into()], "CERT_PEM_B", "KEY_PEM_B");
+
+        let snap = build_control_snapshot(9, 1_700_000_002, &reg, &es, b"signing-key");
+        assert!(!snap.signature.is_empty());
+        assert_eq!(snap.certs.certs.len(), 2);
+        assert_eq!(snap.cert_bundle.certs.len(), 2);
+        // Wildcard cert (*.opentun.local) is deterministically selected as primary.
+        assert_eq!(snap.certs.cert, b"CERT_PEM_A");
+        assert_eq!(snap.certs.key, b"KEY_PEM_A");
     }
 }

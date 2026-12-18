@@ -10,10 +10,11 @@ name = "opentun-control"
 path = "src/bin/opentun-control.rs"
 
 [features]
-default = ["dev-tls", "webpki-roots"]
+default = ["dev-tls", "webpki-roots", "acme"]
 dev-tls = ["opentun-core/dev-tls"]
 webpki-roots = ["opentun-core/webpki-roots"]
-production = ["otlp", "webpki-roots"]
+acme = ["opentun-core/acme"]
+production = ["otlp", "webpki-roots", "acme"]
 otlp = ["opentun-core/otlp"]
 otel = ["otlp"]
 otlp-tracing = ["otlp"]

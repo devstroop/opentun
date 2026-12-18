@@ -914,7 +914,38 @@ pub(super) async fn update_hostname_mappings(
     };
     let body = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
     let updates = parse_hostname_mapping_updates(&body);
+    let _reconcile_guard = es.hostname_reconcile_lock.lock().await;
+    #[cfg(feature = "acme")]
+    let before_hosts: std::collections::HashSet<String> = es
+        .hostname_to_tunnel
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
     let applied = apply_hostname_mapping_updates(es, &updates);
+    #[cfg(feature = "acme")]
+    let after_hosts: std::collections::HashSet<String> = es
+        .hostname_to_tunnel
+        .iter()
+        .map(|entry| entry.key().clone())
+        .collect();
+
+    #[cfg(feature = "acme")]
+    let dns_report = if let Some(dns) = es.dns_manager() {
+        let upserted: Vec<String> = updates
+            .upserts
+            .iter()
+            .filter_map(|(h, tid)| {
+                tid.as_ref()?;
+                let norm = h.trim().to_ascii_lowercase();
+                after_hosts.contains(&norm).then_some(norm)
+            })
+            .collect();
+        let removed: Vec<String> = before_hosts.difference(&after_hosts).cloned().collect();
+        Some(dns.reconcile_hostname_changes(&upserted, &removed).await)
+    } else {
+        None
+    };
+
     state.audit_log.record(
         &actor,
         "hostname_mappings.update",
@@ -922,6 +953,17 @@ pub(super) async fn update_hostname_mappings(
         Some(format!("applied={applied}")),
     );
     persist_control_state_if_configured(&state);
+    drop(_reconcile_guard);
+
+    #[cfg(feature = "acme")]
+    if let Some(report) = dns_report {
+        return Json(serde_json::json!({
+            "ok": true,
+            "applied": applied,
+            "dns_reconcile": report,
+        }))
+        .into_response();
+    }
 
     Json(serde_json::json!({"ok": true, "applied": applied})).into_response()
 }

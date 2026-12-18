@@ -77,6 +77,14 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 }
 
 #[cfg(feature = "dev-tls")]
+pub fn dev_self_signed_pem() -> anyhow::Result<(String, String)> {
+    install_crypto();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+        .map_err(|e| anyhow::anyhow!("generate dev self-signed certificate: {e}"))?;
+    Ok((cert.cert.pem(), cert.key_pair.serialize_pem()))
+}
+
+#[cfg(feature = "dev-tls")]
 pub fn dev_server_config() -> Arc<ServerConfig> {
     install_crypto();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])

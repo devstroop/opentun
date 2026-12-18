@@ -1384,6 +1384,268 @@ async fn edge_routes_error_paths_update_drain_sync_discover_and_auth() {
     edge_srv.abort();
 }
 
+#[cfg(feature = "acme")]
+#[tokio::test]
+async fn admin_hostname_mappings_reconciles_dns_records() {
+    let registry = Registry::new();
+    let edge_state = Arc::new(ControlState::new());
+    let mock_dns = Arc::new(opentun_core::acme::MockDnsProvider::new());
+    let mgr = crate::dns_acme::ControlDnsManager::new(
+        mock_dns.clone(),
+        "edge.opentun.local",
+        crate::dns_acme::ControlDnsRecordType::Auto,
+        120,
+    )
+    .with_managed_zone_suffix(Some("opentun.local".into()));
+    edge_state.set_dns_manager(Arc::new(mgr));
+
+    let state = Arc::new(AdminState {
+        admin_token: Some("ctrl-tok".into()),
+        registry: registry.clone(),
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: None,
+        listen_addr: None,
+        edges: EdgeDirectory::new(),
+    });
+    let app = build_admin_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let tid_hex = hex_encode(&[0x42u8; 16]);
+
+    // 1. Add two hostnames (one eligible under opentun.local, one outside zone suffix)
+    let r1: serde_json::Value = client
+        .post(format!("http://{addr}/admin/hostname-mappings"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "mappings": [
+                { "host": "app.opentun.local", "tunnel_id": tid_hex },
+                { "host": "other.internal", "tunnel_id": tid_hex }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["ok"], true);
+    assert_eq!(
+        r1["dns_reconcile"]["upserted"],
+        serde_json::json!(["app.opentun.local"])
+    );
+    assert_eq!(
+        mock_dns.dns_records(),
+        vec![(
+            "CNAME".to_string(),
+            "app.opentun.local".to_string(),
+            "edge.opentun.local".to_string(),
+            120
+        )]
+    );
+
+    // 2. Replace with a new hostname: old one deleted, new one created
+    let r2: serde_json::Value = client
+        .post(format!("http://{addr}/admin/hostname-mappings"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "replace": true,
+            "mappings": [
+                { "host": "api.opentun.local", "tunnel_id": tid_hex }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["ok"], true);
+    assert_eq!(
+        r2["dns_reconcile"]["upserted"],
+        serde_json::json!(["api.opentun.local"])
+    );
+    assert_eq!(
+        r2["dns_reconcile"]["deleted"],
+        serde_json::json!(["app.opentun.local"])
+    );
+    assert_eq!(
+        mock_dns.dns_records(),
+        vec![(
+            "CNAME".to_string(),
+            "api.opentun.local".to_string(),
+            "edge.opentun.local".to_string(),
+            120
+        )]
+    );
+
+    // 3. Remove hostname: DNS record cleaned up
+    let r3: serde_json::Value = client
+        .post(format!("http://{addr}/admin/hostname-mappings"))
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({
+            "remove": ["api.opentun.local"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["ok"], true);
+    assert_eq!(
+        r3["dns_reconcile"]["deleted"],
+        serde_json::json!(["api.opentun.local"])
+    );
+    assert!(mock_dns.dns_records().is_empty());
+
+    srv.abort();
+}
+
+#[cfg(feature = "acme")]
+#[tokio::test]
+async fn admin_hostname_mappings_serializes_concurrent_dns_reconcile() {
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let upsert_started = Arc::new(tokio::sync::Notify::new());
+    let upsert_started_srv = upsert_started.clone();
+    let dns_state = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+    let dns_state_srv = dns_state.clone();
+
+    let wh_srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = wh_listener.accept().await else {
+                break;
+            };
+            let started = upsert_started_srv.clone();
+            let state = dns_state_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+                        let action = val["action"].as_str().unwrap_or("");
+                        let name = val["name"].as_str().unwrap_or("").to_string();
+                        if action == "upsert" {
+                            started.notify_one();
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            state.lock().unwrap().insert(name);
+                        } else if action == "delete" {
+                            state.lock().unwrap().remove(&name);
+                        }
+                    }
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let provider: Arc<dyn opentun_core::acme::DnsProvider> = Arc::new(
+        opentun_core::acme::WebhookDnsProvider::new(format!("http://{wh_addr}/dns")),
+    );
+    let edge_state = Arc::new(ControlState::new());
+    let mgr = crate::dns_acme::ControlDnsManager::new(
+        provider,
+        "edge.opentun.local",
+        crate::dns_acme::ControlDnsRecordType::Auto,
+        120,
+    )
+    .with_managed_zone_suffix(Some("opentun.local".into()));
+    edge_state.set_dns_manager(Arc::new(mgr));
+
+    let state = Arc::new(AdminState {
+        admin_token: Some("ctrl-tok".into()),
+        registry: Registry::new(),
+        metrics_handle: None,
+        loopback: true,
+        rate_limiter: Arc::new(opentun_core::auth::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        audit_log: Arc::new(AuditLog::default()),
+        edge_state: Some(edge_state.clone()),
+        edge_addr: None,
+        listen_addr: None,
+        edges: EdgeDirectory::new(),
+    });
+    let app = build_admin_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let tid_hex = hex_encode(&[0x55u8; 16]);
+
+    // Start slow upsert, wait until webhook receives it, then fire concurrent delete.
+    let c1 = client.clone();
+    let url = format!("http://{addr}/admin/hostname-mappings");
+    let u1 = url.clone();
+    let upsert_task = tokio::spawn(async move {
+        c1.post(u1)
+            .bearer_auth("ctrl-tok")
+            .json(&serde_json::json!({
+                "mappings": [{ "host": "race.opentun.local", "tunnel_id": tid_hex }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    upsert_started.notified().await;
+
+    let del_status = client
+        .post(&url)
+        .bearer_auth("ctrl-tok")
+        .json(&serde_json::json!({ "remove": ["race.opentun.local"] }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    let upsert_status = upsert_task.await.unwrap();
+
+    assert_eq!(upsert_status, StatusCode::OK);
+    assert_eq!(del_status, StatusCode::OK);
+    assert!(!edge_state
+        .hostname_to_tunnel
+        .contains_key("race.opentun.local"));
+    assert!(
+        dns_state.lock().unwrap().is_empty(),
+        "DNS record must stay deleted after serialized upsert -> delete"
+    );
+
+    srv.abort();
+    wh_srv.abort();
+}
+
 #[tokio::test]
 async fn canonical_api_v1_spa_routes_and_deprecated_admin_aliases() {
     let registry = Registry::default();

@@ -628,6 +628,138 @@ impl EdgeState {
         }
         synced.clear();
         synced.extend(desired);
+        drop(synced);
+
+        self.apply_cert_bundle_from_snapshot(snap);
+    }
+
+    /// Hot-reload eyeball TLS certificates delivered by Control in
+    /// `EdgeSnapshot.certs` (or its `cert_bundle` alias), atomically retiring
+    /// previously control-synced certificates that are no longer in the bundle.
+    pub fn apply_cert_bundle_from_snapshot(&self, snap: &opentun_proto::EdgeSnapshot) -> usize {
+        let bundle = if !snap.certs.cert.is_empty() || !snap.certs.certs.is_empty() {
+            Some(&snap.certs)
+        } else if !snap.cert_bundle.cert.is_empty() || !snap.cert_bundle.certs.is_empty() {
+            Some(&snap.cert_bundle)
+        } else {
+            None
+        };
+
+        let mut synced_cert_hosts = self
+            .control_synced_cert_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let had_control_default = self
+            .control_synced_cert_default
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let Some(bundle) = bundle else {
+            if !synced_cert_hosts.is_empty() || had_control_default {
+                self.eyeball_resolver.replace_hosts_and_default(
+                    &synced_cert_hosts,
+                    Vec::new(),
+                    None,
+                    had_control_default,
+                );
+                synced_cert_hosts.clear();
+                self.control_synced_cert_default
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                tracing::info!(
+                    version = snap.version.max(snap.snapshot_version),
+                    "retired all control-synced eyeball TLS certificates from empty snapshot bundle"
+                );
+            }
+            return 0;
+        };
+
+        let mut parsed_entries = Vec::new();
+        if !bundle.certs.is_empty() {
+            for raw in &bundle.certs {
+                match serde_json::from_slice::<opentun_control::dns_acme::ControlCertEntry>(raw) {
+                    Ok(entry) => {
+                        match opentun_core::tls::SniCertResolver::parse_pem_with_names(
+                            &entry.cert_pem,
+                            &entry.key_pem,
+                            &entry.domains,
+                        ) {
+                            Ok(parsed) => parsed_entries.push(parsed),
+                            Err(e) => {
+                                tracing::warn!(
+                                    %e,
+                                    domains = ?entry.domains,
+                                    "failed to load certificate entry from control snapshot"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            %e,
+                            "skipping unrecognized certificate entry in control snapshot CertBundle.certs"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut default_key = None;
+        if !bundle.cert.is_empty() && !bundle.key.is_empty() {
+            match (
+                std::str::from_utf8(&bundle.cert),
+                std::str::from_utf8(&bundle.key),
+            ) {
+                (Ok(cert_pem), Ok(key_pem)) => {
+                    match opentun_core::tls::SniCertResolver::parse_pem_with_names(
+                        cert_pem,
+                        key_pem,
+                        &[],
+                    ) {
+                        Ok((names, key)) => {
+                            default_key = Some(key.clone());
+                            if parsed_entries.is_empty() {
+                                parsed_entries.push((names, key));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(%e, "failed to load primary CertBundle from control snapshot");
+                        }
+                    }
+                }
+                _ => {
+                    tracing::warn!("control snapshot CertBundle cert/key is not valid UTF-8 PEM");
+                }
+            }
+        }
+
+        let loaded = parsed_entries.len();
+        if loaded == 0 && default_key.is_none() {
+            return 0;
+        }
+
+        let new_hosts: Vec<String> = parsed_entries
+            .iter()
+            .flat_map(|(names, _)| names.iter().map(|n| n.to_lowercase()))
+            .collect();
+        let has_default = default_key.is_some();
+        self.eyeball_resolver.replace_hosts_and_default(
+            &synced_cert_hosts,
+            parsed_entries,
+            default_key,
+            had_control_default && !has_default,
+        );
+        *synced_cert_hosts = new_hosts;
+        self.control_synced_cert_default
+            .store(has_default, std::sync::atomic::Ordering::SeqCst);
+
+        if loaded > 0 {
+            tracing::info!(
+                count = loaded,
+                version = snap.version.max(snap.snapshot_version),
+                "hot-reloaded eyeball TLS certificates from control snapshot"
+            );
+        }
+        loaded
     }
 
     /// Parse `SendLocalConfiguration.routes` JSON (`{ rules: [{ hostname, ... }], route }`)

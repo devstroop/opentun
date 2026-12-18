@@ -970,5 +970,20 @@ mod tests {
         assert_eq!(rt.tunnels.len(), 1);
         assert_eq!(rt.connections.len(), 1);
         assert_eq!(rt.applied_snapshot_version, Some(5));
+
+        // Error path: 500 status & unreachable port
+        let err_app = axum::Router::new().route(
+            "/admin/status",
+            axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let l_err = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_err = l_err.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l_err, err_app).await;
+        });
+        entry.record.admin_url = format!("http://{addr_err}");
+        let rt_err = poll_and_sync_edge(&entry, None).await;
+        assert_eq!(rt_err.status, "unreachable");
+        assert!(rt_err.last_error.is_some());
     }
 }

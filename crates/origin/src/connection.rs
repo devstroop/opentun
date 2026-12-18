@@ -748,6 +748,9 @@ fn apply_remote_config(
         if new_cfg.edge_url.is_empty() {
             new_cfg.edge_url = cur.edge_url.clone();
         }
+        if new_cfg.edge_urls.is_empty() {
+            new_cfg.edge_urls = cur.edge_urls.clone();
+        }
         if new_cfg.ha_connections == 0 {
             new_cfg.ha_connections = cur.ha_connections;
         }

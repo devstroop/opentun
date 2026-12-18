@@ -611,4 +611,23 @@ mod tests {
         let signed = build_control_snapshot(8, 1_700_000_001, &reg, &es, b"signing-key");
         assert!(!signed.signature.is_empty());
     }
+
+    #[test]
+    fn normalize_signing_key_handles_empty_hex_raw_and_file() {
+        assert!(normalize_signing_key("   ".into()).is_empty());
+        assert_eq!(
+            normalize_signing_key("deadbeef".into()),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(normalize_signing_key("secret-key".into()), b"secret-key");
+
+        let key_file =
+            std::env::temp_dir().join(format!("opentun-signing-key-{}.key", std::process::id()));
+        std::fs::write(&key_file, "  cafebabe \n").unwrap();
+        assert_eq!(
+            normalize_signing_key(key_file.to_str().unwrap().to_string()),
+            vec![0xca, 0xfe, 0xba, 0xbe]
+        );
+        let _ = std::fs::remove_file(&key_file);
+    }
 }

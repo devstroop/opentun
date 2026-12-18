@@ -30,6 +30,14 @@ impl EdgeState {
         self.select_peer()
     }
 
+    pub fn pop_location(&self) -> String {
+        self.mesh
+            .local_id()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local".to_string())
+    }
+
     pub fn route_to_pop(&self, key: &str) -> Option<crate::mesh::Peer> {
         self.mesh.route(key)
     }

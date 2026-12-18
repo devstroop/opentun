@@ -150,7 +150,7 @@ async fn handle_origin_conn(
     );
     let resp = RegisterConnectionResponse {
         conn_uuid: uuid,
-        location: "local".into(),
+        location: state.pop_location(),
         remotely_managed: true,
         sync_config: true,
         capabilities: opentun_proto::negotiate_capabilities(
@@ -774,7 +774,7 @@ async fn handle_origin_connection(conn: quinn::Connection, state: Arc<EdgeState>
         crate::eyeball::allocate_and_bind_public_port(&state, reg.tunnel_id, &tenant, conn_key);
     let resp = RegisterConnectionResponse {
         conn_uuid: [0u8; 16],
-        location: "local".into(),
+        location: state.pop_location(),
         remotely_managed: false,
         sync_config: true,
         capabilities: negotiated_caps,

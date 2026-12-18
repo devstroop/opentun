@@ -326,7 +326,7 @@ async fn handle_quic_conn(conn: Connection, ctx: QuicConnCtx) {
                         );
                         let resp = RegisterConnectionResponse {
                             conn_uuid: [0u8; 16],
-                            location: "local".into(),
+                            location: state.pop_location(),
                             remotely_managed: false,
                             sync_config: true,
                             capabilities: opentun_proto::negotiate_capabilities(

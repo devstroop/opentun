@@ -379,9 +379,79 @@ pub struct EdgeConfig {
     pub pop_id: Option<String>,
     #[serde(default, alias = "region", alias = "pop_region")]
     pub region: Option<String>,
+    #[serde(
+        default,
+        alias = "mesh-listen",
+        alias = "mesh_addr",
+        alias = "mesh-addr",
+        alias = "mesh_bind",
+        alias = "mesh-bind"
+    )]
+    pub mesh_listen: Option<String>,
+    #[serde(
+        default,
+        alias = "mesh-token",
+        alias = "peer_token",
+        alias = "peer-token"
+    )]
+    pub mesh_token: Option<String>,
+    #[serde(
+        default,
+        alias = "mesh-token-hash",
+        alias = "peer_token_hash",
+        alias = "peer-token-hash"
+    )]
+    pub mesh_token_hash: Option<String>,
+    #[serde(
+        default,
+        alias = "mesh-ca",
+        alias = "mesh_ca",
+        alias = "mesh-ca-path"
+    )]
+    pub mesh_ca_path: Option<String>,
+    #[serde(
+        default,
+        alias = "mesh-cert",
+        alias = "mesh_cert",
+        alias = "mesh-cert-path"
+    )]
+    pub mesh_cert_path: Option<String>,
+    #[serde(
+        default,
+        alias = "mesh-key",
+        alias = "mesh_key",
+        alias = "mesh-key-path"
+    )]
+    pub mesh_key_path: Option<String>,
+    #[serde(
+        default,
+        alias = "mesh-max-hops",
+        alias = "max_hops",
+        alias = "max-hops"
+    )]
+    pub mesh_max_hops: Option<u8>,
+    #[serde(
+        default,
+        alias = "mesh-probe-interval-ms",
+        alias = "probe_interval_ms"
+    )]
+    pub mesh_probe_interval_ms: Option<u64>,
 }
 
 impl EdgeConfig {
+    /// Resolve the effective cross-PoP forwarding hop limit (minimum 1; 0 falls back to default).
+    pub fn resolved_mesh_max_hops(&self) -> u8 {
+        crate::mesh::normalize_max_hops(self.mesh_max_hops.unwrap_or(0))
+    }
+
+    /// Validate mesh configuration fields (e.g. `mesh_max_hops >= 1`).
+    pub fn validate_mesh_config(&self) -> Result<(), String> {
+        if let Some(0) = self.mesh_max_hops {
+            return Err("mesh_max_hops must be >= 1".to_string());
+        }
+        Ok(())
+    }
+
     /// Resolve the effective stream/backpressure limit from the configured
     /// per-connection and per-tunnel values. Per-connection takes precedence
     /// when both are set; defaults to 4096 when neither is configured.

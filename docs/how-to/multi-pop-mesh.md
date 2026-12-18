@@ -6,7 +6,7 @@ A single `opentun-control` instance signs and fans out an authoritative `EdgeSna
 (routes, policy, revocations, cordon/drain) to all thin edges over outbound mTLS `ControlSync`.
 
 ```sh
-opentun-control --admin-listen 0.0.0.0:20242
+opentun-control --admin-listen 127.0.0.1:17840
 ```
 
 ## Edge mesh

@@ -207,6 +207,8 @@ fn default_ingress_weight() -> u32 {
 pub struct OriginConfig {
     #[serde(default)]
     pub edge_url: String,
+    #[serde(default, alias = "edges", alias = "edge-urls")]
+    pub edge_urls: Vec<String>,
     #[serde(default)]
     pub tunnel_id: String,
     #[serde(default)]
@@ -356,6 +358,7 @@ impl Default for OriginConfig {
     fn default() -> Self {
         Self {
             edge_url: String::new(),
+            edge_urls: Vec::new(),
             tunnel_id: String::new(),
             account_tag: String::new(),
             tunnel_secret: String::new(),
@@ -390,6 +393,24 @@ impl Default for OriginConfig {
 }
 
 impl OriginConfig {
+    /// Resolve the effective list of edge endpoints combining `edge_urls` and
+    /// the backward-compatible `edge_url` field, trimming whitespace and
+    /// deduplicating while preserving order.
+    pub fn effective_edge_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+        for u in &self.edge_urls {
+            push_unique(u);
+        }
+        push_unique(&self.edge_url);
+        out
+    }
+
     /// Resolve the effective stream/backpressure limit from the configured
     /// per-connection and per-tunnel values. Per-connection takes precedence
     /// when both are set; defaults to 4096 when neither is configured.

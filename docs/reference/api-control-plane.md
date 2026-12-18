@@ -2,6 +2,8 @@
 
 Base URL: `http://<admin-listen>` (default `http://127.0.0.1:17840`).
 
+This `/api/v1/*` surface (with deprecated `/admin/*` aliases) is owned by `opentun-control` for operators, automation, and the Control UI. Edge PoPs expose a separate Control-Plane Agent API under `/_edge/v1/*` on their dedicated admin listener (see [api-management.md](api-management.md)), which `opentun-control` calls via `POST /_edge/v1/sync`, `POST /_edge/v1/cordon`, and `POST /_edge/v1/drain`.
+
 Most `/api/v1/*` endpoints require an admin token (see `--admin-token`). Loopback requests may be allowed without a token when `--admin-token` is unset and the listener is bound to a loopback address.
 
 ## Control UI (SPA routes — HTML only)

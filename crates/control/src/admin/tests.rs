@@ -917,59 +917,49 @@ async fn admin_ui_routes_and_actions_cover_auth_partials_and_mutations() {
 
 #[tokio::test]
 async fn edge_crud_outbound_poll_cordon_and_persistence() {
-    use axum::routing::{get, post};
+    use axum::routing::post;
     use axum::{Json, Router};
 
     let mock_edge_app = Router::new()
         .route(
-            "/admin/status",
-            get(|| async {
+            "/_edge/v1/sync",
+            post(|| async {
                 Json(serde_json::json!({
                     "ok": true,
-                    "pop_id": "pop-a",
-                    "version": "0.4.1",
-                    "uptime_seconds": 12,
-                    "applied_snapshot_version": 3,
-                    "cordoned": false,
-                    "draining": [],
-                    "tunnels": 1,
-                    "connections": 1,
-                    "peers": 0
+                    "status": {
+                        "ok": true,
+                        "pop_id": "pop-a",
+                        "version": "0.4.1",
+                        "uptime_seconds": 12,
+                        "applied_snapshot_version": 3,
+                        "cordoned": false,
+                        "draining": [],
+                        "tunnels": 1,
+                        "connections": 1,
+                        "peers": 0
+                    },
+                    "tunnels": [{
+                        "id": "11111111111111111111111111111111",
+                        "tunnel_id": "11111111111111111111111111111111",
+                        "tenant": "default",
+                        "pop_id": "pop-a",
+                        "connection_count": 1,
+                        "remote_peer": "10.0.0.2:9000",
+                        "draining": false,
+                        "status": "active"
+                    }],
+                    "connections": [{
+                        "id": "pop-a:11111111111111111111111111111111:c1",
+                        "tunnel_id": "11111111111111111111111111111111",
+                        "pop_id": "pop-a",
+                        "peer": "10.0.0.2:9000"
+                    }],
+                    "peers": []
                 }))
             }),
         )
         .route(
-            "/admin/tunnels",
-            get(|| async {
-                Json(serde_json::json!([{
-                    "id": "11111111111111111111111111111111",
-                    "tunnel_id": "11111111111111111111111111111111",
-                    "tenant": "default",
-                    "pop_id": "pop-a",
-                    "connection_count": 1,
-                    "remote_peer": "10.0.0.2:9000",
-                    "draining": false,
-                    "status": "active"
-                }]))
-            }),
-        )
-        .route(
-            "/admin/connections",
-            get(|| async {
-                Json(serde_json::json!([{
-                    "id": "pop-a:11111111111111111111111111111111:c1",
-                    "tunnel_id": "11111111111111111111111111111111",
-                    "pop_id": "pop-a",
-                    "peer": "10.0.0.2:9000"
-                }]))
-            }),
-        )
-        .route(
-            "/admin/peers",
-            get(|| async { Json(serde_json::json!({ "peers": [] })) }),
-        )
-        .route(
-            "/admin/cordon",
+            "/_edge/v1/cordon",
             post(|| async { Json(serde_json::json!({ "ok": true, "cordoned": true })) }),
         );
 
@@ -1088,39 +1078,29 @@ async fn edge_crud_outbound_poll_cordon_and_persistence() {
 
 #[tokio::test]
 async fn edge_routes_error_paths_update_drain_sync_discover_and_auth() {
-    use axum::routing::{get, post};
+    use axum::routing::post;
     use axum::{Json, Router};
 
     let mock_edge_app = Router::new()
         .route(
-            "/admin/status",
-            get(|| async {
+            "/_edge/v1/sync",
+            post(|| async {
                 Json(serde_json::json!({
                     "ok": true,
-                    "pop_id": "pop-b",
-                    "version": "0.4.1",
-                    "uptime_seconds": 5,
-                    "applied_snapshot_version": 2,
-                    "cordoned": false,
-                    "draining": [],
-                    "tunnels": 0,
-                    "connections": 0,
-                    "peers": 1
-                }))
-            }),
-        )
-        .route(
-            "/admin/tunnels",
-            get(|| async { Json(serde_json::json!([])) }),
-        )
-        .route(
-            "/admin/connections",
-            get(|| async { Json(serde_json::json!([])) }),
-        )
-        .route(
-            "/admin/peers",
-            get(|| async {
-                Json(serde_json::json!({
+                    "status": {
+                        "ok": true,
+                        "pop_id": "pop-b",
+                        "version": "0.4.1",
+                        "uptime_seconds": 5,
+                        "applied_snapshot_version": 2,
+                        "cordoned": false,
+                        "draining": [],
+                        "tunnels": 0,
+                        "connections": 0,
+                        "peers": 1
+                    },
+                    "tunnels": [],
+                    "connections": [],
                     "peers": [{
                         "id": "pop-c",
                         "pop_id": "pop-c",
@@ -1131,11 +1111,7 @@ async fn edge_routes_error_paths_update_drain_sync_discover_and_auth() {
             }),
         )
         .route(
-            "/admin/snapshot",
-            post(|| async { Json(serde_json::json!({ "ok": true, "applied_version": 2 })) }),
-        )
-        .route(
-            "/admin/drain",
+            "/_edge/v1/drain",
             post(|| async {
                 Json(serde_json::json!({ "ok": true, "cordoned": true, "draining": ["t1"] }))
             }),

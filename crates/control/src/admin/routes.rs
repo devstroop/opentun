@@ -1449,7 +1449,7 @@ pub(super) async fn cordon_edge_handler(
         return StatusCode::NOT_FOUND.into_response();
     };
     let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-    match super::edges::send_edge_action(&entry, "/admin/cordon", payload).await {
+    match super::edges::send_edge_action(&entry, "/_edge/v1/cordon", payload).await {
         Ok(res) => {
             let mut runtime = entry.runtime.clone();
             if let Some(cordoned) = res.get("cordoned").and_then(|v| v.as_bool()) {
@@ -1495,7 +1495,7 @@ pub(super) async fn drain_edge_handler(
         return StatusCode::NOT_FOUND.into_response();
     };
     let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-    match super::edges::send_edge_action(&entry, "/admin/drain", payload).await {
+    match super::edges::send_edge_action(&entry, "/_edge/v1/drain", payload).await {
         Ok(res) => {
             let mut runtime = entry.runtime.clone();
             if let Some(cordoned) = res.get("cordoned").and_then(|v| v.as_bool()) {

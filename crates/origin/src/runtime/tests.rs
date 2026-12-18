@@ -281,6 +281,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "sec",
             [1u8; 16],
@@ -296,6 +297,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "wrong",
             [1u8; 16],
@@ -333,9 +335,9 @@ mod edge_server_name_tests {
         ])
         .unwrap();
         let s1 = prepare_client_access_config(&ok_url).await.unwrap();
-        assert_eq!(s1.addr.port(), 7844);
-        assert!(s1.addr.ip().is_loopback());
-        assert_eq!(s1.server_name, "localhost");
+        assert_eq!(s1.targets[0].addr.port(), 7844);
+        assert!(s1.targets[0].addr.ip().is_loopback());
+        assert_eq!(s1.targets[0].server_name, "localhost");
         assert!(s1.service_token.is_empty());
         assert_eq!(s1.target, "127.0.0.1:5500");
 
@@ -343,6 +345,8 @@ mod edge_server_name_tests {
             "opentun-origin",
             "--edge",
             "quic://localhost:4433",
+            "--edge",
+            "127.0.0.1:4434",
             "--service-token",
             "tok",
             "--target",
@@ -350,8 +354,9 @@ mod edge_server_name_tests {
         ])
         .unwrap();
         let s2 = prepare_client_access_config(&ok_token).await.unwrap();
-        assert_eq!(s2.addr.port(), 4433);
-        assert_eq!(s2.server_name, "localhost");
+        assert_eq!(s2.targets[0].addr.port(), 4433);
+        assert_eq!(s2.targets[0].server_name, "localhost");
+        assert!(s2.targets.iter().any(|t| t.addr.port() == 4434));
         assert_eq!(s2.service_token, "tok");
         assert_eq!(s2.target, "127.0.0.1:9000");
     }
@@ -380,9 +385,17 @@ mod edge_server_name_tests {
     async fn client_access_loop_bridges_tcp_retries_and_exits_on_fatal_and_shutdown() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let endpoint = test_quic_client_endpoint();
         let srv_ep = test_quic_server_endpoint();
         let srv_addr = srv_ep.local_addr().unwrap();
+        let resolved = crate::connection::ResolvedEdgeTarget {
+            addr: srv_addr,
+            server_name: "localhost".into(),
+            source_url: srv_addr.to_string(),
+        };
+        let client_cfg = build_quic_client_config(true, None, None, None).unwrap();
+        let endpoints =
+            ClientQuicEndpoints::new(client_cfg, std::slice::from_ref(&resolved)).unwrap();
+        let edge_urls = vec![srv_addr.to_string()];
 
         // Spawn local TCP echo server + reserve an unused closed port.
         let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -459,9 +472,11 @@ mod edge_server_name_tests {
             std::time::Duration::from_millis(20),
         );
         let res = run_client_access_loop(
-            &endpoint,
-            srv_addr,
-            "localhost",
+            &endpoints,
+            &edge_urls,
+            resolved.clone(),
+            true,
+            0,
             "dev",
             "sec",
             [2u8; 16],
@@ -479,9 +494,11 @@ mod edge_server_name_tests {
         let cancelled = opentun_core::CancellationToken::new();
         cancelled.cancel();
         let ok = run_client_access_loop(
-            &endpoint,
-            srv_addr,
-            "localhost",
+            &endpoints,
+            &edge_urls,
+            resolved,
+            true,
+            0,
             "dev",
             "sec",
             [2u8; 16],
@@ -644,6 +661,7 @@ mod edge_server_name_tests {
                 &endpoint,
                 srv_addr,
                 "localhost",
+                0,
                 "dev",
                 "sec",
                 [3u8; 16],
@@ -669,6 +687,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "sec",
             [3u8; 16],
@@ -881,6 +900,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "",
             setup.tunnel_id.unwrap(),
@@ -929,5 +949,80 @@ tunnel_secret = "toml-secret"
         let ing = setup.ingress.unwrap();
         assert_eq!(ing.load().rules[0].hostname, "toml.example.com");
         assert_eq!(ing.load().rules[0].service_url, "http://127.0.0.1:5555");
+    }
+
+    #[tokio::test]
+    async fn build_origin_config_from_args_handles_multi_edge_overrides_and_fallbacks() {
+        use clap::Parser;
+        let cfg_path = std::env::temp_dir().join(format!(
+            "opentun-origin-edges-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        // 1. Config with no edge_url/edge_urls defaults to 127.0.0.1:7844.
+        std::fs::write(&cfg_path, "ha_connections = 2\n").unwrap();
+        let args_default =
+            Args::try_parse_from(["opentun-origin", "--config", cfg_path.to_str().unwrap()])
+                .unwrap();
+        let (cfg_def, watch_def) = build_origin_config_from_args(&args_default);
+        assert!(watch_def.is_some());
+        assert_eq!(cfg_def.effective_edge_urls(), vec!["127.0.0.1:7844"]);
+
+        // 2. Explicit --edge flags override config file edge_urls.
+        let args_override = Args::try_parse_from([
+            "opentun-origin",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--edge",
+            "127.0.0.1:9001",
+            "--edge",
+            "127.0.0.1:9002",
+        ])
+        .unwrap();
+        let (cfg_ovr, _) = build_origin_config_from_args(&args_override);
+        assert_eq!(
+            cfg_ovr.effective_edge_urls(),
+            vec!["127.0.0.1:9001", "127.0.0.1:9002"]
+        );
+
+        // 3. Invalid TOML falls back to CLI edges with hot-reload disabled.
+        std::fs::write(&cfg_path, "not valid = [toml").unwrap();
+        let (cfg_bad, watch_bad) = build_origin_config_from_args(&args_override);
+        assert!(watch_bad.is_none());
+        assert_eq!(
+            cfg_bad.effective_edge_urls(),
+            vec!["127.0.0.1:9001", "127.0.0.1:9002"]
+        );
+        let _ = std::fs::remove_file(&cfg_path);
+
+        // 4. ClientQuicEndpoints & empty-target guard in run_client_access_ha.
+        let client_cfg = build_quic_client_config(true, None, None, None).unwrap();
+        let eps = ClientQuicEndpoints::new(client_cfg.clone(), &[]).unwrap();
+        assert!(eps.endpoint_for("127.0.0.1:7844".parse().unwrap()).is_ok());
+        assert!(eps.endpoint_for("[::1]:7844".parse().unwrap()).is_ok());
+
+        let empty_setup = ClientAccessSetup {
+            edge_urls: vec![],
+            targets: vec![],
+            dev_mode: true,
+            ha_connections: 1,
+            account: "dev".into(),
+            service_token: String::new(),
+            target: "127.0.0.1:8080".into(),
+            tunnel_id: None,
+            ingress: None,
+            client_config: client_cfg,
+        };
+        let tok = opentun_core::CancellationToken::new();
+        let err = run_client_access_ha(
+            &empty_setup,
+            [0u8; 16],
+            None,
+            &tok,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no resolved edge targets"));
     }
 }

@@ -247,18 +247,34 @@ impl MeshClientPool {
             .clone();
         let _guard = lock.lock().await;
 
-        if let Some(existing) = self.conns.get(addr).map(|e| e.value().clone()) {
+        if let Some((gen, existing)) = self.conns.get(addr).map(|e| e.value().clone()) {
             if let Ok(Ok((stream, ()))) =
                 tokio::time::timeout(STREAM_TIMEOUT, existing.open_bi()).await
             {
-                return Ok(stream);
+                return Ok((gen, stream));
             }
             self.conns.remove(addr);
         }
 
         let (fresh, stream) = self.connect_fresh_stream(addr).await?;
-        self.conns.insert(addr.to_string(), fresh);
-        Ok(stream)
+        let gen = self
+            .next_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.conns.insert(addr.to_string(), (gen, fresh));
+        Ok((gen, stream))
+    }
+
+    /// Open a bidirectional Yamux stream to `addr`, reusing a pooled session when available.
+    pub async fn open_stream(
+        &self,
+        addr: &str,
+    ) -> anyhow::Result<Box<dyn AsyncReadWrite + Send + Unpin>> {
+        self.open_stream_with_gen(addr).await.map(|(_, s)| s)
+    }
+
+    /// Evict the pooled connection for `addr` only if its generation matches `expected_gen`.
+    pub fn evict_generation(&self, addr: &str, expected_gen: u64) {
+        self.conns.remove_if(addr, |_, (g, _)| *g == expected_gen);
     }
 
     pub fn evict(&self, addr: &str) {
@@ -336,17 +352,11 @@ impl MeshRuntime {
     }
 
     pub fn set_listen_addr(&self, addr: SocketAddr) {
-        *self
-            .listen_addr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(addr);
+        *self.listen_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
     }
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {
-        *self
-            .listen_addr
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        *self.listen_addr.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Spawn the authenticated mesh server accept loop.
@@ -660,14 +670,16 @@ impl MeshRuntime {
                 is_upgrade,
             };
 
-            let stream_res = self.pool.open_stream(&peer.addr).await;
-            let mut stream = match stream_res {
+            let stream_res = self.pool.open_stream_with_gen(&peer.addr).await;
+            let (gen, mut stream) = match stream_res {
                 Ok(s) => s,
                 Err(e) => {
                     opentun_core::metrics::errors_inc("mesh_forward");
                     tracing::warn!(peer = %peer.addr, %e, "mesh HTTP forward connect failed; failing over");
                     self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream(e.to_string());
                     continue;
                 }
@@ -687,6 +699,7 @@ impl MeshRuntime {
                     body: resp_body,
                     is_upgrade: upgraded,
                 })) => {
+                    state.mesh.record_peer_success(&peer.addr);
                     if upgraded && status == 101 {
                         return Ok(MeshHttpForwardOutcome::Upgraded {
                             headers: resp_headers,
@@ -718,22 +731,28 @@ impl MeshRuntime {
                 Ok(Ok(other)) => {
                     opentun_core::metrics::errors_inc("mesh_protocol");
                     tracing::warn!(peer = %peer.addr, ?other, "unexpected mesh HTTP forward response; failing over");
-                    self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    self.pool.evict_generation(&peer.addr, gen);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream("unexpected peer response".to_string());
                 }
                 Ok(Err(e)) => {
                     opentun_core::metrics::errors_inc("mesh_protocol");
                     tracing::warn!(peer = %peer.addr, %e, "mesh HTTP forward protocol/stream error; failing over");
-                    self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    self.pool.evict_generation(&peer.addr, gen);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream(format!("peer stream error: {e}"));
                 }
                 Err(_) => {
                     opentun_core::metrics::errors_inc("mesh_forward");
                     tracing::warn!(peer = %peer.addr, "mesh HTTP forward timed out; failing over");
-                    self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    self.pool.evict_generation(&peer.addr, gen);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream("peer forward timed out".to_string());
                 }
             }
@@ -791,13 +810,15 @@ impl MeshRuntime {
                 raw_stream,
             };
 
-            let mut stream = match self.pool.open_stream(&peer.addr).await {
+            let (gen, mut stream) = match self.pool.open_stream_with_gen(&peer.addr).await {
                 Ok(s) => s,
                 Err(e) => {
                     opentun_core::metrics::errors_inc("mesh_forward");
                     tracing::warn!(peer = %peer.addr, %e, "mesh TCP forward connect failed; failing over");
                     self.pool.evict(&peer.addr);
-                    state.mesh.record_peer_failure(&peer.addr);
+                    state
+                        .mesh
+                        .record_peer_transient_failure(&peer.addr, DEFAULT_FAILURE_THRESHOLD);
                     last_err = MeshForwardError::Upstream(e.to_string());
                     continue;
                 }
@@ -813,6 +834,7 @@ impl MeshRuntime {
 
             match ack_res {
                 Ok(Ok(MeshResponse::TcpAck { ok: true, .. })) => {
+                    state.mesh.record_peer_success(&peer.addr);
                     return Ok(stream);
                 }
                 Ok(Ok(MeshResponse::Error { code: 508, message })) => {

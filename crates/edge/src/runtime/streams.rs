@@ -454,6 +454,43 @@ pub(super) async fn handle_stream(
                 .map(|v| v.clone())
                 .unwrap_or_default();
             if candidates.is_empty() && fallback_transports.is_empty() {
+                if let Some(mesh_rt) = state.mesh_runtime() {
+                    let guard = opentun_core::mesh::MeshForwardGuard::new(state.mesh_max_hops());
+                    let tid = crate::mesh::parse_tunnel_id_hex(&co.target);
+                    match mesh_rt
+                        .forward_tcp(
+                            &state,
+                            tid,
+                            Some(co.target.clone()),
+                            String::new(),
+                            0,
+                            true,
+                            &guard,
+                        )
+                        .await
+                    {
+                        Ok(mut peer_stream) => {
+                            tracing::info!(target = %co.target, "forwarding L4 stream across mesh");
+                            send_ack(&mut send, true, None).await?;
+                            let mut client_qs = QuinnBiStream { send, recv };
+                            let _stream_guard = opentun_core::metrics::streams_active_guard();
+                            let r = tokio::io::copy_bidirectional(&mut client_qs, &mut peer_stream)
+                                .await;
+                            opentun_core::metrics::stream_duration_seconds(
+                                _stream_start.elapsed().as_secs_f64(),
+                            );
+                            if r.is_err() {
+                                opentun_core::metrics::errors_inc("proxy");
+                            }
+                            return Ok(());
+                        }
+                        Err(crate::mesh::MeshForwardError::LoopDetected(_)) => {
+                            send_ack(&mut send, false, Some("forwarding loop detected")).await?;
+                            return Ok(());
+                        }
+                        Err(_) => {}
+                    }
+                }
                 send_ack(&mut send, false, Some("no origin tunnel")).await?;
                 return Ok(());
             }

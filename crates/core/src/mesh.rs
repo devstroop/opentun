@@ -1642,4 +1642,31 @@ mod tests {
         assert!(mesh.record_peer_transient_failure("10.0.0.2:7845", DEFAULT_FAILURE_THRESHOLD));
         assert!(!mesh.healthy_peers().iter().any(|p| p.pop_id == "pop-b"));
     }
+
+    #[test]
+    fn peer_effective_metrics_region_and_delete_peer() {
+        let mut p = Peer::new("p1", "10.0.0.1:7844");
+        p.connections = 3;
+        p.in_flight = 5;
+        p.active_connections = 2;
+        assert_eq!(p.effective_load(), 5);
+        p.load = 9;
+        assert_eq!(p.effective_load(), 9);
+
+        p.rtt_ms = 42;
+        assert_eq!(p.effective_latency(), 42);
+        p.latency_ms = 18;
+        assert_eq!(p.effective_latency(), 18);
+
+        let mesh = Mesh::new();
+        mesh.set_region("ap-south");
+        assert_eq!(mesh.region().as_deref(), Some("ap-south"));
+        mesh.add_peer(p);
+        mesh.register_placement("tun-1", "p1");
+        assert_eq!(mesh.pops_for_tunnel("tun-1"), vec!["p1".to_string()]);
+        mesh.unregister_placement("tun-1", "p1");
+        assert!(mesh.pops_for_tunnel("tun-1").is_empty());
+        assert!(mesh.delete_peer("p1"));
+        assert!(!mesh.delete_peer("p1"));
+    }
 }

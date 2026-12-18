@@ -1566,6 +1566,34 @@ async fn canonical_api_v1_spa_routes_and_deprecated_admin_aliases() {
             "/admin/audit?limit=5&token%20=secret-tok",
             "/api/v1/audit?limit=5",
         ),
+        (
+            "/admin/audit?limit=5&access_token=secret-tok",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&admin_token=secret-tok",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&api_key=secret-key",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&apikey=secret-key",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&api-key=secret-key",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&x-api-key=secret-key",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&api_keysomething=keep",
+            "/api/v1/audit?limit=5&api_keysomething=keep",
+        ),
     ] {
         let resp = client
             .get(format!("http://{addr}{legacy}"))

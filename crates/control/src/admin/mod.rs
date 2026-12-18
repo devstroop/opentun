@@ -241,15 +241,12 @@ fn is_sensitive_query_key(raw: &str) -> bool {
         .filter(|c| !c.is_whitespace() && !c.is_control())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    if matches!(
-        normalized.as_str(),
-        "token" | "access_token" | "admin_token" | "api_key" | "apikey"
-    ) {
-        return true;
-    }
-    normalized
-        .split(['_', '-'])
-        .any(|seg| SENSITIVE_QUERY_KEY_SEGMENTS.contains(&seg))
+    let canonical = normalized.replace('-', "_");
+    let segments: Vec<&str> = canonical.split('_').collect();
+    segments
+        .iter()
+        .any(|seg| SENSITIVE_QUERY_KEY_SEGMENTS.contains(seg))
+        || segments.windows(2).any(|w| w == ["api", "key"])
 }
 
 async fn deprecated_admin_alias_middleware(req: Request, next: Next) -> Response {

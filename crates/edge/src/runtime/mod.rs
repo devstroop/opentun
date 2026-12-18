@@ -696,9 +696,13 @@ pub async fn run_with_shutdown(
     if let Some(endpoint) = control_sync_endpoint {
         let mut signing_key = args
             .control_sync_signing_key
-            .clone()
-            .or_else(|| std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY").ok())
-            .map(|s| s.into_bytes())
+            .as_deref()
+            .map(resolve_signing_key)
+            .or_else(|| {
+                std::env::var("OPENTUN_CONTROL_SYNC_SIGNING_KEY")
+                    .ok()
+                    .map(|v| resolve_signing_key(&v))
+            })
             .unwrap_or_default();
         // Also accept hex-encoded keys.
         if signing_key.is_empty() {

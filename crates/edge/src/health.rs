@@ -1,9 +1,14 @@
-//! Minimal local HTTP surface for thin edges: /healthz, /readyz, /metrics, /admin/hostname-mappings.
+//! Edge local HTTP surface:
+//! - Root probes / observability: `/healthz`, `/readyz`, `/metrics`, `/status`
+//! - Control-Plane Agent API (`/_edge/v1/*`): `/_edge/v1/sync`, `/_edge/v1/cordon`,
+//!   `/_edge/v1/drain`, `/_edge/v1/hostname-mappings`
+//! - Deprecated `/admin/*` aliases retained for mixed-version rollout compatibility.
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -20,9 +25,16 @@ pub struct EdgeAdminOptions {
     pub allow_unauth_loopback: bool,
     pub pop_id: Option<String>,
     pub signing_key: Vec<u8>,
-    /// When true, `/admin/snapshot` fails closed even on loopback if `signing_key` is empty
-    /// (e.g., when a signing-key file was configured but failed to load).
+    /// When true, snapshot endpoints (`/_edge/v1/sync`, `/admin/snapshot`) fail closed even on
+    /// loopback if `signing_key` is empty (e.g., when a signing-key file was configured but failed
+    /// to load).
     pub require_signed_snapshots: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct EdgeSyncRequest {
+    #[serde(default)]
+    snapshot: Option<opentun_proto::EdgeSnapshot>,
 }
 
 pub fn router(state: Option<Arc<EdgeState>>) -> Router {
@@ -71,6 +83,31 @@ pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions
         }
     };
 
+    let make_cordon_handler = || {
+        let st = state.clone();
+        let tok = tok.clone();
+        move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
+            let st = st.clone();
+            let tok = tok.clone();
+            async move { handle_cordon(st, tok, allow_loopback, headers, body) }
+        }
+    };
+
+    let make_drain_handler = || {
+        let st = state.clone();
+        let tok = tok.clone();
+        move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
+            let st = st.clone();
+            let tok = tok.clone();
+            async move { handle_drain(st, tok, allow_loopback, headers, body) }
+        }
+    };
+
+    let st_sync = state.clone();
+    let tok_sync = tok.clone();
+    let pop_sync = pop_id.clone();
+    let key_sync = signing_key.clone();
+
     let st_admin_status = state.clone();
     let tok_status = tok.clone();
     let pop_status = pop_id.clone();
@@ -91,13 +128,8 @@ pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions
     let pop_snap = pop_id.clone();
     let key_snap = signing_key.clone();
 
-    let st_cordon = state.clone();
-    let tok_cordon = tok.clone();
-
-    let st_drain = state.clone();
-    let tok_drain = tok.clone();
-
     Router::new()
+        // Probes / observability (root)
         .route("/healthz", get(|| async { "ok" }))
         .route(
             "/readyz",
@@ -134,6 +166,42 @@ pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions
                 }
             }),
         )
+        // Control-Plane Agent API (/_edge/v1/*)
+        .route(
+            "/_edge/v1/sync",
+            post(
+                move |headers: HeaderMap, body: Option<Json<EdgeSyncRequest>>| {
+                    let st = st_sync.clone();
+                    let tok = tok_sync.clone();
+                    let pop = pop_sync.clone();
+                    let key = key_sync.clone();
+                    async move {
+                        if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let req = body.map(|b| b.0).unwrap_or_default();
+                        handle_edge_sync(
+                            st.as_deref(),
+                            &pop,
+                            &key,
+                            allow_loopback,
+                            require_signed,
+                            req.snapshot,
+                        )
+                    }
+                },
+            ),
+        )
+        .route("/_edge/v1/cordon", post(make_cordon_handler()))
+        .route("/_edge/v1/drain", post(make_drain_handler()))
+        .route(
+            "/_edge/v1/hostname-mappings",
+            axum::routing::post(make_map_handler())
+                .put(make_map_handler())
+                .patch(make_map_handler())
+                .delete(make_map_handler()),
+        )
+        // Deprecated /admin/* aliases for mixed-version rollout compatibility
         .route(
             "/admin/status",
             get(move |headers: HeaderMap| {
@@ -185,29 +253,7 @@ pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions
                     if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
-                    let peers: Vec<serde_json::Value> = st
-                        .as_deref()
-                        .map(|es| {
-                            es.peers_vec()
-                                .into_iter()
-                                .map(|p| {
-                                    let healthy = p.effective_health();
-                                    let latency = p.effective_latency();
-                                    let pop = if p.pop_id.is_empty() { p.pop } else { p.pop_id };
-                                    let addr = if p.url.is_empty() { p.addr } else { p.url };
-                                    json!({
-                                        "id": p.id,
-                                        "pop_id": pop,
-                                        "region": p.region,
-                                        "addr": addr,
-                                        "healthy": healthy,
-                                        "latency_ms": latency,
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Json(json!({ "peers": peers })).into_response()
+                    Json(json!({ "peers": build_edge_peers(st.as_deref()) })).into_response()
                 }
             }),
         )
@@ -235,77 +281,8 @@ pub fn router_with_options(state: Option<Arc<EdgeState>>, opts: EdgeAdminOptions
                 },
             ),
         )
-        .route(
-            "/admin/cordon",
-            post(
-                move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
-                    let st = st_cordon.clone();
-                    let tok = tok_cordon.clone();
-                    async move {
-                        if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
-                            return StatusCode::UNAUTHORIZED.into_response();
-                        }
-                        let Some(es) = st else {
-                            return Json(json!({ "ok": true, "cordoned": false })).into_response();
-                        };
-                        let desired = body
-                            .as_ref()
-                            .and_then(|b| b.0.get("cordoned").and_then(|v| v.as_bool()))
-                            .unwrap_or_else(|| !es.is_cordoned());
-                        es.set_cordoned(desired);
-                        Json(json!({ "ok": true, "cordoned": es.is_cordoned() })).into_response()
-                    }
-                },
-            ),
-        )
-        .route(
-            "/admin/drain",
-            post(
-                move |headers: HeaderMap, body: Option<Json<serde_json::Value>>| {
-                    let st = st_drain.clone();
-                    let tok = tok_drain.clone();
-                    async move {
-                        if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
-                            return StatusCode::UNAUTHORIZED.into_response();
-                        }
-                        let Some(es) = st else {
-                            return Json(json!({ "ok": true, "draining": [] })).into_response();
-                        };
-                        let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-                        if let Some(tid) = payload.get("tunnel_id").and_then(|v| v.as_str()) {
-                            let drain = payload
-                                .get("draining")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true);
-                            if drain {
-                                es.drain_tunnel(tid);
-                            } else {
-                                es.undrain_tunnel(tid);
-                            }
-                        } else {
-                            let drain = payload
-                                .get("draining")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(true);
-                            es.set_cordoned(drain);
-                            for t in es.admin_registry.snapshot() {
-                                if drain {
-                                    es.drain_tunnel(t.tunnel_id.as_str());
-                                } else {
-                                    es.undrain_tunnel(t.tunnel_id.as_str());
-                                }
-                            }
-                        }
-                        Json(json!({
-                            "ok": true,
-                            "cordoned": es.is_cordoned(),
-                            "draining": es.draining_tunnels(),
-                        }))
-                        .into_response()
-                    }
-                },
-            ),
-        )
+        .route("/admin/cordon", post(make_cordon_handler()))
+        .route("/admin/drain", post(make_drain_handler()))
         .route(
             "/admin/hostname-mappings",
             axum::routing::post(make_map_handler())
@@ -507,16 +484,38 @@ fn build_edge_connections(es: Option<&EdgeState>, pop_id: &str) -> Vec<serde_jso
     out
 }
 
-fn handle_snapshot_push(
+fn build_edge_peers(es: Option<&EdgeState>) -> Vec<serde_json::Value> {
+    es.map(|es| {
+        es.peers_vec()
+            .into_iter()
+            .map(|p| {
+                let healthy = p.effective_health();
+                let latency = p.effective_latency();
+                let pop = if p.pop_id.is_empty() { p.pop } else { p.pop_id };
+                let addr = if p.url.is_empty() { p.addr } else { p.url };
+                json!({
+                    "id": p.id,
+                    "pop_id": pop,
+                    "region": p.region,
+                    "addr": addr,
+                    "healthy": healthy,
+                    "latency_ms": latency,
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn apply_snapshot_with_policy(
     es: Option<&EdgeState>,
-    pop_id: &str,
     signing_key: &[u8],
     allow_loopback: bool,
     require_signed: bool,
     snap: opentun_proto::EdgeSnapshot,
-) -> axum::response::Response {
+) -> Result<u64, (StatusCode, String)> {
     let Some(es) = es else {
-        return Json(json!({ "ok": true, "pop_id": pop_id, "applied_version": 0 })).into_response();
+        return Ok(0);
     };
     let version = if snap.version != 0 {
         snap.version
@@ -525,33 +524,135 @@ fn handle_snapshot_push(
     };
     if signing_key.is_empty() {
         if require_signed || !allow_loopback {
-            return (
+            return Err((
                 StatusCode::FORBIDDEN,
-                Json(json!({ "ok": false, "error": "snapshot signing key required; failing closed" })),
-            )
-                .into_response();
+                "snapshot signing key required; failing closed".to_string(),
+            ));
         }
         tracing::warn!("accepting unsigned snapshot on loopback admin listener");
         if let Err(e) = es.snapshot_guard.accept(version) {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "ok": false, "error": e.to_string() })),
-            )
-                .into_response();
+            return Err((StatusCode::CONFLICT, e.to_string()));
         }
         es.sync_provisioned_from_snapshot(&snap);
         es.snapshot.store(Arc::new(snap));
     } else if let Err(e) = es.apply_control_snapshot(snap, signing_key) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response();
+        let code = match e {
+            opentun_core::ControlSyncError::Stale { .. }
+            | opentun_core::ControlSyncError::Replayed(_) => StatusCode::CONFLICT,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        return Err((code, e.to_string()));
+    }
+    Ok(es.snapshot_guard.last())
+}
+
+fn handle_edge_sync(
+    es: Option<&EdgeState>,
+    pop_id: &str,
+    signing_key: &[u8],
+    allow_loopback: bool,
+    require_signed: bool,
+    snapshot: Option<opentun_proto::EdgeSnapshot>,
+) -> axum::response::Response {
+    if let Some(snap) = snapshot {
+        if let Err((code, error)) =
+            apply_snapshot_with_policy(es, signing_key, allow_loopback, require_signed, snap)
+        {
+            return (code, Json(json!({ "ok": false, "error": error }))).into_response();
+        }
     }
     Json(json!({
         "ok": true,
-        "pop_id": pop_id,
-        "applied_version": es.snapshot_guard.last(),
+        "status": build_edge_status(es, pop_id),
+        "tunnels": build_edge_tunnels(es, pop_id),
+        "connections": build_edge_connections(es, pop_id),
+        "peers": build_edge_peers(es),
+    }))
+    .into_response()
+}
+
+fn handle_snapshot_push(
+    es: Option<&EdgeState>,
+    pop_id: &str,
+    signing_key: &[u8],
+    allow_loopback: bool,
+    require_signed: bool,
+    snap: opentun_proto::EdgeSnapshot,
+) -> axum::response::Response {
+    match apply_snapshot_with_policy(es, signing_key, allow_loopback, require_signed, snap) {
+        Ok(applied_version) => Json(json!({
+            "ok": true,
+            "pop_id": pop_id,
+            "applied_version": applied_version,
+        }))
+        .into_response(),
+        Err((code, error)) => (code, Json(json!({ "ok": false, "error": error }))).into_response(),
+    }
+}
+
+fn handle_cordon(
+    st: Option<Arc<EdgeState>>,
+    tok: Option<String>,
+    allow_loopback: bool,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(es) = st else {
+        return Json(json!({ "ok": true, "cordoned": false })).into_response();
+    };
+    let desired = body
+        .as_ref()
+        .and_then(|b| b.0.get("cordoned").and_then(|v| v.as_bool()))
+        .unwrap_or_else(|| !es.is_cordoned());
+    es.set_cordoned(desired);
+    Json(json!({ "ok": true, "cordoned": es.is_cordoned() })).into_response()
+}
+
+fn handle_drain(
+    st: Option<Arc<EdgeState>>,
+    tok: Option<String>,
+    allow_loopback: bool,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    if !is_authorized(tok.as_deref(), allow_loopback, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(es) = st else {
+        return Json(json!({ "ok": true, "draining": [] })).into_response();
+    };
+    let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    if let Some(tid) = payload.get("tunnel_id").and_then(|v| v.as_str()) {
+        let drain = payload
+            .get("draining")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if drain {
+            es.drain_tunnel(tid);
+        } else {
+            es.undrain_tunnel(tid);
+        }
+    } else {
+        let drain = payload
+            .get("draining")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        es.set_cordoned(drain);
+        for t in es.admin_registry.snapshot() {
+            if drain {
+                es.drain_tunnel(t.tunnel_id.as_str());
+            } else {
+                es.undrain_tunnel(t.tunnel_id.as_str());
+            }
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "cordoned": es.is_cordoned(),
+        "draining": es.draining_tunnels(),
     }))
     .into_response()
 }

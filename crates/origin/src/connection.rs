@@ -122,6 +122,14 @@ impl OriginConnection {
     }
 
     pub async fn run_with_tracker(&self, tracker: Option<crate::supervisor::ConnTracker>) {
+        self.run_with_tracker_pinned(tracker, false).await;
+    }
+
+    pub(crate) async fn run_with_tracker_pinned(
+        &self,
+        tracker: Option<crate::supervisor::ConnTracker>,
+        pin_edge_addr: bool,
+    ) {
         let mut backoff = opentun_core::reconnect::Backoff::new(
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(30),
@@ -152,7 +160,7 @@ impl OriginConnection {
             if let Some(ref t) = tracker {
                 t.set_state(self.conn_index, crate::supervisor::ConnState::Connecting);
             }
-            match self.connect_once(tracker.as_ref()).await {
+            match self.connect_once(tracker.as_ref(), pin_edge_addr).await {
                 Ok(()) => {
                     circuit.record_success();
                     backoff.reset();
@@ -212,6 +220,7 @@ impl OriginConnection {
     async fn connect_once(
         &self,
         tracker: Option<&crate::supervisor::ConnTracker>,
+        pin_edge_addr: bool,
     ) -> Result<(), SessionOutcomeErr> {
         let cfg = self.config.load();
         let client_config = build_quic_client_config(
@@ -222,17 +231,31 @@ impl OriginConnection {
         )
         .map_err(SessionOutcomeErr::Fatal)?;
 
-        // Resolve the edge address from the shared config (edge_url), falling
-        // back to the CLI-provided address, so hot-reloaded config takes effect.
-        // Note: config changes are applied on the next reconnect attempt.
-        let edge_url = if cfg.edge_url.is_empty() {
-            self.edge_addr.clone()
+        // Re-resolve configured edge endpoints on every connect/reconnect so
+        // DNS changes and hot-reloaded config take effect without restarting.
+        let raw_urls: Vec<String> = if pin_edge_addr && !self.edge_addr.is_empty() {
+            vec![self.edge_addr.clone()]
         } else {
-            cfg.edge_url.clone()
+            let cfg_urls = cfg.effective_edge_urls();
+            if cfg_urls.is_empty() {
+                vec![self.edge_addr.clone()]
+            } else {
+                cfg_urls
+            }
         };
-        let addr = resolve_edge_addr(&edge_url)
+        let targets = resolve_edge_targets(&raw_urls, cfg.dev_mode)
             .await
-            .map_err(SessionOutcomeErr::Retry)?;
+            .map_err(|e| {
+                if cfg.dev_mode && is_dev_mode_non_loopback_error(&e) {
+                    SessionOutcomeErr::Fatal(e)
+                } else {
+                    SessionOutcomeErr::Retry(e)
+                }
+            })?;
+        let selected = &targets[self.conn_index as usize % targets.len()];
+        let addr = selected.addr;
+        let edge_url = selected.source_url.clone();
+        let server_name = effective_server_name(&self.server_name, &selected.server_name);
         let bind_addr: SocketAddr = if addr.is_ipv6() {
             "[::]:0"
                 .parse()
@@ -247,7 +270,7 @@ impl OriginConnection {
         endpoint.set_default_client_config(client_config);
 
         let connecting = endpoint
-            .connect(addr, &self.server_name)
+            .connect(addr, server_name)
             .map_err(|e| SessionOutcomeErr::Fatal(e.into()))?;
         let conn = connecting
             .await

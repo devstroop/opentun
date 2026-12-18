@@ -185,32 +185,6 @@ pub(super) async fn list_tunnels(
     let mut seen_ids = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(active_tunnels.len() + provisioned.len());
 
-    for t in active_tunnels {
-        let id_lower = t.tunnel_id.to_ascii_lowercase();
-        seen_ids.insert(id_lower.clone());
-        let prov = provisioned_by_id.get(&id_lower);
-        let draining = draining_set.contains(&id_lower);
-        let tenant = prov
-            .map(|p| p.tenant.clone())
-            .or_else(|| t.connections.first().map(|c| c.tenant.clone()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "default".to_string());
-        let remote_peer = t.connections.first().map(|c| c.remote.clone());
-        out.push(json!({
-            "id": id_lower,
-            "tunnel_id": id_lower,
-            "name": prov.map(|p| p.name.as_str()),
-            "tenant": tenant,
-            "connections": t.connections,
-            "connection_count": t.connections.len(),
-            "assigned_port": t.assigned_port,
-            "public_endpoint": t.public_endpoint,
-            "remote_peer": remote_peer,
-            "draining": draining,
-            "status": if draining { "draining" } else { "active" },
-        }));
-    }
-
     let mut edge_by_tid: std::collections::HashMap<String, (usize, Option<String>, Vec<String>)> =
         std::collections::HashMap::new();
     for et in state.edges.aggregated_tunnels() {
@@ -242,6 +216,42 @@ pub(super) async fn list_tunnels(
                 entry.2.push(p);
             }
         }
+    }
+
+    for t in active_tunnels {
+        let id_lower = t.tunnel_id.to_ascii_lowercase();
+        seen_ids.insert(id_lower.clone());
+        let (edge_conns, edge_peer, pops) =
+            edge_by_tid
+                .remove(&id_lower)
+                .unwrap_or((0, None, Vec::new()));
+        let prov = provisioned_by_id.get(&id_lower);
+        let draining = draining_set.contains(&id_lower);
+        let tenant = prov
+            .map(|p| p.tenant.clone())
+            .or_else(|| t.connections.first().map(|c| c.tenant.clone()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let remote_peer = t
+            .connections
+            .first()
+            .map(|c| c.remote.clone())
+            .filter(|r| !r.is_empty())
+            .or(edge_peer);
+        out.push(json!({
+            "id": id_lower,
+            "tunnel_id": id_lower,
+            "name": prov.map(|p| p.name.as_str()),
+            "tenant": tenant,
+            "connections": t.connections,
+            "connection_count": t.connections.len() + edge_conns,
+            "assigned_port": t.assigned_port,
+            "public_endpoint": t.public_endpoint,
+            "remote_peer": remote_peer,
+            "pops": pops,
+            "draining": draining,
+            "status": if draining { "draining" } else { "active" },
+        }));
     }
 
     for p in provisioned {

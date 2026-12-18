@@ -281,6 +281,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "sec",
             [1u8; 16],
@@ -296,6 +297,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "wrong",
             [1u8; 16],
@@ -333,9 +335,9 @@ mod edge_server_name_tests {
         ])
         .unwrap();
         let s1 = prepare_client_access_config(&ok_url).await.unwrap();
-        assert_eq!(s1.addr.port(), 7844);
-        assert!(s1.addr.ip().is_loopback());
-        assert_eq!(s1.server_name, "localhost");
+        assert_eq!(s1.targets[0].addr.port(), 7844);
+        assert!(s1.targets[0].addr.ip().is_loopback());
+        assert_eq!(s1.targets[0].server_name, "localhost");
         assert!(s1.service_token.is_empty());
         assert_eq!(s1.target, "127.0.0.1:5500");
 
@@ -343,6 +345,8 @@ mod edge_server_name_tests {
             "opentun-origin",
             "--edge",
             "quic://localhost:4433",
+            "--edge",
+            "127.0.0.1:4434",
             "--service-token",
             "tok",
             "--target",
@@ -350,8 +354,9 @@ mod edge_server_name_tests {
         ])
         .unwrap();
         let s2 = prepare_client_access_config(&ok_token).await.unwrap();
-        assert_eq!(s2.addr.port(), 4433);
-        assert_eq!(s2.server_name, "localhost");
+        assert_eq!(s2.targets[0].addr.port(), 4433);
+        assert_eq!(s2.targets[0].server_name, "localhost");
+        assert!(s2.targets.iter().any(|t| t.addr.port() == 4434));
         assert_eq!(s2.service_token, "tok");
         assert_eq!(s2.target, "127.0.0.1:9000");
     }
@@ -380,9 +385,17 @@ mod edge_server_name_tests {
     async fn client_access_loop_bridges_tcp_retries_and_exits_on_fatal_and_shutdown() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let endpoint = test_quic_client_endpoint();
         let srv_ep = test_quic_server_endpoint();
         let srv_addr = srv_ep.local_addr().unwrap();
+        let resolved = crate::connection::ResolvedEdgeTarget {
+            addr: srv_addr,
+            server_name: "localhost".into(),
+            source_url: srv_addr.to_string(),
+        };
+        let client_cfg = build_quic_client_config(true, None, None, None).unwrap();
+        let endpoints =
+            ClientQuicEndpoints::new(client_cfg, std::slice::from_ref(&resolved)).unwrap();
+        let edge_urls = vec![srv_addr.to_string()];
 
         // Spawn local TCP echo server + reserve an unused closed port.
         let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -459,9 +472,11 @@ mod edge_server_name_tests {
             std::time::Duration::from_millis(20),
         );
         let res = run_client_access_loop(
-            &endpoint,
-            srv_addr,
-            "localhost",
+            &endpoints,
+            &edge_urls,
+            resolved.clone(),
+            true,
+            0,
             "dev",
             "sec",
             [2u8; 16],
@@ -479,9 +494,11 @@ mod edge_server_name_tests {
         let cancelled = opentun_core::CancellationToken::new();
         cancelled.cancel();
         let ok = run_client_access_loop(
-            &endpoint,
-            srv_addr,
-            "localhost",
+            &endpoints,
+            &edge_urls,
+            resolved,
+            true,
+            0,
             "dev",
             "sec",
             [2u8; 16],
@@ -644,6 +661,7 @@ mod edge_server_name_tests {
                 &endpoint,
                 srv_addr,
                 "localhost",
+                0,
                 "dev",
                 "sec",
                 [3u8; 16],
@@ -669,6 +687,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "sec",
             [3u8; 16],
@@ -881,6 +900,7 @@ mod edge_server_name_tests {
             &endpoint,
             srv_addr,
             "localhost",
+            0,
             "dev",
             "",
             setup.tunnel_id.unwrap(),

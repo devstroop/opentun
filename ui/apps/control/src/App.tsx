@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -74,12 +74,15 @@ export function App() {
   const [section, setSection] = useState<NavSection>(() =>
     sectionFromPathname(window.location.pathname),
   );
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const [navSeq, setNavSeq] = useState(0);
   const navigateSection = (next: NavSection) => {
-    setSection(next);
     const targetPath = SECTION_PATHS[next];
     if (window.location.pathname !== targetPath) {
       window.history.pushState(null, "", targetPath);
     }
+    setSection(next);
+    setNavSeq((n) => n + 1);
   };
   const [dark, setDark] = useState(false);
   const [provisionOpen, setProvisionOpen] = useState(false);
@@ -171,10 +174,21 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       setSection(sectionFromPathname(window.location.pathname));
+      setNavSeq((n) => n + 1);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
+
+  useEffect(() => {
+    document.title = `${TITLES[section]} — OpenTun Control Plane`;
+  }, [section]);
+
+  useEffect(() => {
+    if (navSeq > 0) {
+      headingRef.current?.focus({ preventScroll: true });
+    }
+  }, [navSeq]);
 
   if (authRequired) {
     return (
@@ -190,22 +204,22 @@ export function App() {
     {
       label: "Operations",
       items: [
-        { id: "overview", label: "Overview" },
-        { id: "tunnels", label: "Tunnels", count: snapshot.tunnels.length },
-        { id: "edges", label: "Edges", count: snapshot.edges.length },
-        { id: "routing", label: "Hostname Routing" },
+        { id: "overview", label: "Overview", href: SECTION_PATHS.overview },
+        { id: "tunnels", label: "Tunnels", href: SECTION_PATHS.tunnels, count: snapshot.tunnels.length },
+        { id: "edges", label: "Edges", href: SECTION_PATHS.edges, count: snapshot.edges.length },
+        { id: "routing", label: "Hostname Routing", href: SECTION_PATHS.routing },
       ],
     },
     {
       label: "Governance",
       items: [
-        { id: "tenants", label: "Tenants", count: snapshot.tenants.length },
-        { id: "audit", label: "Audit Log", count: snapshot.audit.length },
+        { id: "tenants", label: "Tenants", href: SECTION_PATHS.tenants, count: snapshot.tenants.length },
+        { id: "audit", label: "Audit Log", href: SECTION_PATHS.audit, count: snapshot.audit.length },
       ],
     },
     {
       label: "System",
-      items: [{ id: "system", label: "Cordon & Health" }],
+      items: [{ id: "system", label: "Cordon & Health", href: SECTION_PATHS.system }],
     },
   ];
 
@@ -221,6 +235,7 @@ export function App() {
       activeId={section}
       onSelect={(id) => navigateSection(id as NavSection)}
       topbarTitle={TITLES[section]}
+      topbarHeadingRef={headingRef}
       topbarRight={
         <>
           <StatusPill tone={snapshot.cordon.cordoned ? "warn" : snapshot.healthy ? "ok" : "err"}>

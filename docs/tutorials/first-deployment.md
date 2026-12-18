@@ -5,7 +5,7 @@ This tutorial walks through a production-ish single point of presence with real 
 ## Prerequisites
 
 - A host with a public IP and a domain (see [system requirements](../reference/system-requirements.md)).
-- TLS certificates (or ACME via `opentun-control`; see [TLS and certificates](../how-to/tls-and-certificates.md)).
+- TLS certificates (or ACME via `opentun-edge`; see [TLS and certificates](../how-to/tls-and-certificates.md)).
 - Rust toolchain (`1.100+`) or release binaries.
 
 ## 1. Build

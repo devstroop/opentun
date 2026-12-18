@@ -38,12 +38,27 @@ pub(super) async fn health(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     opentun_core::metrics::admin_status();
+    let active_tunnels = state.registry.snapshot();
+    let provisioned = state.registry.provisioned_tunnels();
+    let mut tunnel_ids: std::collections::HashSet<String> = active_tunnels
+        .iter()
+        .map(|t| t.tunnel_id.to_ascii_lowercase())
+        .collect();
+    for p in &provisioned {
+        tunnel_ids.insert(p.tunnel_id.to_ascii_lowercase());
+    }
+    for d in state.registry.draining_tunnels() {
+        tunnel_ids.insert(d.to_ascii_lowercase());
+    }
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "uptime_seconds": ADMIN_STARTED.get().map(|i| i.elapsed().as_secs()).unwrap_or(0),
+        "uptime_seconds": ADMIN_STARTED
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs(),
         "connections": state.registry.connection_count(),
-        "tunnels": state.registry.snapshot().len(),
+        "tunnels": tunnel_ids.len(),
         "metrics_available": state.metrics_handle.is_some() || opentun_core::metrics::get_prometheus().is_some(),
     }))
     .into_response()
@@ -139,15 +154,114 @@ pub(super) async fn list_tunnels(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let mut tunnels = state.registry.snapshot();
-    for t in &mut tunnels {
+    let mut active_tunnels = state.registry.snapshot();
+    for t in &mut active_tunnels {
         if t.public_endpoint.is_none() {
             if let Some(port) = t.assigned_port {
                 t.public_endpoint = state.public_endpoint_for_port(port);
             }
         }
     }
-    Json(tunnels).into_response()
+    let provisioned = state.registry.provisioned_tunnels();
+    let provisioned_by_id: std::collections::HashMap<String, _> = provisioned
+        .iter()
+        .map(|p| (p.tunnel_id.to_ascii_lowercase(), p))
+        .collect();
+    let draining_set: std::collections::HashSet<String> = state
+        .registry
+        .draining_tunnels()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(active_tunnels.len() + provisioned.len());
+
+    for t in active_tunnels {
+        let id_lower = t.tunnel_id.to_ascii_lowercase();
+        seen_ids.insert(id_lower.clone());
+        let prov = provisioned_by_id.get(&id_lower);
+        let draining = draining_set.contains(&id_lower);
+        let tenant = prov
+            .map(|p| p.tenant.clone())
+            .or_else(|| t.connections.first().map(|c| c.tenant.clone()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let remote_peer = t.connections.first().map(|c| c.remote.clone());
+        out.push(json!({
+            "id": id_lower,
+            "tunnel_id": id_lower,
+            "name": prov.map(|p| p.name.as_str()),
+            "tenant": tenant,
+            "connections": t.connections,
+            "connection_count": t.connections.len(),
+            "assigned_port": t.assigned_port,
+            "public_endpoint": t.public_endpoint,
+            "remote_peer": remote_peer,
+            "draining": draining,
+            "status": if draining { "draining" } else { "active" },
+        }));
+    }
+
+    for p in provisioned {
+        let id_hex = p.tunnel_id.to_ascii_lowercase();
+        if !seen_ids.insert(id_hex.clone()) {
+            continue;
+        }
+        let draining = draining_set.contains(&id_hex);
+        out.push(json!({
+            "id": id_hex,
+            "tunnel_id": id_hex,
+            "name": p.name,
+            "tenant": if p.tenant.is_empty() { "default" } else { &p.tenant },
+            "connections": [],
+            "connection_count": 0,
+            "assigned_port": serde_json::Value::Null,
+            "public_endpoint": serde_json::Value::Null,
+            "remote_peer": serde_json::Value::Null,
+            "draining": draining,
+            "status": if draining { "draining" } else { "provisioned" },
+            "created_at_epoch_secs": p.created_at_epoch_secs,
+        }));
+    }
+
+    let mut remaining_draining: Vec<String> = draining_set
+        .into_iter()
+        .filter(|id| seen_ids.insert(id.clone()))
+        .collect();
+    remaining_draining.sort();
+    let edge_tenants: std::collections::HashMap<String, String> = state
+        .edge_state
+        .as_ref()
+        .map(|es| {
+            es.connection_tenants
+                .iter()
+                .map(|e| (hex_encode(e.key()), e.value().clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for id_hex in remaining_draining {
+        let tenant = edge_tenants
+            .get(&id_hex)
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or("default");
+        out.push(json!({
+            "id": id_hex,
+            "tunnel_id": id_hex,
+            "name": serde_json::Value::Null,
+            "tenant": tenant,
+            "connections": [],
+            "connection_count": 0,
+            "assigned_port": serde_json::Value::Null,
+            "public_endpoint": serde_json::Value::Null,
+            "remote_peer": serde_json::Value::Null,
+            "draining": true,
+            "status": "draining",
+        }));
+    }
+
+    Json(out).into_response()
 }
 
 pub(super) async fn list_connections(
@@ -185,7 +299,99 @@ pub(super) async fn list_tenants_admin(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(state.registry.list_tenants()).into_response()
+    let mut tenants = state.registry.list_tenants();
+    let mut seen: std::collections::HashSet<String> = tenants
+        .iter()
+        .map(|t| t.tenant.to_ascii_lowercase())
+        .collect();
+    let mut tenant_tunnels: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for t in state.registry.snapshot() {
+        let tid = t.tunnel_id.to_ascii_lowercase();
+        let name = t
+            .connections
+            .first()
+            .map(|c| c.tenant.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_ascii_lowercase();
+        tenant_tunnels.entry(name).or_default().insert(tid);
+    }
+    for p in state.registry.provisioned_tunnels() {
+        let name = if p.tenant.is_empty() {
+            "default".to_string()
+        } else {
+            p.tenant
+        };
+        tenant_tunnels
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .insert(p.tunnel_id.to_ascii_lowercase());
+    }
+    if let Some(es) = &state.edge_state {
+        let mut by_tunnel: std::collections::HashMap<[u8; 16], String> =
+            std::collections::HashMap::new();
+        for entry in es.connection_tenants.iter() {
+            by_tunnel.insert(*entry.key(), entry.value().clone());
+        }
+        for entry in es.hostname_to_tunnel.iter() {
+            if let Some(tenant) = by_tunnel.get(entry.value()) {
+                let name = if tenant.is_empty() {
+                    "default".to_string()
+                } else {
+                    tenant.clone()
+                };
+                tenant_tunnels
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .insert(hex_encode(entry.value()));
+            }
+        }
+    }
+    let provisioned_counts: std::collections::HashMap<String, usize> = tenant_tunnels
+        .into_iter()
+        .map(|(k, v)| (k, v.len()))
+        .collect();
+    for t in &mut tenants {
+        if let Some(&prov_count) = provisioned_counts.get(&t.tenant.to_ascii_lowercase()) {
+            if prov_count > t.tunnel_count {
+                t.tunnel_count = prov_count;
+                t.tunnels = prov_count;
+                t.usage.tunnel_count = prov_count;
+                t.usage.tunnels = prov_count;
+            }
+        }
+    }
+    let mut extra: Vec<_> = provisioned_counts
+        .into_iter()
+        .filter(|(name, _)| seen.insert(name.to_ascii_lowercase()))
+        .collect();
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, tunnel_count) in extra {
+        let usage = super::TenantUsage {
+            tenant_id: name.clone(),
+            tenant: name.clone(),
+            id: name.clone(),
+            name: name.clone(),
+            connections: 0,
+            connection_count: 0,
+            tunnels: tunnel_count,
+            tunnel_count,
+            requests: 0,
+        };
+        tenants.push(super::TenantInfo {
+            tenant_id: name.clone(),
+            tenant: name.clone(),
+            id: name.clone(),
+            name,
+            connection_count: 0,
+            connections: 0,
+            tunnel_count,
+            tunnels: tunnel_count,
+            usage,
+        });
+    }
+    Json(tenants).into_response()
 }
 
 pub(super) async fn list_usage_admin(
@@ -616,15 +822,21 @@ pub(super) async fn update_hostname_mappings(
     if !state.rate_limiter.check(&rate_key) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    if !admin_authorized(&state, &headers, &q, client_addr) {
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let Some(es) = &state.edge_state else {
         return Json(serde_json::json!({"ok": true, "applied": 0})).into_response();
     };
     let body = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
     let updates = parse_hostname_mapping_updates(&body);
     let applied = apply_hostname_mapping_updates(es, &updates);
+    state.audit_log.record(
+        &actor,
+        "hostname_mappings.update",
+        "hostname-mappings",
+        Some(format!("applied={applied}")),
+    );
 
     Json(serde_json::json!({"ok": true, "applied": applied})).into_response()
 }

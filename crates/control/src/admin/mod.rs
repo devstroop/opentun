@@ -128,6 +128,7 @@ pub(super) async fn local_configuration_handler(
 }
 
 pub fn build_admin_router(state: Arc<AdminState>) -> Router {
+    let _ = ADMIN_STARTED.get_or_init(std::time::Instant::now);
     Router::new()
         .route("/", get(ui_handler))
         .route("/ui", get(ui_handler))

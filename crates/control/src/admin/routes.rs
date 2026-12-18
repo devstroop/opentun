@@ -47,6 +47,9 @@ pub(super) async fn health(
     for p in &provisioned {
         tunnel_ids.insert(p.tunnel_id.to_ascii_lowercase());
     }
+    for d in state.registry.draining_tunnels() {
+        tunnel_ids.insert(d.to_ascii_lowercase());
+    }
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -202,7 +205,7 @@ pub(super) async fn list_tunnels(
 
     for p in provisioned {
         let id_hex = p.tunnel_id.to_ascii_lowercase();
-        if seen_ids.contains(&id_hex) {
+        if !seen_ids.insert(id_hex.clone()) {
             continue;
         }
         let draining = draining_set.contains(&id_hex);
@@ -219,6 +222,42 @@ pub(super) async fn list_tunnels(
             "draining": draining,
             "status": if draining { "draining" } else { "provisioned" },
             "created_at_epoch_secs": p.created_at_epoch_secs,
+        }));
+    }
+
+    let mut remaining_draining: Vec<String> = draining_set
+        .into_iter()
+        .filter(|id| seen_ids.insert(id.clone()))
+        .collect();
+    remaining_draining.sort();
+    let edge_tenants: std::collections::HashMap<String, String> = state
+        .edge_state
+        .as_ref()
+        .map(|es| {
+            es.connection_tenants
+                .iter()
+                .map(|e| (hex_encode(e.key()), e.value().clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for id_hex in remaining_draining {
+        let tenant = edge_tenants
+            .get(&id_hex)
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or("default");
+        out.push(json!({
+            "id": id_hex,
+            "tunnel_id": id_hex,
+            "name": serde_json::Value::Null,
+            "tenant": tenant,
+            "connections": [],
+            "connection_count": 0,
+            "assigned_port": serde_json::Value::Null,
+            "public_endpoint": serde_json::Value::Null,
+            "remote_peer": serde_json::Value::Null,
+            "draining": true,
+            "status": "draining",
         }));
     }
 
@@ -267,6 +306,17 @@ pub(super) async fn list_tenants_admin(
         .collect();
     let mut tenant_tunnels: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
+    for t in state.registry.snapshot() {
+        let tid = t.tunnel_id.to_ascii_lowercase();
+        let name = t
+            .connections
+            .first()
+            .map(|c| c.tenant.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_ascii_lowercase();
+        tenant_tunnels.entry(name).or_default().insert(tid);
+    }
     for p in state.registry.provisioned_tunnels() {
         let name = if p.tenant.is_empty() {
             "default".to_string()

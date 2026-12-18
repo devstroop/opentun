@@ -1416,18 +1416,13 @@ async fn canonical_api_v1_spa_routes_and_deprecated_admin_aliases() {
 
     let client = reqwest::Client::new();
 
-    // 1. Bare SPA routes serve HTML only (no auth required, no JSON collisions).
-    for path in [
-        "/",
-        "/ui",
-        "/overview",
-        "/tunnels",
-        "/edges",
-        "/routing",
-        "/tenants",
-        "/audit",
-        "/system",
-    ] {
+    // 1. Bare SPA routes (and trailing-slash counterparts) serve HTML only (no auth required, no JSON collisions).
+    let mut spa_paths = vec!["/".to_string()];
+    for p in CONTROL_UI_SPA_PATHS {
+        spa_paths.push((*p).to_string());
+        spa_paths.push(format!("{p}/"));
+    }
+    for path in spa_paths {
         let resp = client
             .get(format!("http://{addr}{path}"))
             .send()
@@ -1557,6 +1552,18 @@ async fn canonical_api_v1_spa_routes_and_deprecated_admin_aliases() {
         ("/admin/audit?limit=10", "/api/v1/audit?limit=10"),
         (
             "/admin/audit?limit=5&token=secret-tok",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&%74oken=secret-tok",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&%2574oken=secret-tok",
+            "/api/v1/audit?limit=5",
+        ),
+        (
+            "/admin/audit?limit=5&token%20=secret-tok",
             "/api/v1/audit?limit=5",
         ),
     ] {

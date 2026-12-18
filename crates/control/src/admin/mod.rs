@@ -166,6 +166,92 @@ fn control_api_routes() -> Router {
         .route("/ws", get(admin_ws))
 }
 
+const CONTROL_UI_SPA_PATHS: &[&str] = &[
+    "/ui",
+    "/overview",
+    "/tunnels",
+    "/edges",
+    "/routing",
+    "/tenants",
+    "/audit",
+    "/system",
+];
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const SENSITIVE_QUERY_KEY_SEGMENTS: &[&str] = &[
+    "token",
+    "secret",
+    "password",
+    "apikey",
+    "authorization",
+    "auth",
+    "credential",
+];
+
+/// Strip `AuthQuery` fields (`token`, `access_token`, `admin_token`) and common
+/// credential query parameters so secrets are never echoed into `Link` headers
+/// or deprecation warning logs.
+fn is_sensitive_query_key(raw: &str) -> bool {
+    let mut current = raw.to_string();
+    for _ in 0..8 {
+        let next = percent_decode_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    let normalized: String = current
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if matches!(
+        normalized.as_str(),
+        "token" | "access_token" | "admin_token" | "api_key" | "apikey"
+    ) {
+        return true;
+    }
+    normalized
+        .split(['_', '-'])
+        .any(|seg| SENSITIVE_QUERY_KEY_SEGMENTS.contains(&seg))
+}
+
 async fn deprecated_admin_alias_middleware(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let raw_path = req.uri().path();
@@ -182,8 +268,8 @@ async fn deprecated_admin_alias_middleware(req: Request, next: Next) -> Response
         .map(|q| {
             q.split('&')
                 .filter(|pair| {
-                    let key = pair.split('=').next().unwrap_or("");
-                    !pair.is_empty() && !matches!(key, "token" | "access_token" | "admin_token")
+                    let raw_key = pair.split('=').next().unwrap_or("");
+                    !pair.is_empty() && !is_sensitive_query_key(raw_key)
                 })
                 .collect()
         })
@@ -222,17 +308,15 @@ pub fn build_admin_router(state: Arc<AdminState>) -> Router {
         .route("/local_configuration", get(local_configuration_handler))
         .route_layer(middleware::from_fn(deprecated_admin_alias_middleware));
 
-    Router::new()
-        // Control UI (SPA routes — HTML only)
-        .route("/", get(ui_handler))
-        .route("/ui", get(ui_handler))
-        .route("/overview", get(ui_handler))
-        .route("/tunnels", get(ui_handler))
-        .route("/edges", get(ui_handler))
-        .route("/routing", get(ui_handler))
-        .route("/tenants", get(ui_handler))
-        .route("/audit", get(ui_handler))
-        .route("/system", get(ui_handler))
+    // Control UI (SPA routes — HTML only, including trailing-slash deep links)
+    let mut router = Router::new().route("/", get(ui_handler));
+    for spa_path in CONTROL_UI_SPA_PATHS {
+        router = router
+            .route(spa_path, get(ui_handler))
+            .route(&format!("{spa_path}/"), get(ui_handler));
+    }
+
+    router
         // Probes & observability (root)
         .route("/ping", get(ping))
         .route("/health", get(health))

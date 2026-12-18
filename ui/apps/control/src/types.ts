@@ -1,6 +1,7 @@
 export type NavSection =
   | "overview"
   | "tunnels"
+  | "edges"
   | "routing"
   | "tenants"
   | "audit"
@@ -12,6 +13,7 @@ export interface TunnelRow {
   tenant?: string;
   connections?: number;
   remote_peer?: string;
+  pops?: string[];
   status?: string;
   draining?: boolean;
 }
@@ -19,9 +21,38 @@ export interface TunnelRow {
 export interface ConnectionRow {
   id?: string;
   tunnel_id?: string;
+  pop_id?: string;
   peer?: string;
   transport?: string;
   state?: string;
+}
+
+export interface EdgeRow {
+  id: string;
+  name: string;
+  pop_id: string;
+  admin_url: string;
+  has_token?: boolean;
+  has_ca?: boolean;
+  source?: string;
+  enabled: boolean;
+  status: string;
+  version?: string;
+  uptime_seconds?: number;
+  applied_snapshot_version?: number;
+  cordoned?: boolean;
+  draining?: string[];
+  tunnel_count?: number;
+  connection_count?: number;
+  last_checked_epoch_secs?: number;
+  last_synced_epoch_secs?: number;
+  last_error?: string;
+}
+
+export interface EdgeDetail extends EdgeRow {
+  tunnels?: Record<string, unknown>[];
+  connections?: Record<string, unknown>[];
+  peers?: Record<string, unknown>[];
 }
 
 export interface TenantRow {
@@ -69,6 +100,7 @@ export interface ControlSnapshot {
   healthy: boolean;
   tunnels: TunnelRow[];
   connections: ConnectionRow[];
+  edges: EdgeRow[];
   mappings: HostnameMappingRow[];
   tenants: TenantRow[];
   audit: AuditRow[];

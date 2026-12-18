@@ -6,6 +6,8 @@ import {
   type ConnectionRow,
   type ControlSnapshot,
   type CreatedTunnelResult,
+  type EdgeDetail,
+  type EdgeRow,
   type HostnameMappingRow,
   type TenantRow,
   type TunnelRow,
@@ -68,6 +70,7 @@ export function useControlData() {
     healthy: true,
     tunnels: [],
     connections: [],
+    edges: [],
     mappings: [],
     tenants: [],
     audit: [],
@@ -92,6 +95,7 @@ export function useControlData() {
 
       const [
         connsRes,
+        edgesRes,
         mappingsRes,
         tenantsRes,
         auditRes,
@@ -100,6 +104,7 @@ export function useControlData() {
         healthRes,
       ] = await Promise.allSettled([
         fetchJson<unknown>("/admin/connections", {}, opts),
+        fetchJson<unknown>("/admin/edges", {}, opts),
         fetchJson<unknown>("/admin/hostname-mappings", {}, opts),
         fetchJson<unknown>("/admin/tenants", {}, opts),
         fetchJson<unknown>("/admin/audit", {}, opts),
@@ -151,10 +156,18 @@ export function useControlData() {
                 : 0,
           remote_peer:
             typeof raw.remote_peer === "string" ? raw.remote_peer : firstPeer,
+          pops: Array.isArray(raw.pops)
+            ? raw.pops.filter((p): p is string => typeof p === "string")
+            : undefined,
           status: typeof raw.status === "string" ? raw.status : undefined,
           draining: Boolean(raw.draining),
         };
       });
+
+      const normalizedEdges: EdgeRow[] =
+        edgesRes.status === "fulfilled"
+          ? asArray<EdgeRow>(edgesRes.value, ["edges", "items", "data"])
+          : [];
 
       const normalizedConnections: ConnectionRow[] =
         connsRes.status === "fulfilled"
@@ -171,6 +184,8 @@ export function useControlData() {
                     : undefined,
               tunnel_id:
                 typeof raw.tunnel_id === "string" ? raw.tunnel_id : undefined,
+              pop_id:
+                typeof raw.pop_id === "string" ? raw.pop_id : undefined,
               peer:
                 typeof raw.peer === "string"
                   ? raw.peer
@@ -188,6 +203,7 @@ export function useControlData() {
         healthy: healthRes.status === "fulfilled",
         tunnels: normalizedTunnels,
         connections: normalizedConnections,
+        edges: normalizedEdges,
         mappings:
           mappingsRes.status === "fulfilled"
             ? asArray<HostnameMappingRow>(mappingsRes.value, ["mappings", "items", "data"])
@@ -250,6 +266,11 @@ export function useControlData() {
     }, 5000);
     return () => window.clearInterval(timer);
   }, [loadData, token, signedOut, authRequired]);
+
+  const clearError = useCallback(() => {
+    errorSourceRef.current = null;
+    setError(null);
+  }, []);
 
   const signIn = (rawToken: string) => {
     const cleaned = rawToken.trim();
@@ -401,6 +422,140 @@ export function useControlData() {
     }
   };
 
+  const createEdge = async (payload: {
+    id?: string;
+    name: string;
+    pop_id?: string;
+    admin_url: string;
+    admin_token?: string;
+    ca_pem?: string;
+    enabled?: boolean;
+  }): Promise<boolean> => {
+    setBusyId("create-edge");
+    errorSourceRef.current = null;
+    setError(null);
+    try {
+      await fetchJson(
+        "/admin/edges",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        token ? { token } : {},
+      );
+      await loadData(token);
+      return true;
+    } catch (err) {
+      errorSourceRef.current = "action";
+      setError(err instanceof Error ? err.message : "Failed to add edge");
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const updateEdge = async (
+    id: string,
+    payload: {
+      name?: string;
+      pop_id?: string;
+      admin_url?: string;
+      admin_token?: string;
+      ca_pem?: string;
+      enabled?: boolean;
+    },
+  ): Promise<boolean> => {
+    setBusyId(`edge:${id}`);
+    errorSourceRef.current = null;
+    setError(null);
+    try {
+      await fetchJson(
+        `/admin/edges/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        },
+        token ? { token } : {},
+      );
+      await loadData(token);
+      return true;
+    } catch (err) {
+      errorSourceRef.current = "action";
+      setError(err instanceof Error ? err.message : "Failed to update edge");
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const deleteEdge = async (id: string): Promise<boolean> => {
+    setBusyId(`edge:${id}`);
+    errorSourceRef.current = null;
+    setError(null);
+    try {
+      await fetchJson(
+        `/admin/edges/${encodeURIComponent(id)}`,
+        { method: "DELETE" },
+        token ? { token } : {},
+      );
+      await loadData(token);
+      return true;
+    } catch (err) {
+      errorSourceRef.current = "action";
+      setError(err instanceof Error ? err.message : "Failed to delete edge");
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const getEdgeDetail = async (id: string): Promise<EdgeDetail | null> => {
+    setBusyId(`edge-detail:${id}`);
+    errorSourceRef.current = null;
+    setError(null);
+    try {
+      return await fetchJson<EdgeDetail>(
+        `/admin/edges/${encodeURIComponent(id)}`,
+        {},
+        token ? { token } : {},
+      );
+    } catch (err) {
+      errorSourceRef.current = "action";
+      setError(err instanceof Error ? err.message : "Failed to load edge detail");
+      return null;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const edgeAction = async (
+    id: string,
+    action: "cordon" | "drain" | "sync" | "discover",
+    body?: Record<string, unknown>,
+  ): Promise<boolean> => {
+    setBusyId(`edge:${id}`);
+    errorSourceRef.current = null;
+    setError(null);
+    try {
+      await fetchJson(
+        `/admin/edges/${encodeURIComponent(id)}/${action}`,
+        {
+          method: "POST",
+          body: body ? JSON.stringify(body) : "{}",
+        },
+        token ? { token } : {},
+      );
+      await loadData(token);
+      return true;
+    } catch (err) {
+      errorSourceRef.current = "action";
+      setError(err instanceof Error ? err.message : `Failed to ${action} edge`);
+      return false;
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const downloadDiagnostics = async () => {
     setBusyId("diagnostics");
     errorSourceRef.current = null;
@@ -432,6 +587,7 @@ export function useControlData() {
     authRequired,
     loading,
     error,
+    clearError,
     busyId,
     snapshot,
     refresh: () => void loadData(token),
@@ -442,6 +598,11 @@ export function useControlData() {
     toggleCordon,
     upsertMapping,
     removeMapping,
+    createEdge,
+    updateEdge,
+    deleteEdge,
+    getEdgeDetail,
+    edgeAction,
     downloadDiagnostics,
   };
 }

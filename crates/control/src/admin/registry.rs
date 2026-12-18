@@ -29,7 +29,7 @@ pub struct TunnelStatus {
     pub public_endpoint: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvisionedTunnel {
     pub tunnel_id: String,
     pub name: String,
@@ -186,6 +186,14 @@ impl Registry {
                 created_at_epoch_secs,
             },
         );
+    }
+
+    pub fn restore_provisioned_tunnel(&self, tunnel: ProvisionedTunnel) {
+        let mut g = self
+            .provisioned_tunnels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.insert(tunnel.tunnel_id.to_ascii_lowercase(), tunnel);
     }
 
     pub fn provisioned_tunnels(&self) -> Vec<ProvisionedTunnel> {

@@ -198,6 +198,102 @@ impl OriginSupervisor {
         self
     }
 
+    pub fn with_pop_candidates(
+        mut self,
+        candidates: Vec<opentun_core::edgediscovery::PopCandidate>,
+    ) -> Self {
+        self.pop_candidates = candidates;
+        self
+    }
+
+    /// Expand healthy `pop_candidates` (ranked by priority/RTT/weight) into
+    /// distinct `(edge_addr, server_name)` target pairs for round-robin fan-out.
+    fn expanded_pop_targets(&self) -> Vec<(String, String)> {
+        if self.pop_candidates.is_empty() {
+            return Vec::new();
+        }
+        let healthy_with_addrs: Vec<opentun_core::edgediscovery::PopCandidate> = self
+            .pop_candidates
+            .iter()
+            .filter(|c| c.effective_health() && !c.addresses.is_empty())
+            .cloned()
+            .collect();
+        let healthy = if !healthy_with_addrs.is_empty() {
+            healthy_with_addrs
+        } else {
+            self.pop_candidates
+                .iter()
+                .filter(|c| c.effective_health() && !c.edge_url().is_empty())
+                .cloned()
+                .collect()
+        };
+        if healthy.is_empty() {
+            return Vec::new();
+        }
+        let ranked = opentun_core::edgediscovery::rank_candidates(healthy);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for c in ranked {
+            let sni = if !c.hostname.is_empty() {
+                c.hostname.clone()
+            } else if !c.target.is_empty() {
+                c.target.clone()
+            } else {
+                self.server_name.clone()
+            };
+            if !c.addresses.is_empty() {
+                for addr in &c.addresses {
+                    let pair = (addr.to_string(), sni.clone());
+                    if seen.insert(pair.clone()) {
+                        out.push(pair);
+                    }
+                }
+            } else {
+                let url = c.edge_url();
+                if !url.is_empty() {
+                    let pair = (url, sni);
+                    if seen.insert(pair.clone()) {
+                        out.push(pair);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Select the `(edge_addr, server_name)` target for `conn_index` using
+    /// round-robin distribution across healthy PoP candidates or configured
+    /// edge URLs.
+    pub fn select_target_for_slot(&self, conn_index: u8) -> (String, String) {
+        let pop_targets = self.expanded_pop_targets();
+        if !pop_targets.is_empty() {
+            let (addr, sni) = &pop_targets[conn_index as usize % pop_targets.len()];
+            info!(
+                conn_index,
+                candidate = %addr,
+                server_name = %sni,
+                "selected discovered PoP candidate for slot"
+            );
+            return (addr.clone(), sni.clone());
+        }
+        let cfg_urls = self.config.load().effective_edge_urls();
+        if !cfg_urls.is_empty() {
+            let url = cfg_urls[conn_index as usize % cfg_urls.len()].clone();
+            let sni = crate::runtime::dial::edge_server_name(&url)
+                .unwrap_or_else(|_| self.server_name.clone());
+            return (url, sni);
+        }
+        (self.edge_addr.clone(), self.server_name.clone())
+    }
+
+    fn target_count(&self) -> usize {
+        let pop_len = self.expanded_pop_targets().len();
+        if pop_len > 0 {
+            return pop_len;
+        }
+        self.config.load().effective_edge_urls().len().max(1)
+    }
+
     fn spawn_conn(
         &self,
         conn_index: u8,
@@ -205,27 +301,8 @@ impl OriginSupervisor {
         done_tx: mpsc::UnboundedSender<u8>,
     ) -> (CancellationToken, JoinHandle<()>) {
         let cfg = Arc::clone(&self.config);
-        let addr = if self.pop_candidates.is_empty() {
-            self.edge_addr.clone()
-        } else {
-            // Prefer healthy candidates that actually resolved to addresses.
-            let healthy: Vec<opentun_core::edgediscovery::PopCandidate> = self
-                .pop_candidates
-                .iter()
-                .filter(|c| c.effective_health() && !c.addresses.is_empty())
-                .cloned()
-                .collect();
-            if healthy.is_empty() {
-                self.edge_addr.clone()
-            } else if let Some(c) = opentun_core::edgediscovery::best_candidate(&healthy) {
-                let url = c.edge_url();
-                info!(candidate = %url, "selected discovered PoP candidate");
-                url
-            } else {
-                self.edge_addr.clone()
-            }
-        };
-        let sname = self.server_name.clone();
+        let pin_edge_addr = !self.expanded_pop_targets().is_empty();
+        let (addr, sname) = self.select_target_for_slot(conn_index);
         let child_tok = self.token.child_token();
         let tok_run = child_tok.clone();
         let tracker = tracker.clone();
@@ -246,7 +323,8 @@ impl OriginSupervisor {
                 reload_status,
                 config_notify: Some(config_notify),
             };
-            conn.run_with_tracker(Some(tracker.clone())).await;
+            conn.run_with_tracker_pinned(Some(tracker.clone()), pin_edge_addr)
+                .await;
             tracker.set_state(conn_index, ConnState::Disconnected);
             let _ = done_tx.send(conn_index);
         });
@@ -272,7 +350,8 @@ impl OriginSupervisor {
         }
 
         let current: Vec<u8> = active.keys().copied().collect();
-        let target = self.config.load().ha_connections;
+        let min_targets = self.target_count().min(u8::MAX as usize) as u8;
+        let target = self.config.load().ha_connections.max(min_targets);
         let (to_spawn, to_drain) = compute_reconcile_actions(&current, target);
 
         for idx in to_spawn {
@@ -439,5 +518,51 @@ mod tests {
         let (spawn, drain) = compute_reconcile_actions(&[0], 0);
         assert!(spawn.is_empty());
         assert!(drain.is_empty());
+    }
+
+    #[test]
+    fn supervisor_selects_targets_round_robin_across_candidates_and_config_urls() {
+        let mut c1 = opentun_core::edgediscovery::PopCandidate::new("pop1.example.com", 7844);
+        c1.addresses = vec!["127.0.0.1:7844".parse().unwrap()];
+        c1.rtt_ms = 10;
+
+        let mut c2 = opentun_core::edgediscovery::PopCandidate::new("pop2.example.com", 7845);
+        c2.addresses = vec!["127.0.0.1:7845".parse().unwrap()];
+        c2.rtt_ms = 20;
+
+        let mut dead = opentun_core::edgediscovery::PopCandidate::new("dead.example.com", 7846);
+        dead.addresses = vec!["127.0.0.1:7846".parse().unwrap()];
+        dead.healthy = false;
+
+        let sup = OriginSupervisor::new(
+            opentun_core::config::shared_config(OriginConfig::default()),
+            "127.0.0.1:9999".into(),
+            CancellationToken::new(),
+        )
+        .with_pop_candidates(vec![c2, dead, c1]);
+
+        assert_eq!(
+            sup.select_target_for_slot(0),
+            ("127.0.0.1:7844".into(), "pop1.example.com".into())
+        );
+        assert_eq!(
+            sup.select_target_for_slot(1),
+            ("127.0.0.1:7845".into(), "pop2.example.com".into())
+        );
+        assert_eq!(
+            sup.select_target_for_slot(2),
+            ("127.0.0.1:7844".into(), "pop1.example.com".into())
+        );
+        assert_eq!(sup.target_count(), 2);
+
+        // Without pop_candidates, round-robins across OriginConfig::edge_urls.
+        let cfg = opentun_core::config::shared_config(OriginConfig {
+            edge_urls: vec!["127.0.0.1:8001".into(), "127.0.0.1:8002".into()],
+            ..Default::default()
+        });
+        let sup_cfg = OriginSupervisor::new(cfg, String::new(), CancellationToken::new());
+        assert_eq!(sup_cfg.select_target_for_slot(0).0, "127.0.0.1:8001");
+        assert_eq!(sup_cfg.select_target_for_slot(1).0, "127.0.0.1:8002");
+        assert_eq!(sup_cfg.select_target_for_slot(2).0, "127.0.0.1:8001");
     }
 }

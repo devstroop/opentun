@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -33,6 +33,36 @@ const TITLES: Record<NavSection, string> = {
   system: "Cordon & Node Health",
 };
 
+const SECTION_PATHS: Record<NavSection, string> = {
+  overview: "/overview",
+  tunnels: "/tunnels",
+  edges: "/edges",
+  routing: "/routing",
+  tenants: "/tenants",
+  audit: "/audit",
+  system: "/system",
+};
+
+function sectionFromPathname(pathname: string): NavSection {
+  const normalized = pathname.replace(/\/+$/, "") || "/";
+  switch (normalized) {
+    case "/tunnels":
+      return "tunnels";
+    case "/edges":
+      return "edges";
+    case "/routing":
+      return "routing";
+    case "/tenants":
+      return "tenants";
+    case "/audit":
+      return "audit";
+    case "/system":
+      return "system";
+    default:
+      return "overview";
+  }
+}
+
 function edgeTone(status: string): "ok" | "warn" | "err" {
   const s = status.toLowerCase();
   if (s === "online") return "ok";
@@ -41,7 +71,19 @@ function edgeTone(status: string): "ok" | "warn" | "err" {
 }
 
 export function App() {
-  const [section, setSection] = useState<NavSection>("overview");
+  const [section, setSection] = useState<NavSection>(() =>
+    sectionFromPathname(window.location.pathname),
+  );
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const [navSeq, setNavSeq] = useState(0);
+  const navigateSection = (next: NavSection) => {
+    const targetPath = SECTION_PATHS[next];
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, "", targetPath);
+    }
+    setSection(next);
+    setNavSeq((n) => n + 1);
+  };
   const [dark, setDark] = useState(false);
   const [provisionOpen, setProvisionOpen] = useState(false);
   const [mappingOpen, setMappingOpen] = useState(false);
@@ -129,6 +171,25 @@ export function App() {
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
   }, [dark]);
 
+  useEffect(() => {
+    const onPopState = () => {
+      setSection(sectionFromPathname(window.location.pathname));
+      setNavSeq((n) => n + 1);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    document.title = `${TITLES[section]} — OpenTun Control Plane`;
+  }, [section]);
+
+  useEffect(() => {
+    if (navSeq > 0) {
+      headingRef.current?.focus({ preventScroll: true });
+    }
+  }, [navSeq]);
+
   if (authRequired) {
     return (
       <AuthGate
@@ -143,22 +204,22 @@ export function App() {
     {
       label: "Operations",
       items: [
-        { id: "overview", label: "Overview" },
-        { id: "tunnels", label: "Tunnels", count: snapshot.tunnels.length },
-        { id: "edges", label: "Edges", count: snapshot.edges.length },
-        { id: "routing", label: "Hostname Routing" },
+        { id: "overview", label: "Overview", href: SECTION_PATHS.overview },
+        { id: "tunnels", label: "Tunnels", href: SECTION_PATHS.tunnels, count: snapshot.tunnels.length },
+        { id: "edges", label: "Edges", href: SECTION_PATHS.edges, count: snapshot.edges.length },
+        { id: "routing", label: "Hostname Routing", href: SECTION_PATHS.routing },
       ],
     },
     {
       label: "Governance",
       items: [
-        { id: "tenants", label: "Tenants", count: snapshot.tenants.length },
-        { id: "audit", label: "Audit Log", count: snapshot.audit.length },
+        { id: "tenants", label: "Tenants", href: SECTION_PATHS.tenants, count: snapshot.tenants.length },
+        { id: "audit", label: "Audit Log", href: SECTION_PATHS.audit, count: snapshot.audit.length },
       ],
     },
     {
       label: "System",
-      items: [{ id: "system", label: "Cordon & Health" }],
+      items: [{ id: "system", label: "Cordon & Health", href: SECTION_PATHS.system }],
     },
   ];
 
@@ -172,8 +233,9 @@ export function App() {
       brandSubtitle="Control Plane"
       groups={navGroups}
       activeId={section}
-      onSelect={(id) => setSection(id as NavSection)}
+      onSelect={(id) => navigateSection(id as NavSection)}
       topbarTitle={TITLES[section]}
+      topbarHeadingRef={headingRef}
       topbarRight={
         <>
           <StatusPill tone={snapshot.cordon.cordoned ? "warn" : snapshot.healthy ? "ok" : "err"}>
@@ -245,7 +307,7 @@ export function App() {
           <Card
             title="Active Tunnels"
             action={
-              <Button size="sm" onClick={() => setSection("tunnels")}>
+              <Button size="sm" onClick={() => navigateSection("tunnels")}>
                 View all
               </Button>
             }
@@ -261,7 +323,7 @@ export function App() {
           <Card
             title="Recent Audit Events"
             action={
-              <Button size="sm" onClick={() => setSection("audit")}>
+              <Button size="sm" onClick={() => navigateSection("audit")}>
                 Open log
               </Button>
             }

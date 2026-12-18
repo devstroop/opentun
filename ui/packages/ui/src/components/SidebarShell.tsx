@@ -1,8 +1,9 @@
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode, Ref } from "react";
 
 export interface NavItem {
   id: string;
   label: string;
+  href?: string;
   count?: number | string;
 }
 
@@ -20,8 +21,13 @@ export interface SidebarShellProps {
   onSelect: (id: string) => void;
   sidebarFooter?: ReactNode;
   topbarTitle: string;
+  topbarHeadingRef?: Ref<HTMLHeadingElement>;
   topbarRight?: ReactNode;
   children: ReactNode;
+}
+
+function isUnmodifiedPrimaryClick(e: MouseEvent<HTMLAnchorElement>): boolean {
+  return !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0;
 }
 
 export function SidebarShell({
@@ -33,6 +39,7 @@ export function SidebarShell({
   onSelect,
   sidebarFooter,
   topbarTitle,
+  topbarHeadingRef,
   topbarRight,
   children,
 }: SidebarShellProps) {
@@ -58,18 +65,42 @@ export function SidebarShell({
                 <div className="ot-nav-label">{group.label}</div>
                 {group.items.map((item) => {
                   const active = item.id === activeId;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={`ot-nav-item ${active ? "ot-nav-item--active" : ""}`.trim()}
-                      onClick={() => onSelect(item.id)}
-                      aria-current={active ? "page" : undefined}
-                    >
+                  const className = `ot-nav-item ${active ? "ot-nav-item--active" : ""}`.trim();
+                  const content = (
+                    <>
                       <span>{item.label}</span>
                       {item.count !== undefined ? (
                         <span className="ot-nav-count">{item.count}</span>
                       ) : null}
+                    </>
+                  );
+                  if (item.href) {
+                    return (
+                      <a
+                        key={item.id}
+                        href={item.href}
+                        className={className}
+                        onClick={(e) => {
+                          if (isUnmodifiedPrimaryClick(e)) {
+                            e.preventDefault();
+                            onSelect(item.id);
+                          }
+                        }}
+                        aria-current={active ? "page" : undefined}
+                      >
+                        {content}
+                      </a>
+                    );
+                  }
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={className}
+                      onClick={() => onSelect(item.id)}
+                      aria-current={active ? "page" : undefined}
+                    >
+                      {content}
                     </button>
                   );
                 })}
@@ -83,7 +114,9 @@ export function SidebarShell({
 
       <div className="ot-workspace-main">
         <header className="ot-topbar">
-          <h1 className="ot-topbar-title">{topbarTitle}</h1>
+          <h1 ref={topbarHeadingRef} tabIndex={-1} className="ot-topbar-title">
+            {topbarTitle}
+          </h1>
           {topbarRight ? <div style={{ display: "flex", alignItems: "center", gap: 8 }}>{topbarRight}</div> : null}
         </header>
         <main className="ot-content">{children}</main>

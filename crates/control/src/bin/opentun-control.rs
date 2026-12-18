@@ -565,12 +565,15 @@ fn build_control_snapshot(
         })
         .collect();
     routes.sort_by(|a, b| a.host.cmp(&b.host));
+    let certs = edge_state.cert_store.to_cert_bundle();
     let mut snap = opentun_proto::EdgeSnapshot {
         version,
         snapshot_version: version,
         issued_at: now,
         timestamp: now,
         routes,
+        certs: certs.clone(),
+        cert_bundle: certs,
         compiled_policy: opentun_proto::CompiledPolicy {
             data: provisioned_bytes,
             ..Default::default()
@@ -757,5 +760,23 @@ mod tests {
             vec![0xca, 0xfe, 0xba, 0xbe]
         );
         let _ = std::fs::remove_file(&key_file);
+    }
+
+    #[test]
+    fn build_control_snapshot_embeds_cert_bundle_from_cert_store() {
+        let reg = Registry::new();
+        let es = ControlState::new();
+        es.cert_store
+            .set_cert(vec!["*.opentun.local".into()], "CERT_PEM_A", "KEY_PEM_A");
+        es.cert_store
+            .set_cert(vec!["api.opentun.local".into()], "CERT_PEM_B", "KEY_PEM_B");
+
+        let snap = build_control_snapshot(9, 1_700_000_002, &reg, &es, b"signing-key");
+        assert!(!snap.signature.is_empty());
+        assert_eq!(snap.certs.certs.len(), 2);
+        assert_eq!(snap.cert_bundle.certs.len(), 2);
+        // Wildcard cert (*.opentun.local) is deterministically selected as primary.
+        assert_eq!(snap.certs.cert, b"CERT_PEM_A");
+        assert_eq!(snap.certs.key, b"KEY_PEM_A");
     }
 }

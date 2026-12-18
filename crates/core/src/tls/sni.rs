@@ -72,29 +72,14 @@ impl SniCertResolver {
         Ok(())
     }
 
-    pub fn load_cert_pem(
-        &self,
+    /// Parse PEM cert/key and return the resolved SAN/explicit DNS names plus
+    /// the [`CertifiedKey`] without mutating the resolver.
+    pub fn parse_pem_with_names(
         cert_pem: &str,
         key_pem: &str,
         names: &[String],
-    ) -> anyhow::Result<()> {
-        install_crypto();
-        let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
-        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)?
-            .ok_or_else(|| anyhow::anyhow!("no private key found"))?;
-        let provider = match rustls::crypto::CryptoProvider::get_default().cloned() {
-            Some(p) => p,
-            None => {
-                install_crypto();
-                rustls::crypto::CryptoProvider::get_default()
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("no crypto provider"))?
-            }
-        };
-        let certified = rustls::sign::CertifiedKey::from_der(certs.clone(), key, &provider)?;
+    ) -> anyhow::Result<(Vec<String>, Arc<rustls::sign::CertifiedKey>)> {
+        let (certs, certified) = parse_certified_key_pem(cert_pem, key_pem)?;
         let mut all_names: Vec<String> = names.to_vec();
         // Extract SAN dNSName entries strictly from the leaf certificate so
         // intermediate/root CAs in a fullchain never register their SANs.
@@ -109,7 +94,60 @@ impl SniCertResolver {
             tracing::warn!("no SAN dNSNames extracted from certificate; falling back to localhost");
             all_names.push("localhost".to_string());
         }
-        self.insert(&all_names, Arc::new(certified));
+        Ok((all_names, certified))
+    }
+
+    pub fn load_cert_pem(
+        &self,
+        cert_pem: &str,
+        key_pem: &str,
+        names: &[String],
+    ) -> anyhow::Result<()> {
+        let (all_names, certified) = Self::parse_pem_with_names(cert_pem, key_pem, names)?;
+        self.insert(&all_names, certified);
+        Ok(())
+    }
+
+    /// Atomically remove `remove_names`, insert `entries`, and update the
+    /// fallback default certificate under a single write lock so concurrent TLS
+    /// handshakes never observe a partially-cleared certificate map.
+    pub fn replace_hosts_and_default(
+        &self,
+        remove_names: &[String],
+        entries: Vec<(Vec<String>, Arc<rustls::sign::CertifiedKey>)>,
+        default_key: Option<Arc<rustls::sign::CertifiedKey>>,
+        clear_default_if_none: bool,
+    ) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        for name in remove_names {
+            g.hosts.remove(&name.to_lowercase());
+        }
+        for (names, key) in entries {
+            for n in names {
+                g.hosts.insert(n.to_lowercase(), key.clone());
+            }
+            if g.default.is_none() {
+                g.default = Some(key);
+            }
+        }
+        if let Some(dk) = default_key {
+            g.default = Some(dk);
+        } else if clear_default_if_none {
+            g.default = None;
+        }
+    }
+
+    /// Unconditionally replace the fallback default certificate served when a
+    /// client sends no SNI or an unmatched hostname.
+    pub fn set_default_key(&self, key: Arc<rustls::sign::CertifiedKey>) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.default = Some(key);
+    }
+
+    /// Parse PEM cert/key and unconditionally set it as the fallback default.
+    pub fn set_default_pem(&self, cert_pem: &str, key_pem: &str) -> anyhow::Result<()> {
+        let (_, certified) = parse_certified_key_pem(cert_pem, key_pem)?;
+        self.set_default_key(certified);
         Ok(())
     }
 
@@ -292,6 +330,33 @@ impl ResolvesServerCert for SniCertResolver {
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         self.resolve_for_host(client_hello.server_name().unwrap_or_default())
     }
+}
+
+fn parse_certified_key_pem(
+    cert_pem: &str,
+    key_pem: &str,
+) -> anyhow::Result<(
+    Vec<CertificateDer<'static>>,
+    Arc<rustls::sign::CertifiedKey>,
+)> {
+    install_crypto();
+    let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
+    let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or_else(|| anyhow::anyhow!("no private key found"))?;
+    let provider = match rustls::crypto::CryptoProvider::get_default().cloned() {
+        Some(p) => p,
+        None => {
+            install_crypto();
+            rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no crypto provider"))?
+        }
+    };
+    let certified = rustls::sign::CertifiedKey::from_der(certs.clone(), key, &provider)?;
+    Ok((certs, Arc::new(certified)))
 }
 
 pub fn load_certified_key(

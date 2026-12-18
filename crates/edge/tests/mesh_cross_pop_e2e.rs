@@ -796,3 +796,71 @@ async fn mesh_forward_rejects_mismatched_tunnel_id() {
     sd_a.cancel();
     sd_b.cancel();
 }
+
+#[tokio::test]
+async fn cross_pop_multi_hop_http_and_raw_tcp_forwarding() {
+    init_crypto();
+    let auth = MeshAuthConfig::dev_with_token(Some("hop-secret".into()));
+    let (state_a, _rt_a, _addr_a, sd_a) = start_pop("pop-a", auth.clone(), 3).await;
+    let (state_b, _rt_b, addr_b, sd_b) = start_pop("pop-b", auth.clone(), 3).await;
+    let (state_c, rt_c, addr_c, sd_c) = start_pop("pop-c", auth.clone(), 3).await;
+
+    let tid_http = [0x61u8; 16];
+    let tid_tcp = [0x62u8; 16];
+    attach_mock_origin(&state_c, tid_http, &["multihop.mesh.example"], "pop-c-http");
+    attach_mock_raw_tcp_origin(&state_c, tid_tcp, "pop-c-tcp");
+
+    let tid_http_hex = opentun_core::auth::hex_encode(&tid_http);
+    let tid_tcp_hex = opentun_core::auth::hex_encode(&tid_tcp);
+    let hosts_map = BTreeMap::from([("multihop.mesh.example".to_string(), tid_http_hex.clone())]);
+
+    // PoP A only knows PoP B; PoP B knows PoP C (where origins live).
+    state_a
+        .mesh
+        .add_peer(Peer::new("pop-b", addr_b.to_string()));
+    state_a.mesh.replace_pop_placements(
+        "pop-b",
+        &[tid_http_hex.clone(), tid_tcp_hex.clone()],
+        &hosts_map,
+    );
+
+    state_b
+        .mesh
+        .add_peer(Peer::new("pop-c", addr_c.to_string()));
+    state_b
+        .mesh
+        .replace_pop_placements("pop-c", &[tid_http_hex, tid_tcp_hex], &hosts_map);
+
+    // 1. L7 HTTP: Eyeball -> PoP A -> PoP B -> PoP C -> mock origin
+    let eyeball_a = start_eyeball_http(state_a.clone()).await;
+    let resp = send_raw_http(
+        eyeball_a,
+        "GET /hop HTTP/1.1\r\nHost: multihop.mesh.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.contains("200 OK"), "unexpected HTTP resp: {resp}");
+    assert!(resp.contains("origin=pop-c-http"), "resp={resp}");
+
+    // 2. L4 Raw TCP: PoP A -> PoP B -> PoP C -> raw TCP origin
+    let mut fwd = rt_c
+        .forward_tcp(
+            &state_a,
+            Some(tid_tcp),
+            None,
+            "127.0.0.1".into(),
+            9000,
+            true,
+            &MeshForwardGuard::new(3),
+        )
+        .await
+        .unwrap();
+    fwd.write_all(b"ping-hop").await.unwrap();
+    fwd.flush().await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = fwd.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"raw-pop-c-tcp:ping-hop");
+
+    sd_a.cancel();
+    sd_b.cancel();
+    sd_c.cancel();
+}

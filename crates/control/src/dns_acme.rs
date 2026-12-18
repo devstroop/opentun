@@ -660,13 +660,15 @@ mod tests {
         assert_eq!(overridden.cert, b"CERT-1-RENEWED");
         assert_eq!(overridden.key, b"KEY-1-RENEWED");
 
-        // Renewing with an expanded SAN list retires the overlapping old entry.
+        // Renewing with an expanded SAN list retires the overlapping old entry and updates primary_domains.
         store.set_cert(
             vec!["app.example.com".into(), "www.example.com".into()],
             "CERT-1-MULTI",
             "KEY-1-MULTI",
         );
         assert_eq!(store.len(), 2);
+        let overridden_multi = store.to_cert_bundle();
+        assert_eq!(overridden_multi.cert, b"CERT-1-MULTI");
         assert_eq!(store.remove_cert(&["www.example.com".into()]), 1);
         assert_eq!(store.len(), 1);
         store.clear();

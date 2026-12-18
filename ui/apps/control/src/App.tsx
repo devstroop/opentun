@@ -308,7 +308,7 @@ export function App() {
           <Card
             title="Recent Audit Events"
             action={
-              <Button size="sm" onClick={() => setSection("audit")}>
+              <Button size="sm" onClick={() => navigateSection("audit")}>
                 Open log
               </Button>
             }

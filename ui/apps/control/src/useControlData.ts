@@ -87,7 +87,7 @@ export function useControlData() {
     const opts = activeToken ? { token: activeToken } : {};
 
     try {
-      const tunnelsRaw = await fetchJson<unknown>("/admin/tunnels", {}, opts);
+      const tunnelsRaw = await fetchJson<unknown>("/api/v1/tunnels", {}, opts);
       if (reqSeq !== requestSeqRef.current || signedOutRef.current) {
         return;
       }
@@ -103,12 +103,12 @@ export function useControlData() {
         versionRes,
         healthRes,
       ] = await Promise.allSettled([
-        fetchJson<unknown>("/admin/connections", {}, opts),
-        fetchJson<unknown>("/admin/edges", {}, opts),
-        fetchJson<unknown>("/admin/hostname-mappings", {}, opts),
-        fetchJson<unknown>("/admin/tenants", {}, opts),
-        fetchJson<unknown>("/admin/audit", {}, opts),
-        fetchJson<unknown>("/admin/cordon", {}, opts),
+        fetchJson<unknown>("/api/v1/connections", {}, opts),
+        fetchJson<unknown>("/api/v1/edges", {}, opts),
+        fetchJson<unknown>("/api/v1/hostname-mappings", {}, opts),
+        fetchJson<unknown>("/api/v1/tenants", {}, opts),
+        fetchJson<unknown>("/api/v1/audit", {}, opts),
+        fetchJson<unknown>("/api/v1/cordon", {}, opts),
         fetchJson<unknown>("/version", {}, opts),
         fetchJson<unknown>("/healthz", {}, opts),
       ]);
@@ -297,7 +297,7 @@ export function useControlData() {
     setError(null);
     try {
       await fetchJson(
-        `/admin/tunnels/${encodeURIComponent(tunnelId)}/drain`,
+        `/api/v1/tunnels/${encodeURIComponent(tunnelId)}/drain`,
         { method: "POST" },
         token ? { token } : {},
       );
@@ -319,7 +319,7 @@ export function useControlData() {
     const nextCordoned = targetCordoned ?? !snapshot.cordon.cordoned;
     try {
       await fetchJson(
-        "/admin/cordon",
+        "/api/v1/cordon",
         {
           method: "POST",
           body: JSON.stringify({ cordoned: nextCordoned }),
@@ -346,7 +346,7 @@ export function useControlData() {
     setError(null);
     try {
       const res = await fetchJson<CreatedTunnelResult>(
-        "/admin/tunnels",
+        "/api/v1/tunnels",
         {
           method: "POST",
           body: JSON.stringify({
@@ -373,7 +373,7 @@ export function useControlData() {
     setError(null);
     try {
       const res = await fetchJson<{ applied?: number }>(
-        "/admin/hostname-mappings",
+        "/api/v1/hostname-mappings",
         {
           method: "POST",
           body: JSON.stringify({
@@ -404,7 +404,7 @@ export function useControlData() {
     setError(null);
     try {
       await fetchJson(
-        "/admin/hostname-mappings",
+        "/api/v1/hostname-mappings",
         {
           method: "POST",
           body: JSON.stringify({ remove: [host] }),
@@ -436,7 +436,7 @@ export function useControlData() {
     setError(null);
     try {
       await fetchJson(
-        "/admin/edges",
+        "/api/v1/edges",
         {
           method: "POST",
           body: JSON.stringify(payload),
@@ -470,7 +470,7 @@ export function useControlData() {
     setError(null);
     try {
       await fetchJson(
-        `/admin/edges/${encodeURIComponent(id)}`,
+        `/api/v1/edges/${encodeURIComponent(id)}`,
         {
           method: "PATCH",
           body: JSON.stringify(payload),
@@ -494,7 +494,7 @@ export function useControlData() {
     setError(null);
     try {
       await fetchJson(
-        `/admin/edges/${encodeURIComponent(id)}`,
+        `/api/v1/edges/${encodeURIComponent(id)}`,
         { method: "DELETE" },
         token ? { token } : {},
       );
@@ -515,7 +515,7 @@ export function useControlData() {
     setError(null);
     try {
       return await fetchJson<EdgeDetail>(
-        `/admin/edges/${encodeURIComponent(id)}`,
+        `/api/v1/edges/${encodeURIComponent(id)}`,
         {},
         token ? { token } : {},
       );
@@ -538,7 +538,7 @@ export function useControlData() {
     setError(null);
     try {
       await fetchJson(
-        `/admin/edges/${encodeURIComponent(id)}/${action}`,
+        `/api/v1/edges/${encodeURIComponent(id)}/${action}`,
         {
           method: "POST",
           body: body ? JSON.stringify(body) : "{}",
@@ -562,7 +562,7 @@ export function useControlData() {
     setError(null);
     try {
       const bundle = await fetchJson<unknown>(
-        "/diagnostics/bundle",
+        "/api/v1/diagnostics/bundle",
         {},
         token ? { token } : {},
       );

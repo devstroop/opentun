@@ -29,7 +29,7 @@ export function AuthGate({
       }
       footer={
         <TraceFooter
-          items={["API: /admin/*", "Auth: Bearer Token"]}
+          items={["API: /api/v1/*", "Auth: Bearer Token"]}
           right={<span>Opentun Control Console</span>}
         />
       }

@@ -625,15 +625,17 @@ impl AcmeProvisioner {
 
     /// Return whether a new certificate should be issued/renewed from ACME.
     pub fn cert_needs_renewal(&self) -> bool {
+        if let Some((cert_pem, _key_pem, names)) = self.last_issued_cert_pem() {
+            if !self.pem_needs_renewal(cert_pem.as_bytes(), &names) {
+                return false;
+            }
+        }
         if let Some((cert_path, key_path)) = self.output_cert_key_paths() {
             if cert_path.exists() && key_path.exists() {
                 if let Ok(pem) = std::fs::read(&cert_path) {
                     return self.pem_needs_renewal(&pem, &[]);
                 }
             }
-        }
-        if let Some((cert_pem, _key_pem, names)) = self.last_issued_cert_pem() {
-            return self.pem_needs_renewal(cert_pem.as_bytes(), &names);
         }
         true
     }

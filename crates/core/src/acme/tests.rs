@@ -1130,6 +1130,32 @@ fn acme_provisioner_in_memory_callback_and_renewal_check() {
         .install_cert(&cert_pem, &key_pem, &["*.opentun.local".to_string()])
         .unwrap();
     assert!(!p_disk.cert_needs_renewal());
+
+    // A valid in-memory certificate installed via install_cert must not be
+    // shadowed by stale/invalid files remaining on disk.
+    let stale_dir = std::env::temp_dir().join(format!(
+        "opentun-acme-stale-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let stale_cert = stale_dir.join("stale.crt");
+    let stale_key = stale_dir.join("stale.key");
+    std::fs::write(&stale_cert, "not-a-valid-cert").unwrap();
+    std::fs::write(&stale_key, "not-a-valid-key").unwrap();
+    let mut stale_cfg = AcmeConfig::dns01();
+    stale_cfg.domains = vec!["*.opentun.local".to_string()];
+    stale_cfg.cert_path = Some(stale_cert);
+    stale_cfg.key_path = Some(stale_key);
+    let p_stale = AcmeProvisioner::new(stale_cfg, Arc::new(CertResolver::new()));
+    assert!(p_stale.cert_needs_renewal());
+    p_stale
+        .install_cert(&cert_pem, &key_pem, &["*.opentun.local".to_string()])
+        .unwrap();
+    assert!(!p_stale.cert_needs_renewal());
+    let _ = std::fs::remove_dir_all(&stale_dir);
 }
 
 #[tokio::test]

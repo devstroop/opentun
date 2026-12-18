@@ -796,6 +796,37 @@ fn apply_remote_config(
     Ok(())
 }
 
+/// Returned when `--dev-mode` is active and an edge target resolves to a
+/// non-loopback address.
+#[derive(Debug, thiserror::Error)]
+#[error("dev mode is not allowed for non-loopback edge targets ({0})")]
+pub struct DevModeNonLoopbackError(pub SocketAddr);
+
+pub(crate) fn is_dev_mode_non_loopback_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<DevModeNonLoopbackError>())
+}
+
+/// A resolved edge socket target paired with its TLS SNI server name and
+/// originating edge URL.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ResolvedEdgeTarget {
+    pub addr: SocketAddr,
+    pub server_name: String,
+    pub source_url: String,
+}
+
+fn effective_server_name<'a>(configured: &'a str, selected: &'a str) -> &'a str {
+    if !configured.is_empty()
+        && configured.parse::<IpAddr>().is_err()
+        && selected.parse::<IpAddr>().is_ok()
+    {
+        configured
+    } else {
+        selected
+    }
+}
+
 fn has_explicit_port(host_port: &str) -> bool {
     if host_port.starts_with('[') {
         host_port.contains("]:")
@@ -804,25 +835,87 @@ fn has_explicit_port(host_port: &str) -> bool {
     }
 }
 
-pub async fn resolve_edge_addr(s: &str) -> anyhow::Result<std::net::SocketAddr> {
-    let trimmed = s.trim().strip_prefix("quic://").unwrap_or_else(|| s.trim());
-    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
-    if let Ok(addr) = host_port.parse() {
-        return Ok(addr);
+async fn resolve_single_edge_addrs(s: &str) -> anyhow::Result<(String, Vec<SocketAddr>)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty edge address");
+    }
+    let without_scheme = trimmed.split("://").nth(1).unwrap_or(trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+
+    if let Ok(addr) = host_port.parse::<SocketAddr>() {
+        return Ok((addr.ip().to_string(), vec![addr]));
     }
     if let Ok(ip) = host_port.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 7844));
+        return Ok((ip.to_string(), vec![SocketAddr::new(ip, 7844)]));
     }
+    let server_name = crate::runtime::dial::edge_server_name(trimmed)?;
     let lookup_target = if has_explicit_port(host_port) {
         host_port.to_string()
     } else {
         format!("{host_port}:7844")
     };
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&lookup_target).await?.collect();
-    // Prefer IPv4 addresses for broader reachability.
-    if let Some(a) = addrs.iter().find(|a| a.is_ipv4()).copied() {
-        return Ok(a);
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(&lookup_target).await?.collect();
+    if addrs.is_empty() {
+        anyhow::bail!("no addresses resolved for {}", s);
     }
+    // Stable-sort IPv4 before IPv6 per endpoint for deterministic ordering.
+    addrs.sort_by_key(|a| a.is_ipv6());
+    Ok((server_name, addrs))
+}
+
+/// Expand one or more edge URLs into all resolved `(SocketAddr, server_name)`
+/// pairs, deduplicating while preserving order and enforcing the `--dev-mode`
+/// loopback guard against every resolved address.
+pub async fn resolve_edge_targets(
+    edge_urls: &[String],
+    dev_mode: bool,
+) -> anyhow::Result<Vec<ResolvedEdgeTarget>> {
+    let non_empty: Vec<&str> = edge_urls
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        anyhow::bail!("no edge endpoints configured");
+    }
+
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(SocketAddr, String)> =
+        std::collections::HashSet::new();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for raw in non_empty {
+        match resolve_single_edge_addrs(raw).await {
+            Ok((server_name, addrs)) => {
+                for addr in addrs {
+                    if dev_mode && !addr.ip().is_loopback() {
+                        return Err(DevModeNonLoopbackError(addr).into());
+                    }
+                    if seen.insert((addr, server_name.clone())) {
+                        out.push(ResolvedEdgeTarget {
+                            addr,
+                            server_name: server_name.clone(),
+                            source_url: raw.to_string(),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(edge = %raw, error = %e, "failed to resolve edge endpoint");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no edge addresses resolved")));
+    }
+    Ok(out)
+}
+
+pub async fn resolve_edge_addr(s: &str) -> anyhow::Result<std::net::SocketAddr> {
+    let (_, addrs) = resolve_single_edge_addrs(s).await?;
     addrs
         .into_iter()
         .next()
@@ -1519,6 +1612,71 @@ mod connection_validation_tests {
         let bad_port = resolve_edge_addr("localhost:notaport").await;
         assert!(bad_port.is_err());
         assert!(!bad_port.unwrap_err().to_string().contains("4433"));
+    }
+
+    #[tokio::test]
+    async fn resolve_edge_targets_expands_dedupes_and_enforces_dev_mode() {
+        let targets = resolve_edge_targets(
+            &[
+                "127.0.0.1:7844".into(),
+                "127.0.0.1:7844".into(), // duplicate
+                "127.0.0.1:7845".into(),
+                "quic://[::1]:7846".into(),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].addr, "127.0.0.1:7844".parse().unwrap());
+        assert_eq!(targets[1].addr, "127.0.0.1:7845".parse().unwrap());
+        assert_eq!(targets[2].addr, "[::1]:7846".parse().unwrap());
+        assert_eq!(targets[2].server_name, "::1");
+
+        // Hostname preserves SNI while expanding all resolved loopback IPs.
+        let host_targets = resolve_edge_targets(&["quic://localhost:7844".into()], true)
+            .await
+            .unwrap();
+        assert!(!host_targets.is_empty());
+        assert!(host_targets.iter().all(|t| t.server_name == "localhost"));
+        assert!(host_targets.iter().all(|t| t.addr.port() == 7844));
+        assert!(host_targets.iter().all(|t| t.addr.ip().is_loopback()));
+
+        // Dev-mode loopback guard rejects if ANY resolved address is non-loopback.
+        let non_loopback =
+            resolve_edge_targets(&["127.0.0.1:7844".into(), "203.0.113.10:7844".into()], true)
+                .await;
+        assert!(non_loopback.is_err());
+        assert!(non_loopback
+            .unwrap_err()
+            .to_string()
+            .contains("non-loopback"));
+
+        // Non-dev mode allows non-loopback targets.
+        let prod_targets = resolve_edge_targets(
+            &["127.0.0.1:7844".into(), "203.0.113.10:7844".into()],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prod_targets.len(), 2);
+
+        // Empty list fails cleanly.
+        assert!(resolve_edge_targets(&[], false).await.is_err());
+
+        // IP-literal configured SNI must NOT override another IP-literal target's SNI.
+        assert_eq!(effective_server_name("10.0.0.1", "10.0.0.2"), "10.0.0.2");
+        assert_eq!(effective_server_name("::1", "127.0.0.1"), "127.0.0.1");
+        // Non-IP hostname SNI still applies when dialing an IP-literal target.
+        assert_eq!(
+            effective_server_name("edge.example.com", "10.0.0.2"),
+            "edge.example.com"
+        );
+        // Selected hostname SNI always wins over configured SNI.
+        assert_eq!(
+            effective_server_name("edge1.example.com", "edge2.example.com"),
+            "edge2.example.com"
+        );
     }
 
     #[test]

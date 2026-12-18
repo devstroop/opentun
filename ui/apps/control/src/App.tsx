@@ -33,6 +33,36 @@ const TITLES: Record<NavSection, string> = {
   system: "Cordon & Node Health",
 };
 
+const SECTION_PATHS: Record<NavSection, string> = {
+  overview: "/overview",
+  tunnels: "/tunnels",
+  edges: "/edges",
+  routing: "/routing",
+  tenants: "/tenants",
+  audit: "/audit",
+  system: "/system",
+};
+
+function sectionFromPathname(pathname: string): NavSection {
+  const normalized = pathname.replace(/\/+$/, "") || "/";
+  switch (normalized) {
+    case "/tunnels":
+      return "tunnels";
+    case "/edges":
+      return "edges";
+    case "/routing":
+      return "routing";
+    case "/tenants":
+      return "tenants";
+    case "/audit":
+      return "audit";
+    case "/system":
+      return "system";
+    default:
+      return "overview";
+  }
+}
+
 function edgeTone(status: string): "ok" | "warn" | "err" {
   const s = status.toLowerCase();
   if (s === "online") return "ok";
@@ -41,7 +71,16 @@ function edgeTone(status: string): "ok" | "warn" | "err" {
 }
 
 export function App() {
-  const [section, setSection] = useState<NavSection>("overview");
+  const [section, setSection] = useState<NavSection>(() =>
+    sectionFromPathname(window.location.pathname),
+  );
+  const navigateSection = (next: NavSection) => {
+    setSection(next);
+    const targetPath = SECTION_PATHS[next];
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, "", targetPath);
+    }
+  };
   const [dark, setDark] = useState(false);
   const [provisionOpen, setProvisionOpen] = useState(false);
   const [mappingOpen, setMappingOpen] = useState(false);
@@ -129,6 +168,14 @@ export function App() {
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
   }, [dark]);
 
+  useEffect(() => {
+    const onPopState = () => {
+      setSection(sectionFromPathname(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
   if (authRequired) {
     return (
       <AuthGate
@@ -172,7 +219,7 @@ export function App() {
       brandSubtitle="Control Plane"
       groups={navGroups}
       activeId={section}
-      onSelect={(id) => setSection(id as NavSection)}
+      onSelect={(id) => navigateSection(id as NavSection)}
       topbarTitle={TITLES[section]}
       topbarRight={
         <>
@@ -245,7 +292,7 @@ export function App() {
           <Card
             title="Active Tunnels"
             action={
-              <Button size="sm" onClick={() => setSection("tunnels")}>
+              <Button size="sm" onClick={() => navigateSection("tunnels")}>
                 View all
               </Button>
             }

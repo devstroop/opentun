@@ -1,4 +1,4 @@
-use super::{hex_encode, AdminState, ConnectionInfo, ControlState, ADMIN_STARTED};
+use super::{hex_encode, AdminState, ControlState, ADMIN_STARTED};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -50,6 +50,13 @@ pub(super) async fn health(
     for d in state.registry.draining_tunnels() {
         tunnel_ids.insert(d.to_ascii_lowercase());
     }
+    let edge_tunnels = state.edges.aggregated_tunnels();
+    for et in &edge_tunnels {
+        if let Some(tid) = et.get("tunnel_id").and_then(|v| v.as_str()) {
+            tunnel_ids.insert(tid.to_ascii_lowercase());
+        }
+    }
+    let edge_conns = state.edges.aggregated_connections();
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -57,8 +64,9 @@ pub(super) async fn health(
             .get_or_init(std::time::Instant::now)
             .elapsed()
             .as_secs(),
-        "connections": state.registry.connection_count(),
+        "connections": state.registry.connection_count() + edge_conns.len(),
         "tunnels": tunnel_ids.len(),
+        "edges": state.edges.list().len(),
         "metrics_available": state.metrics_handle.is_some() || opentun_core::metrics::get_prometheus().is_some(),
     }))
     .into_response()
@@ -203,8 +211,71 @@ pub(super) async fn list_tunnels(
         }));
     }
 
+    let mut edge_by_tid: std::collections::HashMap<String, (usize, Option<String>, Vec<String>)> =
+        std::collections::HashMap::new();
+    for et in state.edges.aggregated_tunnels() {
+        let Some(tid) = et.get("tunnel_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let tid_lower = tid.to_ascii_lowercase();
+        let conns = et
+            .get("connection_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let peer = et
+            .get("remote_peer")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let pop = et
+            .get("pop_id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let entry = edge_by_tid
+            .entry(tid_lower)
+            .or_insert_with(|| (0, None, Vec::new()));
+        entry.0 += conns;
+        if entry.1.is_none() {
+            entry.1 = peer;
+        }
+        if let Some(p) = pop {
+            if !entry.2.contains(&p) {
+                entry.2.push(p);
+            }
+        }
+    }
+
     for p in provisioned {
         let id_hex = p.tunnel_id.to_ascii_lowercase();
+        if !seen_ids.insert(id_hex.clone()) {
+            continue;
+        }
+        let draining = draining_set.contains(&id_hex);
+        let (edge_conns, edge_peer, pops) =
+            edge_by_tid.remove(&id_hex).unwrap_or((0, None, Vec::new()));
+        let status = if draining {
+            "draining"
+        } else if edge_conns > 0 {
+            "active"
+        } else {
+            "provisioned"
+        };
+        out.push(json!({
+            "id": id_hex,
+            "tunnel_id": id_hex,
+            "name": p.name,
+            "tenant": if p.tenant.is_empty() { "default" } else { &p.tenant },
+            "connections": [],
+            "connection_count": edge_conns,
+            "assigned_port": serde_json::Value::Null,
+            "public_endpoint": serde_json::Value::Null,
+            "remote_peer": edge_peer,
+            "pops": pops,
+            "draining": draining,
+            "status": status,
+            "created_at_epoch_secs": p.created_at_epoch_secs,
+        }));
+    }
+    for (id_hex, (edge_conns, edge_peer, pops)) in edge_by_tid {
         if !seen_ids.insert(id_hex.clone()) {
             continue;
         }
@@ -212,16 +283,16 @@ pub(super) async fn list_tunnels(
         out.push(json!({
             "id": id_hex,
             "tunnel_id": id_hex,
-            "name": p.name,
-            "tenant": if p.tenant.is_empty() { "default" } else { &p.tenant },
+            "name": serde_json::Value::Null,
+            "tenant": "default",
             "connections": [],
-            "connection_count": 0,
+            "connection_count": edge_conns,
             "assigned_port": serde_json::Value::Null,
             "public_endpoint": serde_json::Value::Null,
-            "remote_peer": serde_json::Value::Null,
+            "remote_peer": edge_peer,
+            "pops": pops,
             "draining": draining,
-            "status": if draining { "draining" } else { "provisioned" },
-            "created_at_epoch_secs": p.created_at_epoch_secs,
+            "status": if draining { "draining" } else { "active" },
         }));
     }
 
@@ -277,12 +348,14 @@ pub(super) async fn list_connections(
     if !admin_authorized(&state, &headers, &q, client_addr) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let conns: Vec<ConnectionInfo> = state
+    let mut conns: Vec<serde_json::Value> = state
         .registry
         .snapshot()
         .into_iter()
         .flat_map(|t| t.connections)
+        .filter_map(|c| serde_json::to_value(c).ok())
         .collect();
+    conns.extend(state.edges.aggregated_connections());
     Json(conns).into_response()
 }
 
@@ -758,6 +831,7 @@ pub(super) async fn create_tunnel_handler(
         &tunnel_id,
         Some(format!("name={name}, tenant={tenant}")),
     );
+    persist_control_state_if_configured(&state);
     let edge_addr = state.resolved_edge_addr();
     let cli_command = format!(
         "opentun-origin --edge {edge_addr} --tunnel-id {tunnel_id} --account-tag {tenant} --tunnel-secret {origin_token}"
@@ -837,6 +911,7 @@ pub(super) async fn update_hostname_mappings(
         "hostname-mappings",
         Some(format!("applied={applied}")),
     );
+    persist_control_state_if_configured(&state);
 
     Json(serde_json::json!({"ok": true, "applied": applied})).into_response()
 }
@@ -1086,4 +1161,414 @@ pub(super) async fn list_audit_handler(
     }
     let entries = state.audit_log.list(q.limit);
     Json(entries).into_response()
+}
+
+fn persist_control_state_if_configured(state: &AdminState) {
+    if let Some(path) = state.edges.state_path() {
+        if let Err(e) = super::edges::save_persisted_state(
+            &path,
+            &state.registry,
+            state.edge_state.as_deref(),
+            &state.edges,
+        ) {
+            tracing::warn!(%e, path = %path.display(), "failed to persist control state");
+        }
+    }
+    state.edges.sync_notify.notify_one();
+}
+
+pub(super) async fn list_edges_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let items: Vec<serde_json::Value> = state
+        .edges
+        .list()
+        .iter()
+        .map(super::edges::serialize_edge_summary)
+        .collect();
+    Json(items).into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateEdgeRequest {
+    id: Option<String>,
+    name: String,
+    pop_id: Option<String>,
+    admin_url: String,
+    admin_token: Option<String>,
+    ca_pem: Option<String>,
+    enabled: Option<bool>,
+}
+
+pub(super) async fn create_edge_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    Json(req): Json<CreateEdgeRequest>,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(admin_url) = super::edges::normalize_admin_url(&req.admin_url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "admin_url is required" })),
+        )
+            .into_response();
+    };
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "name is required" })),
+        )
+            .into_response();
+    }
+    let pop_id = req
+        .pop_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&name)
+        .to_string();
+    if let Err(e) = super::edges::validate_ca_pem(req.ca_pem.as_deref()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid ca_pem: {e}") })),
+        )
+            .into_response();
+    }
+    let id = req
+        .id
+        .as_deref()
+        .map(super::edges::normalize_edge_id)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| super::edges::normalize_edge_id(&pop_id));
+
+    let entry = match state.edges.create_unique(super::edges::EdgeRecord {
+        id,
+        name,
+        pop_id,
+        admin_url,
+        admin_token: req.admin_token.filter(|t| !t.trim().is_empty()),
+        ca_pem: req.ca_pem.filter(|c| !c.trim().is_empty()),
+        source: "manual".to_string(),
+        enabled: req.enabled.unwrap_or(true),
+        created_at_epoch_secs: 0,
+    }) {
+        Ok(e) => e,
+        Err(msg) => {
+            return (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response();
+        }
+    };
+    let runtime = super::edges::poll_and_sync_edge(&entry, None).await;
+    state.edges.update_runtime(&entry.record.id, runtime);
+    persist_control_state_if_configured(&state);
+    state.audit_log.record(
+        &actor,
+        "edge.create",
+        &entry.record.id,
+        Some(entry.record.admin_url.clone()),
+    );
+    let updated = state.edges.get(&entry.record.id).unwrap_or(entry);
+    (
+        StatusCode::CREATED,
+        Json(super::edges::serialize_edge_detail(&updated)),
+    )
+        .into_response()
+}
+
+pub(super) async fn get_edge_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if !admin_authorized(&state, &headers, &q, client_addr) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(entry) = state.edges.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(super::edges::serialize_edge_detail(&entry)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct UpdateEdgeRequest {
+    name: Option<String>,
+    pop_id: Option<String>,
+    admin_url: Option<String>,
+    admin_token: Option<String>,
+    ca_pem: Option<String>,
+    enabled: Option<bool>,
+}
+
+pub(super) async fn update_edge_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    Json(req): Json<UpdateEdgeRequest>,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(mut entry) = state.edges.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(name) = req
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        entry.record.name = name;
+    }
+    if let Some(pop_id) = req
+        .pop_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        entry.record.pop_id = pop_id;
+    }
+    if let Some(raw_url) = req.admin_url {
+        let Some(url) = super::edges::normalize_admin_url(&raw_url) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "admin_url cannot be empty" })),
+            )
+                .into_response();
+        };
+        entry.record.admin_url = url;
+    }
+    if let Some(tok) = req.admin_token {
+        entry.record.admin_token = if tok.trim().is_empty() {
+            None
+        } else {
+            Some(tok)
+        };
+    }
+    if let Some(ca) = req.ca_pem {
+        if let Err(e) = super::edges::validate_ca_pem(Some(&ca)) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid ca_pem: {e}") })),
+            )
+                .into_response();
+        }
+        entry.record.ca_pem = if ca.trim().is_empty() { None } else { Some(ca) };
+    }
+    if let Some(enabled) = req.enabled {
+        entry.record.enabled = enabled;
+    }
+    let saved = state.edges.upsert(entry.record);
+    let runtime = super::edges::poll_and_sync_edge(&saved, None).await;
+    state.edges.update_runtime(&saved.record.id, runtime);
+    persist_control_state_if_configured(&state);
+    state
+        .audit_log
+        .record(&actor, "edge.update", &saved.record.id, None);
+    let updated = state.edges.get(&saved.record.id).unwrap_or(saved);
+    Json(super::edges::serialize_edge_detail(&updated)).into_response()
+}
+
+pub(super) async fn delete_edge_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(removed) = state.edges.remove(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    persist_control_state_if_configured(&state);
+    state
+        .audit_log
+        .record(&actor, "edge.delete", &removed.record.id, None);
+    Json(json!({ "ok": true, "id": removed.record.id })).into_response()
+}
+
+pub(super) async fn cordon_edge_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(entry) = state.edges.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    match super::edges::send_edge_action(&entry, "/admin/cordon", payload).await {
+        Ok(res) => {
+            let mut runtime = entry.runtime.clone();
+            if let Some(cordoned) = res.get("cordoned").and_then(|v| v.as_bool()) {
+                runtime.cordoned = cordoned;
+                runtime.status = if !runtime.draining.is_empty() {
+                    "draining".to_string()
+                } else if cordoned {
+                    "cordoned".to_string()
+                } else {
+                    "online".to_string()
+                };
+            }
+            state.edges.update_runtime(&entry.record.id, runtime);
+            state
+                .audit_log
+                .record(&actor, "edge.cordon", &entry.record.id, None);
+            Json(res).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn drain_edge_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(entry) = state.edges.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    match super::edges::send_edge_action(&entry, "/admin/drain", payload).await {
+        Ok(res) => {
+            let mut runtime = entry.runtime.clone();
+            if let Some(cordoned) = res.get("cordoned").and_then(|v| v.as_bool()) {
+                runtime.cordoned = cordoned;
+            }
+            if let Some(arr) = res.get("draining").and_then(|v| v.as_array()) {
+                runtime.draining = arr
+                    .iter()
+                    .filter_map(|i| i.as_str().map(ToString::to_string))
+                    .collect();
+            }
+            runtime.status = if !runtime.draining.is_empty() {
+                "draining".to_string()
+            } else if runtime.cordoned {
+                "cordoned".to_string()
+            } else {
+                "online".to_string()
+            };
+            state.edges.update_runtime(&entry.record.id, runtime);
+            state
+                .audit_log
+                .record(&actor, "edge.drain", &entry.record.id, None);
+            Json(res).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn sync_edge_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(entry) = state.edges.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let runtime = super::edges::poll_and_sync_edge(&entry, None).await;
+    state.edges.update_runtime(&entry.record.id, runtime);
+    state.edges.sync_notify.notify_one();
+    state
+        .audit_log
+        .record(&actor, "edge.sync", &entry.record.id, None);
+    let updated = state.edges.get(&entry.record.id).unwrap_or(entry);
+    Json(super::edges::serialize_edge_detail(&updated)).into_response()
+}
+
+pub(super) async fn discover_edge_peers_handler(
+    Extension(state): Extension<Arc<AdminState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+    client_addr: ClientAddr,
+) -> Response {
+    let rate_key = admin_rate_key(&headers, client_addr);
+    if !state.rate_limiter.check(&rate_key) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(actor) = admin_auth_identity(&state, &headers, &q, client_addr) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(entry) = state.edges.get(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let runtime = super::edges::poll_and_sync_edge(&entry, None).await;
+    let peers = runtime.peers.clone();
+    state.edges.update_runtime(&entry.record.id, runtime);
+    state.edges.register_detected_peers(&peers);
+    persist_control_state_if_configured(&state);
+    state
+        .audit_log
+        .record(&actor, "edge.discover", &entry.record.id, None);
+    Json(json!({ "ok": true, "peers": peers })).into_response()
 }

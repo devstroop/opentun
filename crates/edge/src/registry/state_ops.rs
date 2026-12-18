@@ -628,6 +628,77 @@ impl EdgeState {
         }
         synced.clear();
         synced.extend(desired);
+        drop(synced);
+
+        self.apply_cert_bundle_from_snapshot(snap);
+    }
+
+    /// Hot-reload eyeball TLS certificates delivered by Control in
+    /// `EdgeSnapshot.certs` (or its `cert_bundle` alias).
+    pub fn apply_cert_bundle_from_snapshot(&self, snap: &opentun_proto::EdgeSnapshot) -> usize {
+        let bundle = if !snap.certs.cert.is_empty() || !snap.certs.certs.is_empty() {
+            &snap.certs
+        } else if !snap.cert_bundle.cert.is_empty() || !snap.cert_bundle.certs.is_empty() {
+            &snap.cert_bundle
+        } else {
+            return 0;
+        };
+
+        let mut loaded = 0usize;
+        if !bundle.certs.is_empty() {
+            for raw in &bundle.certs {
+                match serde_json::from_slice::<opentun_control::dns_acme::ControlCertEntry>(raw) {
+                    Ok(entry) => {
+                        if let Err(e) = self.eyeball_resolver.load_pem(
+                            &entry.cert_pem,
+                            &entry.key_pem,
+                            &entry.domains,
+                        ) {
+                            tracing::warn!(
+                                %e,
+                                domains = ?entry.domains,
+                                "failed to load certificate entry from control snapshot"
+                            );
+                        } else {
+                            loaded += 1;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            %e,
+                            "skipping unrecognized certificate entry in control snapshot CertBundle.certs"
+                        );
+                    }
+                }
+            }
+        }
+
+        if loaded == 0 && !bundle.cert.is_empty() && !bundle.key.is_empty() {
+            match (
+                std::str::from_utf8(&bundle.cert),
+                std::str::from_utf8(&bundle.key),
+            ) {
+                (Ok(cert_pem), Ok(key_pem)) => {
+                    if let Err(e) = self.eyeball_resolver.load_pem(cert_pem, key_pem, &[]) {
+                        tracing::warn!(%e, "failed to load primary CertBundle from control snapshot");
+                    } else {
+                        loaded += 1;
+                    }
+                }
+                _ => {
+                    tracing::warn!("control snapshot CertBundle cert/key is not valid UTF-8 PEM");
+                }
+            }
+        }
+
+        if loaded > 0 {
+            tracing::info!(
+                count = loaded,
+                version = snap.version.max(snap.snapshot_version),
+                "hot-reloaded eyeball TLS certificates from control snapshot"
+            );
+        }
+        loaded
     }
 
     /// Parse `SendLocalConfiguration.routes` JSON (`{ rules: [{ hostname, ... }], route }`)

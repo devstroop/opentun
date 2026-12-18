@@ -501,9 +501,10 @@ pub async fn run_with_shutdown(
         .clone()
         .or_else(|| cfg.as_ref().and_then(|c| c.origin_key_path.clone()));
 
-    // Eyeball HTTPS uses its own resolver so customer wildcard cert reloads
-    // never alter Origin-to-Edge TLS identity/trust.
-    let eyeball_resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
+    // Eyeball HTTPS uses its own resolver (shared on EdgeState so control-plane
+    // EdgeSnapshot.certs hot-reloads take effect immediately) so customer cert
+    // reloads never alter Origin-to-Edge TLS identity/trust.
+    let eyeball_resolver = state.eyeball_resolver.clone();
     // Origin Tunnel TLS keeps a separate, non-hot-reloaded resolver.
     let origin_resolver = std::sync::Arc::new(opentun_core::tls::SniCertResolver::new());
     let mut loaded = false;
@@ -606,21 +607,31 @@ pub async fn run_with_shutdown(
         }
     }
 
-    let eyeball_tls_server_config = if loaded {
-        opentun_core::tls::server_config_with_resolver(
-            eyeball_resolver.clone(),
-            tls_min_version.as_deref(),
-        )
-    } else {
+    if !loaded {
         #[cfg(feature = "dev-tls")]
         {
-            dev_server_config()
+            if let Ok((dev_cert_pem, dev_key_pem)) = opentun_core::tls::dev_self_signed_pem() {
+                let _ = eyeball_resolver.load_pem(
+                    &dev_cert_pem,
+                    &dev_key_pem,
+                    &["localhost".to_string()],
+                );
+            }
         }
         #[cfg(not(feature = "dev-tls"))]
         {
-            anyhow::bail!("no TLS certificate configured and dev-tls feature is disabled");
+            if args.control_sync_endpoint.is_none()
+                && std::env::var("OPENTUN_CONTROL_SYNC_ENDPOINT").is_err()
+                && std::env::var("CONTROL_SYNC_ENDPOINT").is_err()
+            {
+                anyhow::bail!("no TLS certificate configured and dev-tls feature is disabled");
+            }
         }
-    };
+    }
+    let eyeball_tls_server_config = opentun_core::tls::server_config_with_resolver(
+        eyeball_resolver.clone(),
+        tls_min_version.as_deref(),
+    );
     let origin_tls_server_config = if origin_loaded {
         opentun_core::tls::tunnel_server_config_with_resolver(
             origin_resolver.clone(),

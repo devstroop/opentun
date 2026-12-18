@@ -97,6 +97,25 @@ pub struct Args {
     public_port_range: Option<String>,
     #[arg(long, aliases = ["pop", "location", "edge-location"])]
     pop_id: Option<String>,
+    // Multi-PoP mesh transport
+    #[arg(long, aliases = ["mesh-addr"])]
+    mesh_listen: Option<String>,
+    #[arg(long = "mesh-peer", alias = "mesh-peers")]
+    mesh_peer: Vec<String>,
+    #[arg(long)]
+    mesh_token: Option<String>,
+    #[arg(long)]
+    mesh_token_hash: Option<String>,
+    #[arg(long, aliases = ["mesh-ca-path"])]
+    mesh_ca: Option<String>,
+    #[arg(long, aliases = ["mesh-cert-path"])]
+    mesh_cert: Option<String>,
+    #[arg(long, aliases = ["mesh-key-path"])]
+    mesh_key: Option<String>,
+    #[arg(long)]
+    mesh_max_hops: Option<u8>,
+    #[arg(long)]
+    mesh_probe_interval_ms: Option<u64>,
 }
 
 pub(super) struct Registry {
@@ -325,6 +344,18 @@ pub async fn run_with_shutdown(
         state
             .always_use_https
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    for peer_addr in &args.mesh_peer {
+        let trimmed = peer_addr.trim();
+        if !trimmed.is_empty() {
+            state.mesh.add_peer(opentun_core::mesh::Peer::new(
+                trimmed.to_string(),
+                trimmed.to_string(),
+            ));
+        }
+    }
+    if let Some(mh) = args.mesh_max_hops {
+        state.set_mesh_max_hops(mh);
     }
     let state = std::sync::Arc::new(state);
 
